@@ -370,6 +370,7 @@
     "checkRunsPassed": "Check runs passed",
     "passedOf": "{{passed}} of {{total}}",
     "costPerBranch": "Cost per landed branch",
+    "managerTurnsPerBranch": "Manager turns per landed branch",
     "branchesChart": "Branches landed per day",
     "landingTimeChart": "Hand-over to landed (median)",
     "checkRunsChart": "Check runs per day",
@@ -1112,7 +1113,9 @@
     "managerParallel": "Managers may raise it up to",
     "managerParallelHint": "A manager can change the number for its own project, up to this. 0: only people can change it.",
     "limitRetries": "Retries after a usage limit or overload",
-    "limitRetriesHint": "An assignment cut off by a used-up limit or an overloaded provider goes on by itself this often (after the reset, or after a growing backoff), then it fails with \"limit retries exhausted\"."
+    "limitRetriesHint": "An assignment cut off by a used-up limit or an overloaded provider goes on by itself this often (after the reset, or after a growing backoff), then it fails with \"limit retries exhausted\".",
+    "wakeGather": "Seconds the manager gathers updates",
+    "wakeGatherHint": "After the first report or comment the manager waits this long, so updates that follow are handled in one turn. Urgent updates wake it at once. 0: every update at once."
   },
   "archive": {
     "title": "Archive",

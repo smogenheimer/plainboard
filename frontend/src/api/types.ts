@@ -663,6 +663,8 @@ export interface FlowFinding {
 /** What a period brought and cost; given for the period shown and the one right before it. */
 export interface StatsPeriod {
   tickets_done: number;
+  /** Divided by branches_landed: manager turns per landed branch. */
+  manager_turns: number;
   branches_landed: number;
   landing_seconds: number | null;
   check_runs: number;
