@@ -10,7 +10,7 @@ import fnmatch
 import time
 from pathlib import Path
 
-from plainboard_protocol import CheckResult, Credentials, GitCommit, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTag, GitTagsResult, GitTagsSpec, JobSpec, JobState, RepoSpec, TidyBranch, TidyResult, TidySpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec
+from plainboard_protocol import SUMMARY_FILES, SUMMARY_SUBJECTS, BranchSummary, ChangedFile, CheckResult, Credentials, GitCommit, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTag, GitTagsResult, GitTagsSpec, JobSpec, JobState, RepoSpec, TidyBranch, TidyResult, TidySpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec
 
 from . import jobs
 from .workspace import WorkspaceError, config_args, git_env, run_cmd
@@ -122,8 +122,10 @@ async def assemble(spec: TrainSpec) -> TrainResult:
                 # With the base branch alone it may merge: then a branch before it on this train is in its way.
                 alone = before != base_sha and await git.ok("merge-tree", "--write-tree", "--no-messages", base_sha, ref)
                 (result.waits if alone else result.conflicts).append(branch)
-            elif await git("rev-parse", "HEAD") != before or not await git.ok("merge-base", "--is-ancestor", ref, base_sha):
+            elif (after := await git("rev-parse", "HEAD")) != before or not await git.ok("merge-base", "--is-ancestor", ref, base_sha):
                 result.merged[branch] = heads[branch]  # also a branch that an earlier member already brought along
+                if after != before:
+                    result.summaries[branch] = await _summary(git, before, after)
             else:
                 result.landed.append(branch)  # the base branch has it already
         result.head_sha = await git("rev-parse", "HEAD")
@@ -133,6 +135,25 @@ async def assemble(spec: TrainSpec) -> TrainResult:
         elif spec.github:
             await git("push", "-q", "--force", "origin", f"HEAD:refs/heads/{spec.branch}")
         return result
+
+
+async def _summary(git: Git, before: str, after: str) -> BranchSummary:
+    """What a branch merged onto the train adds to it (``before..after``): changed files with line counts, commit subjects."""
+    summary = BranchSummary()
+    for line in (await git("diff", "--numstat", "-M", before, after)).splitlines():
+        added, _, rest = line.partition("\t")
+        deleted, _, path = rest.partition("\t")
+        if not path:
+            continue
+        plus, minus = int(added) if added.isdigit() else 0, int(deleted) if deleted.isdigit() else 0  # "-": a binary file
+        summary.file_count += 1
+        summary.insertions += plus
+        summary.deletions += minus
+        if len(summary.files) < SUMMARY_FILES:
+            summary.files.append(ChangedFile(path=path, added=plus, deleted=minus))
+    out = await git("log", "--no-merges", f"-n{SUMMARY_SUBJECTS}", "--format=%s", f"{before}..{after}")
+    summary.subjects = [s.strip() for s in out.splitlines() if s.strip()]
+    return summary
 
 
 async def start_check(spec: TrainCheckSpec) -> JobState:

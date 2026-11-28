@@ -68,6 +68,16 @@ async def test_a_train_holds_every_branch_that_merges_and_leaves_out_the_rest(re
     assert "plainboard/train-1" not in heads(remote)  # checked by a command: nothing is pushed until it has passed
 
 
+async def test_each_merged_branch_says_what_it_adds_for_the_review(remote):
+    """The review gate (#31) shows per branch its changed files with line counts and its commits' subjects: only
+    what it adds to the train, not what a branch before it brought."""
+    result = await trains.assemble(spec(remote, ["feat-b", "feat-d"]))
+    b, d = result.summaries["feat-b"], result.summaries["feat-d"]
+    assert [(f.path, f.added, f.deleted) for f in b.files] == [("b.txt", 1, 0)] and b.subjects == ["work on feat-b"]
+    assert [f.path for f in d.files] == ["d.txt"] and (d.file_count, d.insertions, d.deletions) == (1, 1, 0)
+    assert d.subjects == ["work on feat-d"]
+
+
 async def test_what_conflicts_with_the_base_branch_goes_to_its_author_and_what_touches_a_file_being_resolved_is_held(remote, tmp_path):
     """Seen in production: a branch came back seven times in an hour. Twice its author could do nothing (the
     conflict was with a branch on the same train), and each time it resolved the lock file, another branch

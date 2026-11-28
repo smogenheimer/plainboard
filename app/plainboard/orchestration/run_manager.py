@@ -2342,7 +2342,8 @@ class RunManager:
             return
         from ..models import Train
 
-        if (repository_id := await s.scalar(select(Train.repository_id).where(Train.review_decision_id == decision.id))) is not None:
+        review = Train.id == decision.train_id if decision.train_id is not None else Train.review_decision_id == decision.id
+        if (repository_id := await s.scalar(select(Train.repository_id).where(review))) is not None:
             self.wake_landing(repository_id)  # a train waits for exactly this review (#31): it lands or goes back now
         recipient = decision.requested_by_agent_id or (await agent_service.get_manager(s, project.id)).id
         await inbox.push(s, recipient, f'{prompts.person(author)} decided on ticket #{task.number} ("{decision.question}"): {decision_service.answer_summary(decision)}')
