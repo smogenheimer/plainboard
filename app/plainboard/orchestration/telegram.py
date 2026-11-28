@@ -158,7 +158,7 @@ class TelegramWatcher:
                 await self._change(s, bot, changing.get(replied) or proposed[replied], text)
             elif replied in asked:
                 # A reply to a request goes to the supervisor with that request (#29): "2" becomes a proposed
-                # answer, "what is the difference?" an explanation. Without a model it answers, as before.
+                # answer, "what is the difference?" an explanation. Without a model it is a proposal to confirm.
                 await self._talk(s, bot, f"About request R{asked[replied]} (I replied to its message): {text}", request=(asked[replied], text))
             else:
                 await self._talk(s, bot, text)
@@ -204,7 +204,8 @@ class TelegramWatcher:
 
     async def _talk(self, s: AsyncSession, bot: Bot, text: str, request: tuple[int, str] | None = None) -> None:
         """A message to the supervisor. Its answer follows when its turn is over (``_answers``). When no
-        subscription has room, the plain status comes at once, and a reply to a request answers it directly."""
+        subscription has room, the plain status comes at once; a reply to a request becomes a proposal to send it as
+        the answer, never the answer itself: it may be a question."""
         chat_id = (await tg.link(s))["chat_id"]
         try:
             run, plain = await supervisor_service.send(s, self._runs, text, await self._user(s), channel="telegram")
@@ -213,13 +214,29 @@ class TelegramWatcher:
             return
         if run is None:
             if request is not None:
-                note = await self._answer(s, bot, request[0], None, request[1])
-                await self._send(bot, chat_id, f"<i>The supervisor has no model right now, so your reply went to the request as your answer: {esc(note)}.</i>")
+                await self._offer_answer(s, bot, request[0], request[1])
             else:
                 for piece in tg.pieces(plain):
                     await self._send(bot, chat_id, esc(piece))
             return
         await self._expect(s, bot, run.id)
+
+    async def _offer_answer(self, s: AsyncSession, bot: Bot, decision_id: int, text: str) -> None:
+        """No model: the reply is proposed as the answer, with buttons. Nothing is sent until the press."""
+        chat_id = (await tg.link(s))["chat_id"]
+        decision = await s.get(Decision, decision_id)
+        if decision is None or decision.status != DecisionStatus.OPEN:
+            await self._send(bot, chat_id, "<i>That request is no longer open.</i>")
+            return
+        await self._send(bot, chat_id, "<i>The supervisor has no model right now, so it can't answer questions. Send your reply as the answer? "
+                                       "Or answer with the request's buttons.</i>")  # fmt: skip
+        summary = f"Answer R{decision.id} ({tg.cut(decision.question, 120)}): {text.strip()}"
+        proposal = await supervisor_service.propose(s, "answer", summary, {"request_id": decision.id, "option": None, "text": text}, project_id=decision.project_id, run_id=None)
+        body, keyboard = tg.proposal_message(proposal)
+        message_id = await self._send(bot, chat_id, body, keyboard)
+        st = await tg.state(s)
+        st["props"] = dict(list({**st.get("props", {}), str(proposal.id): message_id}.items())[-KEEP:])
+        await tg.save_state(s, st)
 
     async def _expect(self, s: AsyncSession, bot: Bot, run_id: int) -> None:
         st = await tg.state(s)
