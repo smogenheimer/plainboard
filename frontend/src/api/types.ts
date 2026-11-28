@@ -303,6 +303,8 @@ export interface DecisionOption {
 export interface Decision {
   id: number;
   task_id: number;
+  /** decision: choose or answer; review: approve or ask for changes; action: something only the user can do, then done (#17). */
+  kind: "decision" | "review" | "action";
   requested_by_agent_id: number | null;
   question: string;
   details: string;

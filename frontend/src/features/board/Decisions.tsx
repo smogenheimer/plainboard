@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
-import { CircleCheck, CircleSlash, FileText, Hand, MessageCircle } from "lucide-react";
+import { Check, CircleCheck, CircleSlash, Eye, FileText, Hand, MessageCircle, UserRound } from "lucide-react";
 import { memo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../../api/client";
@@ -59,6 +59,8 @@ function OpenDecision({ decision, attachments, onView }: { decision: Decision; a
   const [error, setError] = useState<unknown>(null);
   const asker = agentById(decision.requested_by_agent_id) ?? agents.find((a) => a.is_manager);
   const visual = decision.options.some((o) => o.attachment_ids.length > 0);
+  const action = decision.kind === "action";
+  const Icon = action ? UserRound : decision.kind === "review" ? Eye : Hand;
 
   const send = async (optionIndex: number | null) => {
     setBusy(true);
@@ -80,8 +82,8 @@ function OpenDecision({ decision, attachments, onView }: { decision: Decision; a
       <div>
         <div className="flex flex-wrap items-center gap-x-2 font-semibold text-you-fg">
           <span className="flex items-center gap-1">
-            <Hand className="size-3.5" />
-            {t("decision.title")}
+            <Icon className="size-3.5" />
+            {t(`decision.titles.${decision.kind}`, { defaultValue: t("decision.title") })}
           </span>
           {asker && <span className="font-normal text-fg-3">{t("decision.requestedBy", { name: asker.name })}</span>}
         </div>
@@ -110,16 +112,30 @@ function OpenDecision({ decision, attachments, onView }: { decision: Decision; a
         </div>
       )}
       {!canWrite && <p className="text-fg-3">{t("members.readOnlyShort")}</p>}
-      {canWrite && <Textarea rows={2} value={note} disabled={busy} placeholder={t(decision.options.length ? "decision.notePlaceholder" : "decision.answerPlaceholder")} onChange={(e) => setNote(e.target.value)} />}
+      {canWrite && (
+        <Textarea
+          rows={2}
+          value={note}
+          disabled={busy}
+          placeholder={t(action ? "decision.actionNote" : decision.options.length ? "decision.notePlaceholder" : "decision.answerPlaceholder")}
+          onChange={(e) => setNote(e.target.value)}
+        />
+      )}
       {canWrite && <div className="flex flex-wrap items-center justify-end gap-2">
         {asker && (
           <Button size="sm" variant="ghost" icon={<MessageCircle className="size-3.5" />} onClick={() => openChat(asker.id)}>
             {t("decision.askInChat", { name: asker.name })}
           </Button>
         )}
-        <Button size="sm" variant="primary" disabled={busy || !note.trim()} onClick={() => send(null)}>
-          {t("decision.sendAnswer")}
-        </Button>
+        {action ? (
+          <Button size="sm" variant="primary" icon={<Check className="size-3.5" />} loading={busy} onClick={() => send(null)}>
+            {t("decision.actionDone")}
+          </Button>
+        ) : (
+          <Button size="sm" variant="primary" disabled={busy || !note.trim()} onClick={() => send(null)}>
+            {t("decision.sendAnswer")}
+          </Button>
+        )}
       </div>}
       <ErrorText error={error} />
     </div>
@@ -130,7 +146,7 @@ function ClosedDecision({ decision, attachments, onView }: { decision: Decision;
   const { t } = useTranslation();
   const { agentById } = useShell();
   const chosen = decision.answer_option === null ? undefined : decision.options[decision.answer_option];
-  const answer = [chosen?.label, decision.answer_text].filter(Boolean).join(" — ");
+  const answer = [decision.kind === "action" ? t("decision.done") : chosen?.label, decision.answer_text].filter(Boolean).join(" — ");
   const recorder = decision.answered_by === "agent" ? agentById(decision.requested_by_agent_id) : undefined;
   return (
     <div className="flex items-start gap-2 rounded-sm bg-sunk px-3 py-2 text-fg-3">

@@ -100,7 +100,10 @@ class AttachFileArgs(BaseModel):
 
 class RequestDecisionArgs(BaseModel):
     task_number: int
-    question: str = Field(description="One short question in plain words, no jargon")
+    kind: Literal["decision", "review", "action"] = Field(
+        default="decision", description="decision: choose or answer. review: look at a result, approve or ask for changes. action: something only the user can do, then done"
+    )
+    question: str = Field(description="One short question (for an action: what to do) in plain words, no jargon")
     details: str = Field(default="", description="Markdown: background the user needs")
     options: list[DecisionOption] = Field(default_factory=list, max_length=8, description="Choices to click; empty = free answer only")
     attachment_ids: list[int] = Field(default_factory=list, description="Files for the question as a whole")
@@ -113,9 +116,10 @@ class ResolveDecisionArgs(BaseModel):
     withdraw: bool = Field(default=False, description="The question is no longer needed")
 
 
-def ticket_line(task: Task) -> str:
+def ticket_line(task: Task, action: str = "") -> str:
+    """``action``: what the user has to do for it (board.open_actions)."""
     labels = f" {{{', '.join(task.labels)}}}" if task.labels else ""
-    waiting = f" (user to do: {task.user_action})" if task.user_action else ""
+    waiting = f" (user to do: {action})" if action else ""
     return f"#{task.number} [{task.status}{', archived' if task.archived_at else ''}] ({task.priority}) {task.title}{labels}{waiting}"
 
 
@@ -134,7 +138,8 @@ async def list_tasks(ctx: ToolContext, args: ListTasksArgs) -> str:
     page = tasks[args.offset : args.offset + args.limit]
     if not page:
         return f"No tickets at offset {args.offset} ({len(tasks)} match)." if tasks else "No tickets."
-    text = "\n".join(ticket_line(t) for t in page)
+    actions = await board_service.open_actions(ctx.session, [t.id for t in page])
+    text = "\n".join(ticket_line(t, actions.get(t.id, "")) for t in page)
     if len(page) < len(tasks):
         text += f"\n(showing {args.offset + 1}-{args.offset + len(page)} of {len(tasks)})"
     return text
@@ -149,7 +154,8 @@ async def get_board_summary(ctx: ToolContext, _args) -> str:
     open_tasks = [t for t in await board_service.list_tasks(ctx.session, ctx.project.id) if t.status != "done"]
     colors = ", ".join(f"{label}={color}" for label, color in ctx.project.label_colors.items())
     more = f"\n(+{len(open_tasks) - 40} more open: list_tasks)" if len(open_tasks) > 40 else ""
-    return f"Counts: {counts}\n" + (f"Label colors: {colors}\n" if colors else "") + "\n".join(ticket_line(t) for t in open_tasks[:40]) + more
+    actions = await board_service.open_actions(ctx.session, [t.id for t in open_tasks[:40]])
+    return f"Counts: {counts}\n" + (f"Label colors: {colors}\n" if colors else "") + "\n".join(ticket_line(t, actions.get(t.id, "")) for t in open_tasks[:40]) + more
 
 
 @tool("get_task", "Full ticket: description, attachments (paths), last 10 comments, latest assignments with their reports.", TicketRef)
@@ -184,9 +190,10 @@ async def create_tasks(ctx: ToolContext, args: CreateTasksArgs) -> str:
 async def update_task(ctx: ToolContext, args: UpdateTaskArgs) -> str:
     task = await board_service.get_task_by_number(ctx.session, ctx.project.id, args.number)
     fields = args.model_dump(exclude_unset=True, exclude={"number"})
-    task, _ = await board_service.update_task(ctx.session, task, TaskUpdate(**fields))
+    task, _ = await board_service.update_task(ctx.session, task, TaskUpdate(**fields), agent_id=ctx.agent.id)
     unmarked = args.status == "review" and task in await board_service.unmarked_in_review(ctx.session, ctx.project.id)
-    return f"Updated: {ticket_line(task)}" + (REVIEW_HINT if unmarked else "")
+    action = (await board_service.open_actions(ctx.session, [task.id])).get(task.id, "")
+    return f"Updated: {ticket_line(task, action)}" + (REVIEW_HINT if unmarked else "")
 
 
 @tool("update_tasks", "Apply the same change to many tickets at once: move, set priority, add/remove labels, archive.", UpdateTasksArgs, roles=(MANAGER,))
@@ -195,7 +202,7 @@ async def update_tasks(ctx: ToolContext, args: UpdateTasksArgs) -> str:
     if not fields and not args.add_labels and not args.remove_labels:
         raise ToolError("Nothing to change.")
     tasks, missing = await board_service.update_tasks(
-        ctx.session, ctx.project.id, args.numbers, TaskUpdate(**fields), add_labels=args.add_labels, remove_labels=args.remove_labels
+        ctx.session, ctx.project.id, args.numbers, TaskUpdate(**fields), add_labels=args.add_labels, remove_labels=args.remove_labels, agent_id=ctx.agent.id
     )
     text = f"Updated {numbers_text(tasks)}." if tasks else "Nothing updated."
     if args.status == "review" and any(t in tasks for t in await board_service.unmarked_in_review(ctx.session, ctx.project.id)):
@@ -262,9 +269,9 @@ local_tool(
 async def request_decision(ctx: ToolContext, args: RequestDecisionArgs) -> str:
     task = await board_service.get_task_by_number(ctx.session, ctx.project.id, args.task_number)
     decision = await decision_service.create(
-        ctx.session, task, args.question, details=args.details, options=args.options, attachment_ids=args.attachment_ids, agent_id=ctx.agent.id
+        ctx.session, task, args.question, kind=args.kind, details=args.details, options=args.options, attachment_ids=args.attachment_ids, agent_id=ctx.agent.id
     )
-    return f"Decision {decision.id} is waiting for the user on ticket #{task.number}."
+    return f"{args.kind.capitalize()} {decision.id} is waiting for the user on ticket #{task.number}."
 
 
 @tool("resolve_decision", "Record the answer the user gave you directly, or withdraw the question.", ResolveDecisionArgs, roles=(MANAGER,))

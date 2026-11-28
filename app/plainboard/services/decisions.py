@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..events import bus
-from ..models import Attachment, Decision, DecisionStatus, Task, utcnow
+from ..models import Attachment, Decision, DecisionKind, DecisionStatus, Task, utcnow
 from ..schemas import DecisionOption, DecisionOut
 from . import board as board_service
 from . import mentions as mention_service
@@ -37,12 +37,17 @@ async def create(
     task: Task,
     question: str,
     *,
+    kind: str = DecisionKind.DECISION,
     details: str = "",
     options: list[DecisionOption] | None = None,
     attachment_ids: list[int] | None = None,
     agent_id: int | None = None,
 ) -> Decision:
     options = options or []
+    if kind == DecisionKind.REVIEW and not options:  # a review is approved or sent back
+        options = [DecisionOption(label="Approve"), DecisionOption(label="Request changes")]
+    if kind == DecisionKind.ACTION and options:
+        raise ServiceError("An action has no options: the user says when it is done")
     attachment_ids = attachment_ids or []
     wanted = set(attachment_ids) | {i for option in options for i in option.attachment_ids}
     if wanted:
@@ -52,6 +57,7 @@ async def create(
     decision = Decision(
         project_id=task.project_id,
         task_id=task.id,
+        kind=kind,
         requested_by_agent_id=agent_id,
         question=question,
         details=details,
@@ -84,7 +90,7 @@ async def answer(
     text = text.strip()
     if decision.status != DecisionStatus.OPEN:
         raise ServiceError("This decision is already closed", 409)
-    if option_index is None and not text:
+    if option_index is None and not text and decision.kind != DecisionKind.ACTION:
         raise ServiceError("Pick an option or write an answer")
     if option_index is not None and option_index >= len(decision.options):
         raise ServiceError("Unknown option")

@@ -24,6 +24,7 @@ from ..models import (
     Attachment,
     Comment,
     Decision,
+    DecisionKind,
     DecisionStatus,
     Idea,
     Job,
@@ -115,9 +116,9 @@ async def public_board(session: AsyncSession, project: Project, lang: str | None
     return PublicBoard(project=project.name, languages=languages, default_language=first, tasks=out)
 
 
-async def update_task(session: AsyncSession, task: Task, data: TaskUpdate) -> tuple[Task, str]:
-    """Returns the task and its previous status."""
-    previous = await _apply_update(session, task, data.model_dump(exclude_unset=True))
+async def update_task(session: AsyncSession, task: Task, data: TaskUpdate, agent_id: int | None = None) -> tuple[Task, str]:
+    """Returns the task and its previous status. ``agent_id``: who asks, where the change sets a user action."""
+    previous = await _apply_update(session, task, data.model_dump(exclude_unset=True), agent_id)
     await session.commit()
     await publish_task(session, task)
     return task, previous
@@ -131,6 +132,7 @@ async def update_tasks(
     *,
     add_labels: list[str] | None = None,
     remove_labels: list[str] | None = None,
+    agent_id: int | None = None,
 ) -> tuple[list[Task], list[int]]:
     """Applies the same change to several tickets at once. Returns the updated tickets and the numbers not found."""
     found = await _by_number(session, project_id, numbers)
@@ -142,7 +144,7 @@ async def update_tasks(
             labels = [label for label in fields.get("labels", task.labels) if label.lower() not in removed]
             have = {label.lower() for label in labels}
             fields["labels"] = labels + [label for label in add_labels or [] if label.lower() not in have]
-        await _apply_update(session, task, fields)
+        await _apply_update(session, task, fields, agent_id)
         await session.flush()  # the next ticket moved into the same column goes below this one
     await session.commit()
     for task in tasks:
@@ -150,8 +152,10 @@ async def update_tasks(
     return tasks, [n for n in dict.fromkeys(numbers) if n not in found]
 
 
-async def _apply_update(session: AsyncSession, task: Task, fields: dict) -> str:
+async def _apply_update(session: AsyncSession, task: Task, fields: dict, agent_id: int | None = None) -> str:
     previous = task.status
+    if "user_action" in fields:
+        await set_action(session, task, fields.pop("user_action") or "", agent_id)
     if "status" in fields and fields["status"] != previous and "position" not in fields:
         fields["position"] = await _next_position(session, task.project_id, fields["status"])
     archived = fields.pop("archived", None)
@@ -211,9 +215,31 @@ async def auto_archive(session: AsyncSession) -> int:
     return archived
 
 
+async def set_action(session: AsyncSession, task: Task, text: str, agent_id: int | None = None) -> None:
+    """What only the user can do for the ticket (#17): an open request of kind action, the ticket's only one.
+    Another text replaces it, an empty one withdraws it. Not committed: part of the ticket's update."""
+    text = text.strip()
+    for open_one in await session.scalars(select(Decision).where(Decision.task_id == task.id, Decision.kind == DecisionKind.ACTION, Decision.status == DecisionStatus.OPEN)):
+        if open_one.question == text:
+            return
+        open_one.status = DecisionStatus.WITHDRAWN
+    if text:
+        session.add(Decision(project_id=task.project_id, task_id=task.id, kind=DecisionKind.ACTION, question=text, requested_by_agent_id=agent_id, options=[], attachment_ids=[]))
+
+
+async def open_actions(session: AsyncSession, task_ids: list[int]) -> dict[int, str]:
+    """What the user has to do per ticket (its open request of kind action)."""
+    if not task_ids:
+        return {}
+    rows = await session.execute(
+        select(Decision.task_id, Decision.question).where(Decision.task_id.in_(task_ids), Decision.kind == DecisionKind.ACTION, Decision.status == DecisionStatus.OPEN).order_by(Decision.id)
+    )
+    return dict(rows.all())
+
+
 async def unmarked_in_review(session: AsyncSession, project_id: int) -> list[Task]:
-    """Tickets in review that don't say what the user should look at: no user action, no open question."""
-    tasks = [t for t in await list_tasks(session, project_id, status=TaskStatus.REVIEW) if not t.user_action]
+    """Tickets in review that don't say what the user should look at: no open request (an action, a question, a review)."""
+    tasks = await list_tasks(session, project_id, status=TaskStatus.REVIEW)
     if not tasks:
         return []
     asked = set(await session.scalars(select(Decision.task_id).where(Decision.project_id == project_id, Decision.status == DecisionStatus.OPEN)))
@@ -247,18 +273,26 @@ async def stale_reviews(session: AsyncSession) -> list[tuple[Project, Agent, lis
     return stale
 
 
-async def finish_user_action(session: AsyncSession, task: Task, note: str = "", author_name: str | None = None) -> str:
-    """The user did what the ticket waited for. Returns what that was."""
-    action = task.user_action
-    # Taken by whoever empties it: a second click while the first one is on its way tells the manager nothing twice.
-    taken = await session.execute(update(Task).where(Task.id == task.id, Task.user_action == action, Task.user_action != "").values(user_action=""))
-    if not taken.rowcount:
+async def finish_user_action(session: AsyncSession, task: Task, note: str = "", author_name: str | None = None, decision: Decision | None = None) -> Decision:
+    """The user did what the ticket waited for: its open request of kind action (or ``decision``) is answered. Returns it."""
+    decision = decision or await session.scalar(
+        select(Decision).where(Decision.task_id == task.id, Decision.kind == DecisionKind.ACTION, Decision.status == DecisionStatus.OPEN).order_by(Decision.id)
+    )
+    # Taken by whoever closes it: a second click while the first one is on its way tells the manager nothing twice.
+    taken = None
+    if decision is not None:
+        taken = await session.execute(
+            update(Decision)
+            .where(Decision.id == decision.id, Decision.status == DecisionStatus.OPEN)
+            .values(status=DecisionStatus.ANSWERED, answer_text=note.strip(), answered_by="user", answered_at=utcnow())
+        )
+    if taken is None or not taken.rowcount:
         await session.rollback()
         raise ServiceError("This ticket is not waiting for you")
-    task.user_action = ""
-    body = f"Done: {action}" + (f"\n\n{note.strip()}" if note.strip() else "")
+    await session.refresh(decision)
+    body = f"Done: {decision.question}" + (f"\n\n{note.strip()}" if note.strip() else "")
     await add_comment(session, task, body, author_name=author_name)
-    return action
+    return decision
 
 
 async def delete_task(session: AsyncSession, task: Task) -> None:
@@ -309,7 +343,7 @@ async def idle_in_progress(session: AsyncSession, project_id: int) -> list[Task]
 async def untouched(session: AsyncSession, project_id: int, statuses: tuple[str, ...]) -> list[Task]:
     """Tickets in these columns that nothing is happening on and that aren't waiting for the user:
     no turn, no open assignment, no branch on its way, no open question."""
-    tasks = [t for status in statuses for t in await list_tasks(session, project_id, status=status) if not t.user_action]
+    tasks = [t for status in statuses for t in await list_tasks(session, project_id, status=status)]
     if not tasks:
         return []
     busy = {
@@ -604,9 +638,11 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
     for task_id, status, hold in (*own, *await carried(session, ids)):  # a branch a repair branch carries shows that one's way
         phase = "held" if hold in ("message", "manager") else LANDING_PHASE[status]
         landing[task_id] = max(landing.get(task_id, "waiting"), phase, key=LANDING_ORDER.index)
+    actions = await open_actions(session, ids)
     out = []
     for task in tasks:
         item = TaskOut.model_validate(task)
+        item.user_action = actions.get(task.id, "")
         item.landing = landing.get(task.id) if task.id not in active and task.id not in manager_busy else None
         item.comment_count = comments.get(task.id, 0)
         item.attachment_count = files.get(task.id, 0)
