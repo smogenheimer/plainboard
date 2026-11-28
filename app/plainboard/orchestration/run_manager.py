@@ -1850,10 +1850,13 @@ class RunManager:
             if run.input_text or files:
                 text = run.input_text
             elif held is not None and not await job_service.running_for_assignment(s, held.id):
-                # A new session (the old one was lost, or compressed) knows the order only from a summary: it gets it again.
-                order = None if conv.provider_session_id else await s.scalar(
+                # The session was lost (resuming it failed): the new one would not know the order, so it gets it again.
+                # After a compression it is in the summary and the recent messages.
+                last = await s.scalar(select(Run.error).where(Run.assignment_id == held.id, Run.id != run.id, Run.finished_at.is_not(None)).order_by(Run.id.desc()).limit(1))
+                lost = not conv.provider_session_id and _session_lost(last)
+                order = await s.scalar(
                     select(Run.input_text).where(Run.assignment_id == held.id, Run.trigger == RunTrigger.ASSIGNMENT).order_by(Run.id).limit(1)
-                )
+                ) if lost else None
                 text = prompts.continue_prompt(held, (await timing_service.ledger(s, held)).text(), interrupted=held.id in self._resumed, order=order)
             else:
                 text = prompts.wake_prompt(agent.is_manager)
