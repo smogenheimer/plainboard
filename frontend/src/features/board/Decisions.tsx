@@ -23,6 +23,7 @@ export function reviewAttachmentIds(decisions: Decision[]): Set<number> {
 }
 
 function Thumbs({ ids, attachments, onView, small }: { ids: number[]; attachments: Attachment[]; onView: (id: number) => void; small?: boolean }) {
+  const { t } = useTranslation();
   // Attachments can be deleted after the question was asked.
   const files = ids.map((id) => attachments.find((a) => a.id === id)).filter((a) => a !== undefined);
   if (!files.length) return null;
@@ -31,8 +32,9 @@ function Thumbs({ ids, attachments, onView, small }: { ids: number[]; attachment
     <div className={clsx("gap-1.5", small ? "flex flex-wrap" : "grid grid-cols-[repeat(auto-fit,minmax(6rem,1fr))]")}>
       {files.map((a) =>
         isMedia(a) ? (
-          <button key={a.id} type="button" onClick={() => onView(a.id)} title={a.filename} className={clsx("cursor-zoom-in overflow-hidden rounded-sm ring-1 ring-line", box)}>
+          <button key={a.id} type="button" onClick={() => onView(a.id)} title={a.filename} className={clsx("relative cursor-zoom-in overflow-hidden rounded-sm ring-1 ring-line", box)}>
             {isVideoFile(a) ? <VideoThumb src={`/api/attachments/${a.id}`} /> : <img src={thumbSrc(a.id, small ? 200 : 400)} alt={a.filename} loading="lazy" decoding="async" className="size-full object-cover" />}
+            {!small && a.replaced_by && <span className="absolute top-1 left-1 rounded-sm bg-bg px-1 text-fg-2">{t("ticket.replacedSince")}</span>}
           </button>
         ) : (
           <AttachmentLink

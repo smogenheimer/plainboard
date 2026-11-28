@@ -96,6 +96,7 @@ class GetCommentsArgs(BaseModel):
 class AttachFileArgs(BaseModel):
     task_number: int
     path: str = Field(description="File path, absolute or relative to your workspace")
+    replaces: int | None = Field(default=None, description="Attachment id this is a new version of; default: the ticket's current file of the same name")
 
 
 class RequestDecisionArgs(BaseModel):

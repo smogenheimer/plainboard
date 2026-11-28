@@ -79,12 +79,13 @@ class ToolBridge:
             # a proxy between here and the app (Cloudflare ends one after 100 s) never cuts it off.
             resp = await self._client.post(f"{base}/pending/{result.pending}")
 
-    async def upload(self, task_number: int, file: Path) -> httpx.Response:
+    async def upload(self, task_number: int, file: Path, replaces: int | None = None) -> httpx.Response:
         mime = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+        data = {"task_number": str(task_number), **({"replaces": str(replaces)} if replaces else {})}
         with file.open("rb") as fh:
             return await self._client.post(
                 f"/api/internal/runs/{self.spec.run_id}/attachments",
-                data={"task_number": str(task_number)},
+                data=data,
                 files={"file": (file.name, fh, mime)},
             )
 
@@ -104,7 +105,7 @@ async def _attach_file(bridge: ToolBridge, args: dict[str, Any]) -> ToolCallResu
     file = raw if raw.is_absolute() else bridge.workspace / raw
     if not file.is_file():
         return ToolCallResult(text=f"File not found: {file}", is_error=True)
-    resp = await bridge.upload(int(args["task_number"]), file)
+    resp = await bridge.upload(int(args["task_number"]), file, int(args["replaces"]) if args.get("replaces") else None)
     if resp.status_code >= 400:
         return ToolCallResult(text=f"Upload failed: {resp.text[:300]}", is_error=True)
     return ToolCallResult.model_validate(resp.json())

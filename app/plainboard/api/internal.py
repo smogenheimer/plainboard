@@ -93,17 +93,19 @@ async def upload_attachment(
     session: Session,
     file: UploadFile,
     task_number: int = Form(...),
+    replaces: int | None = Form(default=None),
     authorization: str | None = Header(default=None),
 ) -> ToolCallResult:
     ctx = _writer(_context(runs, run_id, authorization))
     try:
         task = await board_service.get_task_by_number(session, ctx.project_id, task_number)
         attachment = await board_service.add_attachment(
-            session, task, file.filename or "file", file.content_type or "", file.file, agent_id=ctx.agent_id
+            session, task, file.filename or "file", file.content_type or "", file.file, agent_id=ctx.agent_id, replaces=replaces
         )
     except ServiceError as exc:
         return ToolCallResult(text=str(exc), is_error=True)
-    return ToolCallResult(text=f"Attached {attachment.filename} to ticket #{task.number} (attachment id {attachment.id}).")
+    earlier = f", replaces {attachment.replaces_id}" if attachment.replaces_id else ""
+    return ToolCallResult(text=f"Attached {attachment.filename} to ticket #{task.number} (attachment id {attachment.id}{earlier}).")
 
 
 @router.post("/runs/{run_id}/doc-files", response_model=ToolCallResult)

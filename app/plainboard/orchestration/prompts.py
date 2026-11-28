@@ -622,8 +622,13 @@ def ticket_brief(
             lines += ["", f"Waiting for the user to do: {d.question}"]
     for_user ={i for d in decisions for i in [*d.attachment_ids, *(a for o in d.options for a in o["attachment_ids"])]}
     if attachments:
+        newer = {a.replaces_id: a.id for a in attachments if a.replaces_id}  # versions (#21): an old one says what replaced it
+
+        def version(a: Attachment) -> str:
+            return f" (old version, replaced by {newer[a.id]})" if a.id in newer else f" (new version of {a.replaces_id})" if a.replaces_id else ""
+
         lines += ["", "Attachments:"] + [
-            f"- {a.id} {a.filename}: " + (_purged(a) if a.purged_at else runner_path(a) + (" (for the user's review)" if a.id in for_user else "")) for a in attachments
+            f"- {a.id} {a.filename}: " + (_purged(a) if a.purged_at else runner_path(a) + version(a) + (" (for the user's review)" if a.id in for_user else "")) for a in attachments
         ]
     if open_decisions := [d for d in decisions if d.status == DecisionStatus.OPEN and d.kind != "action"]:
         lines += ["", "Waiting for the user's decision:"]

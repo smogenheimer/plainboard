@@ -661,7 +661,7 @@ async def task_detail(session: AsyncSession, task: Task) -> TaskDetail:
         detail.state, detail.state_updated_at = state.text, state.updated_at
     # Only the newest comments; older ones are paged in via GET /tasks/{id}/comments.
     detail.comments = [CommentOut.model_validate(c) for c in await recent_comments(session, task.id, UI_COMMENT_PAGE)]
-    detail.attachments = [AttachmentOut.model_validate(a) for a in await list_attachments(session, task.id)]
+    detail.attachments = attachment_outs(await list_attachments(session, task.id))
     detail.assignments = [
         AssignmentOut.model_validate(a)
         for a in (await session.scalars(select(Assignment).where(Assignment.task_id == task.id).order_by(Assignment.id))).all()
@@ -838,10 +838,73 @@ async def store_attachment(
     return attachment
 
 
+async def _predecessor(session: AsyncSession, task: Task, filename: str, replaces: int | None) -> int | None:
+    """The current version a new file on the ticket replaces (#21): the one named, else the current file of the same name."""
+    replaced = set(await session.scalars(select(Attachment.replaces_id).where(Attachment.task_id == task.id, Attachment.replaces_id.is_not(None))))
+    if replaces is not None:
+        earlier = await session.get(Attachment, replaces)
+        if earlier is None or earlier.task_id != task.id:
+            raise ServiceError(f"Attachment {replaces} is not on ticket #{task.number}")
+        if earlier.id in replaced:
+            newest = await current_version(session, earlier.id)
+            raise ServiceError(f"Attachment {replaces} was replaced already: replace the current version {newest}")
+        return earlier.id
+    name = Path(filename).name[:300] or "file"
+    same = select(Attachment.id).where(Attachment.task_id == task.id, Attachment.filename == name).order_by(Attachment.id.desc())
+    return next((i for i in await session.scalars(same) if i not in replaced), None)
+
+
+async def current_version(session: AsyncSession, attachment_id: int) -> int:
+    """The newest version of the slot this attachment is in."""
+    seen = {attachment_id}
+    while (newer := await session.scalar(select(Attachment.id).where(Attachment.replaces_id == attachment_id).order_by(Attachment.id))) is not None and newer not in seen:
+        seen.add(newer)
+        attachment_id = newer
+    return attachment_id
+
+
+def versions(attachments: list[Attachment]) -> dict[int, tuple[int, int | None]]:
+    """Per attachment of one ticket: its version number in its slot and the one that replaced it (None: current)."""
+    by_id = {a.id: a for a in attachments}
+    replaced_by = {a.replaces_id: a.id for a in attachments if a.replaces_id in by_id}
+    out: dict[int, tuple[int, int | None]] = {}
+    for a in attachments:
+        number, earlier, seen = 1, a.replaces_id, {a.id}
+        while earlier in by_id and earlier not in seen:
+            seen.add(earlier)
+            number += 1
+            earlier = by_id[earlier].replaces_id
+        out[a.id] = (number, replaced_by.get(a.id))
+    return out
+
+
+def attachment_outs(attachments: list[Attachment]) -> list[AttachmentOut]:
+    found = versions(attachments)
+    out = []
+    for a in attachments:
+        item = AttachmentOut.model_validate(a)
+        item.version, item.replaced_by = found.get(a.id, (1, None))
+        out.append(item)
+    return out
+
+
+async def replaced_among(session: AsyncSession, ids: list[int]) -> dict[int, int]:
+    """Of these attachments, those a newer version replaced: id -> its current version."""
+    if not ids:
+        return {}
+    old = set(await session.scalars(select(Attachment.replaces_id).where(Attachment.replaces_id.in_(ids))))
+    return {i: await current_version(session, i) for i in ids if i in old}
+
+
 async def add_attachment(
-    session: AsyncSession, task: Task, filename: str, content_type: str, data: bytes | BinaryIO, *, agent_id: int | None = None
+    session: AsyncSession, task: Task, filename: str, content_type: str, data: bytes | BinaryIO, *, agent_id: int | None = None, replaces: int | None = None
 ) -> Attachment:
+    """``replaces``: the earlier version this file replaces; without it, the current file of the same name on the ticket."""
+    earlier = await _predecessor(session, task, filename, replaces)
     attachment = await store_attachment(session, task.project_id, filename, content_type, data, task_id=task.id, agent_id=agent_id)
+    if earlier is not None:
+        attachment.replaces_id = earlier
+        await session.commit()
     bus.publish(task.project_id, "attachment.created", AttachmentOut.model_validate(attachment))
     await publish_task(session, task)
     return attachment

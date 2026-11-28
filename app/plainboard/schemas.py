@@ -956,6 +956,10 @@ class AttachmentOut(ORM):
     created_at: UTCDateTime
     purged_at: UTCDateTime | None = None  # its file was deleted by the project's retention; the entry stays
     purged_after_days: int | None = None
+    # Versions on a ticket (#21, board.versions): the one it replaces, its number in the chain, the one that replaced it.
+    replaces_id: int | None = None
+    version: int = 1
+    replaced_by: int | None = None
 
 
 class RetentionCount(BaseModel):

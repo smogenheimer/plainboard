@@ -625,6 +625,8 @@ class Attachment(Base):
     storage_name: Mapped[str] = mapped_column(String(100), unique=True)
     uploaded_by_agent_id: Mapped[int | None] = mapped_column(ForeignKey("agents.id", ondelete="SET NULL"))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    # The earlier version of this file on its ticket (#21): a chain of them is one slot, the newest is current.
+    replaces_id: Mapped[int | None] = mapped_column(ForeignKey("attachments.id", ondelete="SET NULL"), index=True)
     # Its file was deleted by the project's retention (services/retention.py); the entry stays with name and size.
     purged_at: Mapped[datetime | None] = mapped_column(DateTime)
     purged_after_days: Mapped[int | None] = mapped_column(Integer)
