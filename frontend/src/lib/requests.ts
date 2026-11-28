@@ -7,8 +7,8 @@ export function questionKinds(task: Task): ("decision" | "review")[] {
   return kinds.length || task.user_action || !task.open_decisions ? kinds : ["decision"];
 }
 
-/** One line for a ticket in a "for you" list: what to do, or which kind of request waits. */
-export function requestLine(task: Task, t: TFunction): string {
-  const kind = questionKinds(task)[0];
-  return task.user_action || t(`decision.titles.${kind ?? "decision"}`);
+/** One line for a ticket in a "for you" list: the kind of request that waits (as on the board card) and, for an action, what to do. */
+export function requestLine(task: Task, t: TFunction): { label: string; text: string } {
+  if (task.user_action) return { label: t("decision.titles.action"), text: task.user_action };
+  return { label: t(`decision.titles.${questionKinds(task)[0] ?? "decision"}`), text: "" };
 }
