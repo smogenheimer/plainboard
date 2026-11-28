@@ -35,7 +35,7 @@ async def begin(session: AsyncSession, by: str) -> list[Agent]:
     """Pause the members of every project and remember which ones, so the end enables exactly those
     again and leaves alone whoever was off before. Returns them."""
     paused: list[Agent] = []
-    for project_id in await session.scalars(select(Project.id).order_by(Project.id)):
+    for project_id in await session.scalars(select(Project.id).where(Project.system.is_(False)).order_by(Project.id)):  # never the supervisor (#27)
         paused += await agent_service.pause_team(session, project_id)
     earlier = await state(session) or {}
     record = {"by": earlier.get("by") or by, "at": earlier.get("at") or utcnow().isoformat(), "agents": sorted({*earlier.get("agents", []), *(a.id for a in paused)})}
@@ -68,7 +68,8 @@ async def status(session: AsyncSession) -> PauseOut:
     projects = dict((await session.execute(select(Project.id, Project.name))).all())
     agents = dict((await session.execute(select(Agent.id, Agent.name))).all())
     moving: list[PauseMoving] = []
-    turns = select(Run).where((Run.status == RunStatus.RUNNING) | ((Run.status == RunStatus.QUEUED) & Run.stop_requested_at.is_not(None))).order_by(Run.id)
+    turns = select(Run).where((Run.status == RunStatus.RUNNING) | ((Run.status == RunStatus.QUEUED) & Run.stop_requested_at.is_not(None)))
+    turns = turns.where(Run.project_id.not_in(select(Project.id).where(Project.system.is_(True)))).order_by(Run.id)  # the supervisor talks on (#27)
     for run in await session.scalars(turns):
         moving.append(PauseMoving(what="turn", project=projects.get(run.project_id, ""), agent=agents.get(run.agent_id, "")))
     jobs = list(await session.scalars(select(Job).where(Job.status == JobStatus.RUNNING).order_by(Job.id)))

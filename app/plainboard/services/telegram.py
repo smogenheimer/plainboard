@@ -275,7 +275,7 @@ async def status_body(session: AsyncSession, runners) -> str:
 
 
 async def per_project(session: AsyncSession) -> list[tuple[str, int, int, int]]:
-    projects = list(await session.scalars(select(Project).order_by(Project.name)))
+    projects = list(await session.scalars(select(Project).where(Project.system.is_(False)).order_by(Project.name)))
     running = dict((await session.execute(select(Run.project_id, func.count()).where(Run.status == RunStatus.RUNNING).group_by(Run.project_id))).all())
     asked: dict[int, int] = {}
     later: dict[int, int] = {}

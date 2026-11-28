@@ -89,6 +89,7 @@ from ..services import search as search_service
 from ..services import accounts as account_service
 from ..services import limits as limits_service
 from ..services import settings as settings_service
+from ..services import supervisor as supervisor_service
 from ..services.errors import NotFound, ServiceError, WaitEnded
 from ..services.util import truncate
 from ..tools import registry
@@ -1272,6 +1273,8 @@ class RunManager:
         whoever asks for it: the turns that run are told to wrap up, the background jobs are stopped,
         and what is queued or gets queued waits. Unlike "pause everything" it does not end by itself.
         Saved at once; telling the turns and stopping the jobs goes on in the background (``_rest_project``)."""
+        if project.system:
+            raise ServiceError("The supervisor is never paused")
         project.paused_at, project.paused_by = project.paused_at or utcnow(), project.paused_by or by
         await s.commit()
         await flow_log.record(s, project.id, "project.paused", by=by)
@@ -1611,6 +1614,8 @@ class RunManager:
             resting = set(await s.scalars(select(Project.id).where(Project.paused_at.is_not(None)))) if queued else set()
             # Projects whose subscriptions are all nearly used up (services/limit_pause.py): a chat with the user still starts.
             limited = set(await s.scalars(select(Project.id).where(Project.limit_paused_at.is_not(None), Project.limit_pause))) if queued else set()
+            # The supervisor's project (#27): no pause holds it, and it takes no slot. Its moments are the ones where nothing else runs.
+            system = await supervisor_service.system_ids(s) if queued else set()
             # A paused agent keeps its assignments in the queue; only its turn to wrap up still runs.
             paused = set(await s.scalars(select(Agent.id).where(~Agent.enabled))) if queued else set()
             # An agent finishes its open assignment before it starts another one.
@@ -1641,14 +1646,14 @@ class RunManager:
                 return 3, run.id
 
             candidates = [
-                (r.id, r.agent_id, r.project_id, r.parent_run_id is not None, r.agent_id in managers)
+                (r.id, r.agent_id, r.project_id, r.parent_run_id is not None, r.agent_id in managers or r.project_id in system)
                 for r in sorted(queued, key=order)
                 # A repair for landing does not wait for the agent's open assignment: that one may wait for
                 # exactly this landing, and the two would wait for each other for good.
                 if not (r.trigger == RunTrigger.ASSIGNMENT and r.agent_id in occupied and r.assignment_id not in fixes) and not (r.agent_id in paused and r.assignment_id and not r.stop_requested_at)
                 and not gathering(r)
                 # Everything is paused: only what wraps up still starts, and the answer a turn that wraps up waits for.
-                and not ((self.paused or r.project_id in resting) and not r.stop_requested_at and r.parent_run_id is None)
+                and not ((self.paused or r.project_id in resting) and not r.stop_requested_at and r.parent_run_id is None and r.project_id not in system)
                 and not (r.project_id in limited and r.trigger != RunTrigger.CHAT and not r.stop_requested_at and r.parent_run_id is None)
                 # An external runner that is away: its turns wait for it in the queue. One that runs idle to
                 # update itself still starts what a running turn waits for (an answer) and what wraps up.

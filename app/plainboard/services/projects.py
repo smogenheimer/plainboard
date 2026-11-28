@@ -209,6 +209,8 @@ async def delete(session: AsyncSession, project: Project, runner=None, *, files:
 
     Deleting folders can take minutes. Until it is over the project rests (nothing starts in folders
     that are on their way out), and a second request to delete it is refused."""
+    if project.system:
+        raise ServiceError("PlainBoard's own project cannot be deleted.", 403)
     if project.id in _deleting:
         raise ServiceError("This project is being deleted already. With its folders that can take a few minutes.", 409)
     _deleting.add(project.id)
@@ -261,7 +263,7 @@ async def get(session: AsyncSession, project_id: int) -> Project:
 
 
 async def list_all(session: AsyncSession) -> list[Project]:
-    return list((await session.scalars(select(Project).order_by(Project.id))).all())
+    return list((await session.scalars(select(Project).where(Project.system.is_(False)).order_by(Project.id))).all())  # the system project is in no list (#27)
 
 
 def normalize_workspace_path(value: str | None) -> str | None:

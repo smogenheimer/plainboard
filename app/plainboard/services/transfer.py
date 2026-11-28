@@ -151,7 +151,7 @@ async def _rows(session: AsyncSession, spec: Table, project_id: int, ids: dict[s
 async def export_project(session: AsyncSession, project_id: int, out: IO[bytes], *, passphrase: str = "", chats: bool = True) -> str:
     """Write the project's file to ``out``. Returns a name for it."""
     project = await session.get(Project, project_id)
-    if project is None:
+    if project is None or project.system:  # the installation's own project never moves (#27)
         raise NotFound("Project not found")
     ids: dict[str, list[int]] = {}
     tables: dict[str, list[dict[str, Any]]] = {}

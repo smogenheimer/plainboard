@@ -59,6 +59,13 @@ class RunTrigger(StrEnum):
     CLEANUP = "cleanup"  # a disk-space cleanup run (orchestration/cleanup_run.py): for the statistics only
 
 
+class ProposalStatus(StrEnum):
+    OPEN = "open"
+    DONE = "done"  # the user pressed yes and it was carried out
+    DECLINED = "declined"  # no, or replaced by a changed proposal
+    FAILED = "failed"  # yes, but it could not be carried out (``Proposal.result`` says why)
+
+
 class AssignmentStatus(StrEnum):
     QUEUED = "queued"
     RUNNING = "running"
@@ -216,6 +223,9 @@ class Project(Timestamps, Base):
     limit_paused_at: Mapped[datetime | None] = mapped_column(DateTime)
     limit_resumes_at: Mapped[datetime | None] = mapped_column(DateTime)
     limit_pause: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())  # off: it never pauses so
+    # The installation's own hidden project (#27, services/supervisor.py): it holds the supervisor and nothing else,
+    # is in no list, never moves and is never paused.
+    system: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     task_counter: Mapped[int] = mapped_column(Integer, default=0)
     label_colors: Mapped[dict[str, str]] = mapped_column(JSON, default=dict)  # label name -> color name
     auto_archive_days: Mapped[int] = mapped_column(Integer, default=14)  # done tickets leave the board after this; 0 = never
@@ -447,6 +457,8 @@ class Agent(Timestamps, Base):
     account_id: Mapped[int | None] = mapped_column(ForeignKey("accounts.id", ondelete="SET NULL"))  # None = automatic
     # The doc agent of this doc site (#118): it alone writes the site's pages; hidden from the team and the board.
     doc_site_id: Mapped[int | None] = mapped_column(ForeignKey("doc_sites.id", ondelete="CASCADE"), index=True)
+    # The supervisor (#27): the agent of the system project, which reads every project and only proposes changes.
+    supervisor: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
     project: Mapped[Project] = relationship(back_populates="agents")
     repositories: Mapped[list[Repository]] = relationship(secondary=agent_repositories, lazy="selectin")
@@ -933,6 +945,22 @@ class Decision(Timestamps, Base):
     answer_text: Mapped[str] = mapped_column(Text, default="")
     answered_by: Mapped[str | None] = mapped_column(String(10))  # user | agent
     answered_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class Proposal(Timestamps, Base):
+    """A change the supervisor proposes (#28): nothing happens until the user presses yes. Installation data:
+    it stays behind when a project moves, and goes with its project when that is deleted."""
+
+    __tablename__ = "proposals"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(String(20))  # services/supervisor.KINDS
+    project_id: Mapped[int | None] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    run_id: Mapped[int | None] = mapped_column(ForeignKey("runs.id", ondelete="SET NULL"))  # the supervisor's turn that made it
+    data: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)  # what is carried out, by kind
+    summary: Mapped[str] = mapped_column(Text, default="")  # what the user reads above the buttons
+    status: Mapped[str] = mapped_column(String(20), default=ProposalStatus.OPEN, index=True)
+    result: Mapped[str] = mapped_column(Text, default="")  # what was done, or why not
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class Assignment(Timestamps, Base):

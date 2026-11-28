@@ -1,0 +1,147 @@
+"""The supervisor (#27, #28): an agent in the hidden system project that reads every project, is held by no
+pause and only proposes changes, which a press carries out."""
+
+import json
+
+from conftest import agents_by_slug, idle, runs_of, wait_for
+from test_orchestration import runner
+
+
+def _me(client) -> dict:
+    out = client.get("/api/supervisor")
+    assert out.status_code == 200, out.text
+    return out.json()
+
+
+def _say(client, *lines: str) -> dict:
+    """A message to the supervisor; waits until its turn is over. Returns its run."""
+    me = _me(client)
+    sent = client.post("/api/supervisor/messages", json={"text": "\n".join(lines)})
+    assert sent.status_code == 202, sent.text
+    run_id = sent.json()["run_id"]
+    assert run_id
+    wait_for(lambda: idle(client, me["project_id"]))
+    (run,) = [r for r in runs_of(client, me["project_id"]) if r["id"] == run_id]
+    return run
+
+
+def _tool(name: str, **args) -> str:
+    return f"TOOL {name} {json.dumps(args)}"
+
+
+def _answer(client) -> str:
+    me = _me(client)
+    messages = client.get(f"/api/agents/{me['agent_id']}/conversation").json()["messages"]
+    return "\n".join(m["content"] for m in messages if m["role"] in ("assistant", "tool"))
+
+
+def test_the_system_project_is_in_no_list(client, project):
+    me = _me(client)
+    assert me["project_id"] != project["id"]
+    assert [p["id"] for p in client.get("/api/projects").json()] == [project["id"]]
+    assert me["project_id"] not in {i.get("project_id") for i in client.get("/api/status").json()["issues"]}
+    assert client.post(f"/api/projects/{me['project_id']}/export", json={}).status_code == 404
+    assert client.delete(f"/api/projects/{me['project_id']}").status_code == 403
+    assert _me(client)["agent_id"] == me["agent_id"]  # made once
+
+
+def test_it_answers_while_everything_is_paused(client, project):
+    me = _me(client)
+    assert client.post("/api/pause").status_code == 200
+    run = _say(client, _tool("overview"))
+    assert run["status"] == "succeeded"
+    assert "Demo Project" in runner(client).specs[-1].prompt or "Demo Project" in _answer(client)
+    assert client.get(f"/api/projects/{me['project_id']}/agents").json()[0]["enabled"]
+    assert client.get("/api/pause").json()["moving"] == []  # its turns are not "still moving"
+    spec = runner(client).specs[-1]
+    assert spec.toolset == "none"
+    names = {t.name for t in spec.bridge.tools}
+    assert "propose_ticket" in names and "create_task" not in names and "delegate" not in names
+
+
+def test_it_reads_a_project_with_the_boards_tools(client, project):
+    client.post(f"/api/projects/{project['id']}/tasks", json={"title": "Taxi meter rounds wrong"})
+    _say(client, _tool("look", project="Demo", tool="list_tasks", args={}))
+    assert "Taxi meter rounds wrong" in _answer(client)
+    _say(client, _tool("look", project="Demo", tool="create_task", args={"title": "x"}))
+    assert "Not a reading tool" in _answer(client)
+
+
+def test_a_ticket_is_only_proposed_until_the_user_says_yes(client, project):
+    pid = project["id"]
+    run = _say(client, _tool("propose_ticket", project="Demo Project", title="Dark mode", description="The user wants it", priority="high"))
+    (proposal,) = client.get("/api/supervisor/proposals", params={"open": True}).json()
+    assert proposal["run_id"] == run["id"] and proposal["kind"] == "ticket" and "Dark mode" in proposal["summary"]
+    assert client.get(f"/api/projects/{pid}/tasks").json() == []  # nothing written yet
+
+    done = client.post(f"/api/supervisor/proposals/{proposal['id']}", json={"action": "yes"}).json()["proposal"]
+    assert done["status"] == "done" and "#1" in done["result"]
+    (task,) = client.get(f"/api/projects/{pid}/tasks").json()
+    assert task["title"] == "Dark mode" and task["priority"] == "high"
+    again = client.post(f"/api/supervisor/proposals/{proposal['id']}", json={"action": "yes"}).json()["proposal"]
+    assert again["status"] == "done" and len(client.get(f"/api/projects/{pid}/tasks").json()) == 1  # once
+
+    _say(client, "SAY ok")
+    assert f"P{proposal['id']} (ticket): done" in runner(client).specs[-1].prompt  # it reads what became of it
+
+
+def test_no_and_change(client, project):
+    _say(client, _tool("propose_pause", project="Demo Project"))
+    (first,) = client.get("/api/supervisor/proposals", params={"open": True}).json()
+    assert client.post(f"/api/supervisor/proposals/{first['id']}", json={"action": "no"}).json()["proposal"]["status"] == "declined"
+    assert client.get(f"/api/projects/{project['id']}").json().get("paused_at") is None
+
+    _say(client, _tool("propose_ticket", project="Demo Project", title="Meter"))
+    (second,) = client.get("/api/supervisor/proposals", params={"open": True}).json()
+    out = client.post(f"/api/supervisor/proposals/{second['id']}", json={"action": "change", "text": "priority low"}).json()
+    assert out["proposal"]["status"] == "declined" and out["sent"]["run_id"]
+    me = _me(client)
+    wait_for(lambda: idle(client, me["project_id"]))
+    assert f"Change P{second['id']}: priority low" in runner(client).specs[-1].prompt
+
+
+def test_an_answer_to_a_request(client, project):
+    task = client.post(f"/api/projects/{project['id']}/tasks", json={"title": "Menu", "status": "review"}).json()
+    client.patch(f"/api/tasks/{task['id']}", json={"user_action": "Test it on a phone"})
+    (action,) = client.get(f"/api/tasks/{task['id']}").json()["decisions"]
+    _say(client, _tool("open_requests"))
+    assert f"R{action['id']}" in _answer(client)
+    _say(client, _tool("propose_answer", id=action["id"], text="Works on my phone"))
+    (proposal,) = client.get("/api/supervisor/proposals", params={"open": True}).json()
+    assert client.post(f"/api/supervisor/proposals/{proposal['id']}", json={"action": "yes"}).json()["proposal"]["status"] == "done"
+    (decision,) = client.get(f"/api/tasks/{task['id']}").json()["decisions"]
+    assert decision["status"] == "answered"
+    wait_for(lambda: idle(client, project["id"]))
+
+
+def test_without_room_it_answers_with_the_plain_status(client, project, monkeypatch):
+    import time
+
+    from plainboard.services import accounts
+
+    async def used_up(session, agent):
+        return int(time.time()) + 3600
+
+    monkeypatch.setattr(accounts, "used_up_until", used_up)
+    before = len(runner(client).specs)
+    out = client.post("/api/supervisor/messages", json={"text": "why is nothing running?"}).json()
+    assert out["run_id"] is None and "plain status" in out["plain"] and "Demo Project" in out["plain"]
+    assert len(runner(client).specs) == before  # no model asked
+    assert "plain status" in _answer(client)
+
+
+def test_start_fresh(client, project):
+    _say(client, "SAY hello")
+    _say(client, _tool("propose_ticket", project="Demo Project", title="Old"))
+    assert client.post("/api/supervisor/new").status_code == 204
+    assert client.get("/api/supervisor/proposals", params={"open": True}).json() == []
+    _say(client, "SAY again")
+    assert runner(client).specs[-1].resume_session_id is None
+
+
+def test_only_admins(client, project):
+    assert agents_by_slug(client, project["id"])  # the admin's client works; the rule is admin only
+    from plainboard.services.access import RULES
+
+    (rule,) = [r for r in RULES if r.path == "/api/supervisor"]
+    assert rule.read == "admin"

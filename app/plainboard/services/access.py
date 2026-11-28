@@ -107,6 +107,7 @@ RULES: tuple[Rule, ...] = (
     Rule("/api/settings", Need.USER, Need.ADMIN),  # reading shows no secret, and the UI needs the defaults
     Rule("/api/settings/check/github", Need.CREATOR),
     Rule("/api/settings/telegram", Need.ADMIN),  # the bot and the admin's linked account
+    Rule("/api/supervisor", Need.ADMIN),  # the supervisor (#27-#29): reads every project, so only the admin talks to it
     Rule("/api/telegram/app", Need.PUBLIC),  # the Mini App (#26): Telegram's signed initData of the linked admin (telegram.app_user)
     Rule("/api/settings/attachment-retention", Need.ADMIN),  # what the default retention would delete in the projects that follow it  # a token typed for a new project; the installation's: admins
     # Everyone adds their own subscriptions; who may change one is its owner or an admin (accounts.managed),

@@ -30,6 +30,7 @@ log = logging.getLogger(__name__)
 MANAGER = "manager"
 WORKER = "worker"
 DOC_AGENT = "doc_agent"  # the agent of a doc site (Agent.doc_site_id): a worker that also writes its site's pages
+SUPERVISOR = "supervisor"  # the installation's supervisor (services/supervisor.py): reads every project, only proposes
 VISITOR = "doc_visitor"  # a doc site's assistant for visitors (orchestration/docs_assistant.py): nothing else, and no agent has it
 ALL = (MANAGER, WORKER)
 SEARCH = "search"  # a feature: tools of it go only to agents whose project has it (``RunManager`` names them)
@@ -121,6 +122,8 @@ def role_of(agent: Agent) -> str:
 
 
 def roles_of(agent: Agent) -> frozenset[str]:
+    if getattr(agent, "supervisor", False):
+        return frozenset((SUPERVISOR,))
     if getattr(agent, "doc_site_id", None) is not None:
         return frozenset((WORKER, DOC_AGENT))
     return frozenset((role_of(agent),))
@@ -161,7 +164,7 @@ async def execute(name: str, ctx: ToolContext, raw_args: dict[str, Any] | None) 
 
 
 def _load_modules() -> None:
-    from . import automation, board, docs, docs_assistant, docs_theme, flow, ideas, integrations, jobs, knowledge, project, repos, search, skills, storage, team, todos, scratchpad  # noqa: F401
+    from . import automation, board, docs, docs_assistant, docs_theme, flow, ideas, integrations, jobs, knowledge, project, repos, search, skills, storage, supervisor, team, todos, scratchpad  # noqa: F401
 
 
 _load_modules()
