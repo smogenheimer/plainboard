@@ -202,7 +202,7 @@ def test_a_message_asks_the_supervisor_and_a_proposal_can_be_changed_or_dropped(
     assert "New conversation" in fake.sent()[-1]["text"]
 
 
-def test_without_a_model_a_reply_answers_the_request_directly(client, project, monkeypatch):
+def test_without_a_model_a_reply_is_only_proposed_as_the_answer(client, project, monkeypatch):
     import time
 
     from plainboard.services import accounts
@@ -216,9 +216,20 @@ def test_without_a_model_a_reply_answers_the_request_directly(client, project, m
         return int(time.time()) + 3600
 
     monkeypatch.setattr(accounts, "used_up_until", used_up)
+    client.portal.call(watcher.handle, message("What are my options here?", reply_to=state["open"][str(first)]))
+    assert _decision(client, first)["status"] == "open"  # a question is never taken as the answer
+    note, proposal = fake.sent()[-2:]
+    assert "no model right now" in note["text"]
+    assert "What are my options here?" in proposal["text"]
+    no = proposal["reply_markup"]["inline_keyboard"][0][2]["callback_data"]
+    client.portal.call(watcher.handle, {"update_id": 2, "callback_query": {"id": "q1", "from": ADMIN_TG, "data": no}})
+    assert _decision(client, first)["status"] == "open"
+
     client.portal.call(watcher.handle, message("Neon Harbor", reply_to=state["open"][str(first)]))
-    assert _decision(client, first)["answer_text"] == "Neon Harbor"
-    assert "no model right now" in fake.sent()[-1]["text"]
+    assert _decision(client, first)["status"] == "open"
+    send = fake.sent()[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    client.portal.call(watcher.handle, {"update_id": 3, "callback_query": {"id": "q2", "from": ADMIN_TG, "data": send}})
+    assert (_decision(client, first)["status"], _decision(client, first)["answer_text"]) == ("answered", "Neon Harbor")
     client.portal.call(watcher.handle, message("what is going on?"))
     assert "plain status" in fake.sent()[-1]["text"]
 
