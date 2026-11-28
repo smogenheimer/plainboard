@@ -62,6 +62,14 @@ async def of_project(session: AsyncSession, runners, project: Project) -> list[H
         found.append(HealthIssue(code="manager_off", blocking=True, agent=manager.name, count=open_tickets, **where))
     if await project_service.parallel_limit(session, project) == 0:
         found.append(HealthIssue(code="parallel_zero", blocking=True, **where))
+    from ..models import Repository, Train, TrainStatus
+
+    reviews = await session.scalar(
+        select(func.count(Train.id)).join(Repository, Repository.id == Train.repository_id)
+        .where(Train.project_id == project.id, Train.status == TrainStatus.CHECKING, Train.review_decision_id.is_not(None), Repository.review_gate)
+    ) or 0  # fmt: skip
+    if reviews:  # a quiet board is no riddle: the next landing waits for the user (#31)
+        found.append(HealthIssue(code="review_waiting", blocking=False, count=reviews, **where))
     if not project.auto_wake_manager:
         found.append(HealthIssue(code="auto_wake_off", blocking=False, **where))
     if project.paused_at is None:  # a person's pause pauses the team as well: that says enough
@@ -145,6 +153,7 @@ def describe(issue: HealthIssue) -> str:
         "auto_wake_off": "auto-wake is off: reports and answers do not start the manager, only a chat does.",
         "team_paused": f"{issue.count} members are paused: {issue.detail}.",
         "agent_off": f"{issue.agent} is switched off.",
+        "review_waiting": f"{issue.count} train(s) passed their checks and wait for the user's review before they land.",
         "account_signed_out": f"Subscription {issue.account} is not signed in.",
         "account_used_up": f"Subscription {issue.account} is used up{until}.",
     }.get(issue.code, issue.code)

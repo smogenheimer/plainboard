@@ -2285,6 +2285,10 @@ class RunManager:
         if (proposal := await docs_proposals.of_decision(s, decision.id)) is not None:
             await self._restructure(s, proposal, decision, task)
             return
+        from ..models import Train
+
+        if (repository_id := await s.scalar(select(Train.repository_id).where(Train.review_decision_id == decision.id))) is not None:
+            self.wake_landing(repository_id)  # a train waits for exactly this review (#31): it lands or goes back now
         recipient = decision.requested_by_agent_id or (await agent_service.get_manager(s, project.id)).id
         await inbox.push(s, recipient, f'{prompts.person(author)} decided on ticket #{task.number} ("{decision.question}"): {decision_service.answer_summary(decision)}')
         await self._maybe_wake(s, project, recipient, urgent=True)
