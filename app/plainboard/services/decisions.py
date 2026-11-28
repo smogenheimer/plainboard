@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..events import bus
 from ..models import Attachment, Decision, DecisionKind, DecisionStatus, Task, utcnow
-from ..schemas import DecisionOption, DecisionOut
+from ..schemas import DecisionOption
 from . import board as board_service
 from . import mentions as mention_service
 from .errors import NotFound, ServiceError
@@ -32,7 +32,7 @@ async def get_in_project(session: AsyncSession, project_id: int, decision_id: in
 
 
 async def _publish(session: AsyncSession, decision: Decision, task: Task) -> None:
-    bus.publish(decision.project_id, "decision.upserted", DecisionOut.model_validate(decision))
+    bus.publish(decision.project_id, "decision.upserted", await board_service.decision_out(session, decision))
     await board_service.publish_task(session, task)
 
 
@@ -125,6 +125,7 @@ async def answer(
         raise ServiceError("Pick an option or write an answer")
     if option_index is not None and option_index >= len(decision.options):
         raise ServiceError("Unknown option")
+    await pin_current(session, decision)
     decision.status = DecisionStatus.ANSWERED
     decision.answer_option = option_index
     decision.answer_text = text
@@ -138,10 +139,18 @@ async def answer(
     return decision
 
 
+async def pin_current(session: AsyncSession, decision: Decision) -> None:
+    """Before an answer: the request keeps the versions of its files the user saw and decided on (#21)."""
+    out = await board_service.decision_out(session, decision)
+    decision.attachment_ids = out.attachment_ids
+    decision.options = [{**option, "attachment_ids": shown.attachment_ids} for option, shown in zip(decision.options, out.options, strict=True)]
+
+
 async def respond(session: AsyncSession, runs, decision: Decision, *, option_index: int | None = None, text: str = "", author: str | None = None) -> Decision:
     """The user answers a request, from the web UI or Telegram: an action is done, anything else is answered;
     the agent that asked hears it (``runs``: the RunManager)."""
     if decision.kind == DecisionKind.ACTION:  # done: as the ticket's user action always was
+        await pin_current(session, decision)
         task = await board_service.get_task(session, decision.task_id)
         await board_service.finish_user_action(session, task, text, author, decision=decision)
         await board_service.publish_task(session, task)

@@ -192,7 +192,7 @@ async def upload(task_id: int, session: Session, files: list[UploadFile] = File(
     out = []
     for file in files:
         attachment = await board_service.add_attachment(session, task, file.filename or "file", file.content_type or "", file.file)
-        out.append(AttachmentOut.model_validate(attachment))
+        out.append(await board_service.attachment_out(session, attachment))
     return out
 
 

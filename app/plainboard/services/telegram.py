@@ -311,7 +311,8 @@ async def request_message(session: AsyncSession, decision: Decision) -> tuple[st
         keyboard = {"inline_keyboard": [[{"text": cut(o["label"], 60), "callback_data": f"a:{decision.id}:{i}"}] for i, o in enumerate(decision.options)]}
     else:
         keyboard = None
-    ids = [*decision.attachment_ids, *(a for o in decision.options for a in o.get("attachment_ids", []))]
+    out = await board_service.decision_out(session, decision)  # an open request: the current versions (#21)
+    ids = [*out.attachment_ids, *(a for o in out.options for a in o.attachment_ids)]
     found = list(await session.scalars(select(Attachment).where(Attachment.id.in_(ids)))) if ids else []
     order = {i: n for n, i in enumerate(dict.fromkeys(ids))}
     pictures = sorted((a for a in found if not a.purged_at and a.content_type in IMAGE_TYPES and a.size <= PHOTO_BYTES), key=lambda a: order[a.id])

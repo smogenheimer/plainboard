@@ -701,7 +701,7 @@ def waiting_on(task: TaskOut, pause: str | None) -> tuple[str | None, str]:
 async def task_detail(session: AsyncSession, task: Task) -> TaskDetail:
     (base,) = await task_outs(session, [task])
     detail = TaskDetail.model_validate({**dict(base), "comments": [], "attachments": [], "assignments": [], "decisions": []})
-    detail.decisions = [DecisionOut.model_validate(d) for d in await list_decisions(session, task.id)]
+    detail.decisions = [await decision_out(session, d) for d in await list_decisions(session, task.id)]
     if state := await ticket_state.get(session, task.id):
         detail.state, detail.state_updated_at = state.text, state.updated_at
     # Only the newest comments; older ones are paged in via GET /tasks/{id}/comments.
@@ -941,6 +941,30 @@ async def replaced_among(session: AsyncSession, ids: list[int]) -> dict[int, int
     return {i: await current_version(session, i) for i in ids if i in old}
 
 
+async def current_ids(session: AsyncSession, ids: list[int]) -> list[int]:
+    """These attachments with each replaced one swapped for its current version (#21), in order, each once."""
+    newer = await replaced_among(session, list(ids))
+    return list(dict.fromkeys(newer.get(i, i) for i in ids))
+
+
+async def decision_out(session: AsyncSession, decision: Decision) -> DecisionOut:
+    """A request still open shows the current version of its files (#21); an answered one those it was decided on."""
+    out = DecisionOut.model_validate(decision)
+    if decision.status in (DecisionStatus.OPEN, DecisionStatus.ANNOUNCED):
+        out.attachment_ids = await current_ids(session, out.attachment_ids)
+        for option in out.options:
+            option.attachment_ids = await current_ids(session, option.attachment_ids)
+    return out
+
+
+async def attachment_out(session: AsyncSession, attachment: Attachment) -> AttachmentOut:
+    """One attachment with its version on the ticket (#21), e.g. right after an upload."""
+    out = AttachmentOut.model_validate(attachment)
+    if attachment.task_id is not None:
+        out.version, out.replaced_by = versions(await list_attachments(session, attachment.task_id)).get(attachment.id, (1, None))
+    return out
+
+
 async def add_attachment(
     session: AsyncSession, task: Task, filename: str, content_type: str, data: bytes | BinaryIO, *, agent_id: int | None = None, replaces: int | None = None
 ) -> Attachment:
@@ -950,7 +974,7 @@ async def add_attachment(
     if earlier is not None:
         attachment.replaces_id = earlier
         await session.commit()
-    bus.publish(task.project_id, "attachment.created", AttachmentOut.model_validate(attachment))
+    bus.publish(task.project_id, "attachment.created", await attachment_out(session, attachment))
     await publish_task(session, task)
     return attachment
 
