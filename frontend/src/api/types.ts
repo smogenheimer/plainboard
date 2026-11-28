@@ -105,6 +105,7 @@ export interface Repository {
   check_command: string;
   quick_check_command: string;
   land_first: boolean;
+  review_gate?: boolean;
   /** The branch the base branch is promoted to on request (#129); empty: no promotion step. */
   release_branch: string;
   check_target_seconds?: number;
@@ -996,6 +997,7 @@ export interface FlowRepo {
   base: string;
   /** Branches land before their checks (a development branch). */
   land_first: boolean;
+  review_gate?: boolean;
   /** The median of the last check runs that landed; null until there is one. */
   typical_check_seconds: number | null;
   check_target_seconds: number;

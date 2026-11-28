@@ -148,6 +148,7 @@ class RepositoryCreate(BaseModel):
     check_command: str = Field(default="", max_length=2000)  # decides whether finished branches may land
     quick_check_command: str = Field(default="", max_length=2000)  # run on a branch when it is handed over
     land_first: bool = False  # merge finished branches at once, check the base branch afterwards
+    review_gate: bool = False  # a green train waits for the user's review before it lands (#31)
     release_branch: str = Field(default="", max_length=200, pattern=r"^[^\s~^:?*\[\\]*$")  # promoted to on request (#129); empty: none
     tidy_branches: bool = True  # remove branches whose content is all on the base branch (orchestration/tidy.py)
     check_target_seconds: int = Field(default=0, ge=0, le=7 * 86400)  # how long a check run should take; 0: no target
@@ -166,6 +167,7 @@ class RepositoryUpdate(BaseModel):
     check_command: str | None = Field(default=None, max_length=2000)
     quick_check_command: str | None = Field(default=None, max_length=2000)
     land_first: bool | None = None
+    review_gate: bool | None = None
     release_branch: str | None = Field(default=None, max_length=200, pattern=r"^[^\s~^:?*\[\\]*$")  # "": no promotion step
     tidy_branches: bool | None = None
     check_target_seconds: int | None = Field(default=None, ge=0, le=7 * 86400)  # 0: no target
@@ -498,6 +500,7 @@ class RepositoryOut(ORM):
     check_command: str = ""
     quick_check_command: str = ""
     land_first: bool = False
+    review_gate: bool = False
     release_branch: str = ""
     tidy_branches: bool = True
     check_target_seconds: int = 0

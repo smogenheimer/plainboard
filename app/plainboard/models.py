@@ -376,6 +376,8 @@ class Repository(Timestamps, Base):
     # quick check), and the checks run on the base branch afterwards; a red base is repaired by one
     # assignment. For a development branch. Off: nothing lands before its checks passed (trains).
     land_first: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    # A train that passed its checks waits for the user's review before it lands (#31); not with land_first.
+    review_gate: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     # Remove branches whose content is all on the base branch already, every hour (orchestration/tidy.py).
     tidy_branches: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     tidied_at: Mapped[datetime | None] = mapped_column(DateTime)
@@ -1032,6 +1034,7 @@ class Train(Timestamps, Base):
     failed_checks: Mapped[str] = mapped_column(Text, default="", server_default="")  # names, one per line
     escalated: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())  # the manager was told the base stays red
     rerun_at: Mapped[datetime | None] = mapped_column(DateTime)  # a look at the base branch (size 0): its failed jobs were run once more
+    review_decision_id: Mapped[int | None] = mapped_column(Integer)  # the user's review it waits for (#31, Repository.review_gate)
 
 
 class PromotionStatus(StrEnum):
