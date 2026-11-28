@@ -302,6 +302,7 @@ def test_mcp_servers_config_formats_stdio_http_and_skips_sse(tmp_path):
         mcp_servers=[
             McpServerSpec(name="docs", transport="http", url="https://docs.example/mcp", headers={"X-Key": "1"}),
             McpServerSpec(name="cleartext", transport="http", url="http://docs.example/mcp", headers={"Authorization": "Bearer secret"}),
+            McpServerSpec(name="malformed", transport="http", url="https://[broken"),
             McpServerSpec(name="local_open", transport="http", url="http://localhost:9000/mcp"),
             McpServerSpec(name="events", transport="sse", url="https://events.example/sse", headers={"Auth": "b"}),
             McpServerSpec(name="fs", transport="stdio", command="npx", args=["fs"], env={"FOO": "bar"}),
@@ -314,6 +315,7 @@ def test_mcp_servers_config_formats_stdio_http_and_skips_sse(tmp_path):
     assert by_name["docs"] == {"type": "http", "name": "docs", "url": "https://docs.example/mcp", "headers": [{"name": "X-Key", "value": "1"}]}
     assert by_name["local_open"] == {"type": "http", "name": "local_open", "url": "http://localhost:9000/mcp", "headers": []}
     assert "cleartext" not in by_name  # headers over http:// refused
+    assert "malformed" not in by_name
     assert by_name["fs"] == {"name": "fs", "command": "npx", "args": ["fs"], "env": [{"name": "FOO", "value": "bar"}]}
     assert "events" not in by_name  # SSE skipped when server does not advertise sse: true
 
@@ -567,7 +569,7 @@ async def test_permissions_steering_urgent_interrupt_and_quota(monkeypatch):
     assert events3[-1].type == "result" and events3[-1].is_error and "Go limit" in (events3[-1].error or "")
 
 
-async def test_review_edge_cases_permissions_race_interrupted_max_turns_and_refusal(tmp_path, monkeypatch):
+async def test_review_edge_cases_permissions_race_interrupted_and_refusal(tmp_path, monkeypatch):
     notices.drain("oc1")
     monkeypatch.setattr(opencode_go, "NOTICE_CHECK_SECONDS", 0.01)
     monkeypatch.setattr(opencode_go, "NOTICE_GRACE_SECONDS", 0)
@@ -632,39 +634,12 @@ async def test_review_edge_cases_permissions_race_interrupted_max_turns_and_refu
     assert any(m == "_session/steering" for m, _ in race_cancel_srv.requests)  # second prompt still steered!
     assert ev_cancel[-1].type == "result" and ev_cancel[-1].text == "Done 2"
 
-    # 4. max_turns enforcement: stops tool loop before exceeding budget and blocks follow-up prompts.
-    max_srv = FakeAcpServer(
-        script=[
-            {"method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "name": "read", "kind": "read", "status": "in_progress", "rawInput": {"filePath": "/ws/a.py"}}}},
-            {"method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "x"}}]}}},
-            "wait",
-        ],
-        prompt_results=[{"stopReason": "cancelled"}],
-    )
-    max_events = [e async for e in TurnRunner(max_srv, EventMapper("s1"), spec(max_turns=1), "Read").run()]
-    assert any(m == "session/cancel" for m, _ in max_srv.notifications)
-    assert max_events[-1].type == "result" and max_events[-1].is_error and "maximum turns (1)" in (max_events[-1].error or "")
-
-    # max_turns=1 allows a single text-only turn, without starting a follow-up notice prompt.
-    notices.push("oc1", "Extra after limit")
-    one_srv = FakeAcpServer(
-        script=[
-            {"method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Single step"}}}},
-            "finish_prompt",
-        ],
-        prompt_results=[{"stopReason": "end_turn"}],
-    )
-    one_events = [e async for e in TurnRunner(one_srv, EventMapper("s1"), spec(max_turns=1), "Hi").run()]
-    assert len([m for m, _ in one_srv.requests if m == "session/prompt"]) == 1
-    assert one_events[-1].type == "result" and not one_events[-1].is_error and one_events[-1].text == "Single step"
-    notices.drain("oc1")
-
-    # 5. stopReason="refusal" fails TurnRunner cleanly.
+    # 4. stopReason="refusal" fails TurnRunner cleanly.
     refuse_srv = FakeAcpServer(script=["finish_prompt"], prompt_results=[{"stopReason": "refusal"}])
     refuse_events = [e async for e in TurnRunner(refuse_srv, EventMapper("s1"), spec(), "Hi").run()]
     assert refuse_events[-1].type == "result" and refuse_events[-1].is_error and "refused" in (refuse_events[-1].error or "").lower()
 
-    # 6. Legacy session/set_model: skipped when current_model matches; propagates OpenCodeError when rejected.
+    # 5. Legacy session/set_model: skipped when current_model matches; propagates OpenCodeError when rejected.
     provider = OpenCodeGoProvider()
     legacy_srv = FakeAcpServer([], [])
     await provider._apply_session_options(legacy_srv, "s1", [], "glm-5.3", None, "full", current_model="opencode-go/glm-5.3")
@@ -875,6 +850,22 @@ async def test_end_to_end_fake_acp_subprocess_run_resume_complete_and_check(tmp_
     assert await provider.plan(Credentials(opencode_auth_mode="go_key", opencode_api_key="oc-test-key")) == ("OpenCode Go", 1.0)
 
 
+async def test_opencode_rejects_max_turns_before_starting_acp(tmp_path, monkeypatch):
+    def unexpected_start(*args, **kwargs):
+        pytest.fail("A budgeted run must be rejected before starting ACP")
+
+    monkeypatch.setattr(opencode_go, "AcpServer", unexpected_start)
+    monkeypatch.setattr(opencode_go, "BRIDGE_DIR", tmp_path / "bridge")
+    run = spec(max_turns=1)
+    bridge = ToolBridge(run.bridge, tmp_path)
+    try:
+        with pytest.raises(RuntimeError, match="does not support max_turns"):
+            async for _ in OpenCodeGoProvider().run(run, bridge):
+                pytest.fail("A budgeted run must not emit events")
+    finally:
+        await bridge.aclose()
+
+
 async def test_opencode_cli_updater(tmp_path, monkeypatch):
     installs: list[str] = []
 
@@ -917,6 +908,11 @@ async def test_opencode_cli_updater(tmp_path, monkeypatch):
     monkeypatch.setattr(opencode_cli, "installed", broken_installed)
     assert await opencode_cli.update(tmp_path, check=fails) is None
     assert (tmp_path / "2.5.0").is_dir() and opencode_cli.binary(tmp_path) == str(tmp_path / "2.5.0" / "node_modules" / ".bin" / "opencode")
+
+    # A successful probe without a version uses the same marker fallback.
+    setup_fake("2.5.0", have="unavailable")
+    assert await opencode_cli.update(tmp_path, check=fails) is None
+    assert installs == ["2.5.0"]
 
     # Recovery path: when no managed CLI exists and image CLI fails --version, newest is still installed.
     fresh_root = tmp_path / "fresh"

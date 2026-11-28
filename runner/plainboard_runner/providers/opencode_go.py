@@ -563,7 +563,12 @@ def external_mcp_config(server: McpServerSpec, *, allow_sse: bool = False) -> di
             "env": [{"name": k, "value": v} for k, v in server.env.items()],
         }
     url = (server.url or "").strip()
-    if server.headers and urllib.parse.urlsplit(url).scheme.lower() != "https":
+    try:
+        scheme = urllib.parse.urlsplit(url).scheme
+    except ValueError:
+        log.warning("Skipping remote MCP server '%s': invalid URL", server.name)
+        return None
+    if server.headers and scheme != "https":
         log.warning("Skipping remote MCP server '%s': refusing to send headers over non-HTTPS URL", server.name)
         return None
     if server.transport == "sse":
@@ -1450,21 +1455,14 @@ class TurnRunner:
         self.spec = spec
         self.initial_prompt = initial_prompt
         self.data_home = data_home
-        self.max_turns = spec.max_turns
         self.interrupted = False
         self._steering_in_flight = False
         self._steering_closed = False
-        self._turns_used = 0
-        self._max_turns_hit = False
-
-    def _budget_exhausted(self) -> bool:
-        return self.max_turns is not None and self._turns_used >= self.max_turns
+        self._turns_used = 0  # Estimate for reporting; ACP does not expose every model request.
 
     async def _deliver_notices(self) -> None:
         run_id = self.spec.run_id
-        if not notices.pending(run_id) or self.interrupted or self._max_turns_hit or self._steering_in_flight:
-            return
-        if self._budget_exhausted():
+        if not notices.pending(run_id) or self.interrupted or self._steering_in_flight:
             return
         if self.mapper.open_tools:
             if notices.urgent_waiting(run_id) >= NOTICE_GRACE_SECONDS:
@@ -1502,13 +1500,6 @@ class TurnRunner:
         self.mapper.open_tools.clear()
         return "\n\n".join([INTERRUPTED, *notices.drain(self.spec.run_id)])
 
-    async def _cancel_for_max_turns(self) -> None:
-        if self._max_turns_hit:
-            return
-        self._max_turns_hit = True
-        with contextlib.suppress(Exception):
-            await self.server.notify("session/cancel", {"sessionId": self.mapper.session_id})
-
     async def _run_prompt(self, prompt_text: str) -> AsyncIterator[RunEvent | tuple[str, dict[str, Any]]]:
         self._steering_closed = False
         self._turns_used += 1
@@ -1543,15 +1534,11 @@ class TurnRunner:
                         if tool_wave_done and upd_kind in ("agent_message_chunk", "agent_thought_chunk", "tool_call"):
                             tool_wave_done = False
                             self._turns_used += 1
-                            if self.max_turns is not None and self._turns_used > self.max_turns:
-                                await self._cancel_for_max_turns()
                         finished_before = len(self.mapper._finished_tools)
                         for event in self.mapper.map(method, payload):
                             yield event
                         if len(self.mapper._finished_tools) > finished_before and not self.mapper.open_tools:
                             tool_wave_done = True
-                            if self.max_turns is not None and self._turns_used >= self.max_turns:
-                                await self._cancel_for_max_turns()
                         if upd_kind == "tool_call_update":
                             await self._deliver_notices()
                 elif not prompt_fut.done():
@@ -1629,21 +1616,9 @@ class TurnRunner:
             self.mapper.add_prompt_usage(resp.get("usage"))
             stop_reason = str(resp.get("stopReason") or "end_turn")
 
-            if self._max_turns_hit:
-                for event in self.mapper.flush_text():
-                    yield event
-                res = self.mapper.result(is_error=True, error=f"Reached maximum turns ({self.max_turns})")
-                yield res.model_copy(update={"num_turns": max(res.num_turns, self._turns_used)})
-                return
-
             if stop_reason == "cancelled" and self.interrupted:
                 for event in self.mapper.flush_text():
                     yield event
-                if self._budget_exhausted():
-                    self.interrupted = False
-                    res = self.mapper.result(is_error=True, error=f"Reached maximum turns ({self.max_turns})")
-                    yield res.model_copy(update={"num_turns": max(res.num_turns, self._turns_used)})
-                    return
                 prompt = self._resume_prompt()
                 continue
 
@@ -1664,7 +1639,7 @@ class TurnRunner:
                 yield res.model_copy(update={"num_turns": max(res.num_turns, self._turns_used)})
                 return
 
-            if notices.pending(self.spec.run_id) and not self._budget_exhausted():
+            if notices.pending(self.spec.run_id):
                 prompt = "\n\n".join(notices.drain(self.spec.run_id))
                 continue
 
@@ -1803,6 +1778,9 @@ class OpenCodeGoProvider(Provider):
         return session_id, opened_dict
 
     async def run(self, spec: RunSpec, bridge: ToolBridge) -> AsyncIterator[RunEvent]:
+        # OpenCode handles model requests inside session/prompt; ACP has no model request budget.
+        if spec.max_turns is not None:
+            raise RuntimeError("OpenCode Go does not support max_turns")
         bridge_file = BRIDGE_DIR / f"{uuid.uuid4().hex}.json"
         env = {**tool_env(spec.credentials), **spec.env}
         data_home = SHARED_HOME / "data"

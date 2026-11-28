@@ -194,6 +194,40 @@ def test_notes_and_mcp_servers(client, project):
     assert client.patch(f"/api/projects/{pid}/mcp-servers/{plain_http['id']}", json={"url": "https://mcp.example/mcp", "headers": {"Authorization": "Bearer y"}}).status_code == 200
 
 
+def test_legacy_mcp_server_can_be_disabled_without_editing_settings(client, project):
+    from plainboard.db import sessionmaker
+    from plainboard.models import McpServer
+
+    path = f"/api/projects/{project['id']}/mcp-servers"
+    valid = {"name": "legacy", "transport": "http", "url": "https://mcp.example", "headers": {"Authorization": "Bearer test"}}
+    malformed = client.post(path, json={**valid, "url": "https://[broken"})
+    assert malformed.status_code == 400
+    assert "valid URL" in malformed.json()["detail"]
+    assert client.post(path, json={**valid, "url": "http://mcp.example", "enabled": False}).status_code == 400
+    created = client.post(path, json=valid)
+    assert created.status_code == 201
+    server_id = created.json()["id"]
+
+    async def read_or_seed_legacy(*, seed=False):
+        async with sessionmaker()() as session:
+            server = await session.get(McpServer, server_id)
+            if seed:
+                server.url = "http://mcp.example"
+                await session.commit()
+            return server.headers_enc
+
+    stored = client.portal.call(lambda: read_or_seed_legacy(seed=True))
+    target = f"{path}/{server_id}"
+    for edit in ({"url": "http://other.example"}, {"headers": {"Authorization": "Bearer new"}}):
+        assert client.patch(target, json={"enabled": False, **edit}).status_code == 400
+    disabled = client.patch(target, json={"enabled": False, "url": "http://mcp.example", "headers": {"Authorization": "***"}})
+    assert disabled.status_code == 200
+    assert disabled.json() == {**created.json(), "url": "http://mcp.example", "enabled": False}
+    assert client.portal.call(read_or_seed_legacy) == stored
+    assert client.patch(target, json={"enabled": True}).status_code == 400
+    assert client.patch(target, json={"enabled": True, "url": valid["url"]}).status_code == 200
+
+
 def test_a_read_key_reads_everything_and_changes_nothing(client, project):
     pid = project["id"]
     assert client.patch(f"/api/projects/{pid}", json={"github_token": "ghp_secret"}).status_code == 200

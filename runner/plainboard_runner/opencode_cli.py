@@ -131,9 +131,10 @@ async def update(root: Path = ROOT, check: Callable[[Path], Awaitable[None]] = t
     try:
         have = version_of(await installed(binary(root)))
     except (OSError, RuntimeError):
-        # Preserve an already-selected managed release on transient --version failures, while still
-        # installing when no managed CLI exists and the image CLI is missing or unusable.
-        have = version_of(current) if current else None
+        have = None
+    # Keep the selected release if --version fails or prints something we cannot parse.
+    if have is None and current is not None:
+        have = version_of(current)
     if version_of(newest) is None or (have and version_of(newest) <= have):
         return None
     if (root / "failed").is_file() and (root / "failed").read_text().strip() == newest:
