@@ -51,7 +51,7 @@ def test_the_manager_asks_for_a_review_or_an_action_with_its_kind(client, projec
     pid = project["id"]
     manager = agents_by_slug(client, pid)["manager"]
     task = ticket(client, pid)
-    chat(client, manager["id"], 'TOOL request_decision {"task_number": 1, "kind": "review", "question": "Does the new menu look right?"}')
+    chat(client, manager["id"], 'TOOL request_decision {"task_number": 1, "kind": "review", "question": "Does the new menu look right?", "details": "Open /preview/5173/"}')
     wait_for(lambda: idle(client, pid))
     (review,) = requests_of(client, task["id"])
     assert review["kind"] == "review" and [o["label"] for o in review["options"]] == ["Approve", "Request changes"]
@@ -124,3 +124,28 @@ def test_the_migration_turns_user_actions_into_open_actions_and_back(tmp_path, m
     command.upgrade(migrate.alembic_config(), "head")
     engine.dispose()
     config.get_config.cache_clear()
+
+
+def test_a_decision_or_review_needs_evidence_or_a_reason_an_action_does_not(client, project):
+    """#20: the user decides on what they can see: a file, a link, or the agent says why there is nothing."""
+    pid = project["id"]
+    manager = agents_by_slug(client, pid)["manager"]
+    task = ticket(client, pid)
+
+    def ask(args: dict) -> str:
+        import json
+
+        chat(client, manager["id"], "TOOL request_decision " + json.dumps({"task_number": 1, **args}))
+        wait_for(lambda: idle(client, pid))
+        return [m["meta"]["result"] for m in conversation(client, manager["id"])["messages"] if m["kind"] == "tool"][-1]
+
+    assert "No evidence: attach what the user decides on" in ask({"kind": "review", "question": "Menu ok?"})
+    assert "No evidence" in ask({"question": "Which colour?", "options": [{"label": "Red"}, {"label": "Blue"}]})
+    assert requests_of(client, task["id"]) == []
+
+    assert "is waiting" in ask({"kind": "review", "question": "Menu ok?", "details": "The pull request: https://github.com/o/r/pull/1"})
+    assert "is waiting" in ask({"question": "Which colour?", "options": [{"label": "Red"}], "no_evidence_reason": "Nothing is built yet"})
+    assert "is waiting" in ask({"kind": "action", "question": "Test it on a phone"})
+    asked = {d["question"]: d for d in requests_of(client, task["id"])}
+    assert asked["Which colour?"]["details"] == "_No evidence: Nothing is built yet_"
+    assert set(asked) == {"Menu ok?", "Which colour?", "Test it on a phone"}
