@@ -21,6 +21,7 @@ class SettingDef:
     secret: bool = False
     env: str | None = None  # environment fallback
     managed: bool = False  # set by its own endpoint, not through the settings form
+    private: bool = False  # never in the settings everyone signed in reads (public_view): its own endpoint shows it to admins
 
 
 SETTINGS: dict[str, SettingDef] = {
@@ -86,6 +87,12 @@ SETTINGS: dict[str, SettingDef] = {
     "cleanup_servers_last": SettingDef(None, managed=True),  # servers the memory cleanup stopped last
     # Everything is paused (services/pause.py): who did it, since when, and which members that switched off.
     "pause": SettingDef(None, managed=True),
+    # Telegram (services/telegram.py): the bot, the one linked account (the admin's), and what the watcher keeps.
+    "telegram_bot_token": SettingDef(None, secret=True, managed=True),
+    "telegram_link": SettingDef(None, managed=True, private=True),
+    "telegram_code": SettingDef(None, managed=True, private=True),
+    "telegram_state": SettingDef(None, managed=True, private=True),
+    "telegram_web_url": SettingDef(""),  # where people open PlainBoard: the links in messages lead there
 }
 
 
@@ -142,6 +149,8 @@ async def public_view(session: AsyncSession) -> dict[str, Any]:
     values = await get_all(session)
     out: dict[str, Any] = {}
     for key, definition in SETTINGS.items():
+        if definition.private:
+            continue
         if definition.secret:
             out[key] = bool(rows.get(key) and rows[key].value)
         else:

@@ -9,7 +9,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .api import accounts, auth, browser, chat, docs, docs_api, docs_public, ideas, internal, knowledge, mcp_server, preview, projects, public, questions, repositories, runners, secrets, system, tasks, todos, tokens, users, ws
+from .api import accounts, auth, browser, chat, docs, docs_api, docs_public, ideas, internal, knowledge, mcp_server, preview, projects, public, questions, repositories, runners, secrets, system, tasks, telegram, todos, tokens, users, ws
 from .api.deps import authorize
 from .api.guard import Guard
 from .config import get_config
@@ -28,6 +28,7 @@ from .orchestration.scheduler import Scheduler
 from .orchestration.search_indexer import SearchIndexer
 from .orchestration.limit_pause import LimitPauseWatcher
 from .orchestration.standstill import StandstillWatcher
+from .orchestration.telegram import TelegramWatcher
 from .models import utcnow
 from .security import init_security
 from .services import preview as preview_service
@@ -63,6 +64,7 @@ async def lifespan(app: FastAPI):
     cleanup = app.state.cleanup = CleanupWatcher(sessionmaker(), runs, config.cleanup_interval_seconds)
     search_index = app.state.search = SearchIndexer(sessionmaker(), runs, config.search_interval_seconds)
     docs_watcher = app.state.docs_watcher = DocsWatcher(sessionmaker(), runs, config.docs_interval_seconds)
+    telegram_watcher = app.state.telegram = TelegramWatcher(sessionmaker(), runs, config.telegram_interval_seconds)
     app.state.preview_client = preview.new_client()
     await runs.start()
     scheduler.start()
@@ -76,11 +78,13 @@ async def lifespan(app: FastAPI):
     cleanup.start()
     search_index.start()
     docs_watcher.start()
+    telegram_watcher.start()
     log.info("PlainBoard ready")
     try:
         async with app.state.mcp.run():
             yield
     finally:
+        await telegram_watcher.stop()
         await docs_watcher.stop()
         await search_index.stop()
         await cleanup.stop()
@@ -100,7 +104,7 @@ async def lifespan(app: FastAPI):
 
 
 # Every route of these is checked against its rule in services/access.py before it runs.
-API_MODULES = (auth, system, accounts, users, tokens, projects, public, docs_public, docs_api, repositories, runners, secrets, tasks, todos, chat, questions, ideas, docs, knowledge, internal)
+API_MODULES = (auth, system, telegram, accounts, users, tokens, projects, public, docs_public, docs_api, repositories, runners, secrets, tasks, todos, chat, questions, ideas, docs, knowledge, internal)
 
 
 def create_app() -> FastAPI:

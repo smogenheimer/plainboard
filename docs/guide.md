@@ -108,6 +108,7 @@ whole installation. Everyone finds their own account here; the rest is for admin
 | Pace | How many agents work at the same time per project; how far a manager may raise that |
 | Secrets | Keys and tokens for the agents of all projects |
 | General | Time zone, the notice about newer versions |
+| Telegram | A bot for your phone: live status, your requests with buttons, alarms ([Connect Telegram](#connect-telegram)) |
 | Read access | Keys that can read everything and change nothing |
 
 **Project settings** (in the navigation; on a phone under *More*). For one project, for its owners.
@@ -581,6 +582,27 @@ curl -H "Authorization: Bearer pb_..." https://your-plainboard/api/public/tasks
 `status` is `backlog`, `todo`, `in_progress`, `review` or `done`. The endpoint allows calls from any
 website, and responses may be cached for 60 seconds. The server must be reachable from where you call
 it (see [On a server](#on-a-server)).
+
+## Connect Telegram
+
+A Telegram bot puts PlainBoard on your phone. One pinned message shows the status and is edited, not resent
+(edits do not ring): what keeps work from running, how full each subscription is, and per project what runs,
+what waits for you and what will be asked later. Its *Refresh* button updates it at once. Every request for you
+comes as a message of its own, with its current pictures and its options as buttons; reply to the message to
+answer in your own words. Alarms (a pause, a runner gone, a subscription signed out or used up, a switched-off
+manager with open tickets), landed tickets, red check runs, failed turns and standstills come as messages too.
+An answer in Telegram is the same as one in the browser, and a request answered in the browser says so in
+Telegram.
+
+1. In Telegram, create a bot with **@BotFather** (`/newbot`) and copy its token.
+2. **PlainBoard settings → Telegram**: paste the token and save. Telegram confirms it first.
+3. **Make a code** and send it to your bot within 15 minutes. That links your Telegram account to you as admin;
+   from then on the bot hears nobody else.
+4. Optional: **PlainBoard's address**, where you open PlainBoard (for example your tailnet or VPN address).
+   Messages then link to the ticket.
+
+PlainBoard asks Telegram for new messages itself (long polling), so nothing has to be reachable from outside.
+`/status` sends the status anew. Removing the token removes the link as well.
 
 ## MCP server: PlainBoard in your own AI client
 

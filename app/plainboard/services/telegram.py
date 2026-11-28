@@ -1,0 +1,293 @@
+"""Telegram (#23-#25): PlainBoard on the admin's phone. A bot, one linked account, nothing reachable from outside.
+
+The bot talks only to the admin who linked it (a one-time code from the settings); every other Telegram user is
+ignored. What it shows is read from the database, the same as the board: one pinned status message that is edited,
+not resent, and one notifying message per request, alarm, landing and failure. Answers go through the same service
+as the web UI (``decisions.respond``). The watcher that polls lives in ``orchestration/telegram.py``; this holds
+the Bot API client, the settings and the texts. Telegram's HTML subset only (b i u s code pre a blockquote).
+"""
+
+from __future__ import annotations
+
+import html
+import secrets
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import httpx
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..models import Attachment, Decision, DecisionKind, DecisionStatus, Project, Run, RunStatus, Task, User, utcnow
+from . import board as board_service
+from . import health as health_service
+from . import limits as limits_service
+from . import settings as settings_service
+from .errors import ServiceError
+
+API = "https://api.telegram.org"
+CODE_MINUTES = 15
+CODE_TRIES = 5  # wrong codes before the code is void: a guess must come from the settings page
+TEXT_LIMIT = 4096
+CAPTION_LIMIT = 1024
+PHOTO_LIMIT = 10  # a media group holds up to ten
+PHOTO_BYTES = 10 * 1024 * 1024
+IMAGE_TYPES = ("image/png", "image/jpeg", "image/webp", "image/gif")
+TITLES = {DecisionKind.DECISION: "Decision", DecisionKind.REVIEW: "Review", DecisionKind.ACTION: "For you to do"}
+
+
+class TelegramError(Exception):
+    def __init__(self, message: str, code: int = 0):
+        super().__init__(message)
+        self.code = code
+
+
+class Bot:
+    """The Bot API, as far as PlainBoard uses it."""
+
+    def __init__(self, token: str, client: httpx.AsyncClient):
+        self._token = token
+        self._client = client
+
+    async def call(self, method: str, wait: float = 30, files: dict[str, tuple[str, bytes, str]] | None = None, **params: Any) -> Any:
+        """``wait``: seconds for the HTTP call (``timeout`` is getUpdates' own parameter)."""
+        url = f"{API}/bot{self._token}/{method}"
+        try:
+            if files:
+                import json
+
+                data = {k: v if isinstance(v, str) else json.dumps(v) for k, v in params.items() if v is not None}
+                resp = await self._client.post(url, data=data, files=files, timeout=wait)
+            else:
+                resp = await self._client.post(url, json={k: v for k, v in params.items() if v is not None}, timeout=wait)
+        except httpx.HTTPError as exc:
+            raise TelegramError(f"Telegram not reachable: {type(exc).__name__}") from None
+        try:
+            body = resp.json()
+        except ValueError:
+            raise TelegramError(f"Telegram answered {resp.status_code}", resp.status_code) from None
+        if not body.get("ok"):
+            raise TelegramError(str(body.get("description") or resp.status_code)[:300], int(body.get("error_code") or resp.status_code))
+        return body.get("result")
+
+
+# --- settings ---------------------------------------------------------------------------------
+
+
+async def token(session: AsyncSession) -> str | None:
+    return await settings_service.get(session, "telegram_bot_token")
+
+
+async def link(session: AsyncSession) -> dict | None:
+    """The linked account: PlainBoard user id, Telegram chat and user id, and the names."""
+    return await settings_service.get(session, "telegram_link")
+
+
+async def state(session: AsyncSession) -> dict:
+    return dict(await settings_service.get(session, "telegram_state") or {})
+
+
+async def save_state(session: AsyncSession, value: dict) -> None:
+    await settings_service.update(session, {"telegram_state": value}, managed=True)
+
+
+async def set_token(session: AsyncSession, client: httpx.AsyncClient, value: str) -> dict:
+    """Store the bot's token after Telegram confirmed it; "" removes the bot and its link."""
+    value = value.strip()
+    if not value:
+        await settings_service.update(session, {"telegram_bot_token": None, "telegram_link": None, "telegram_code": None, "telegram_state": None}, managed=True)
+        return {}
+    try:
+        me = await Bot(value, client).call("getMe", wait=15)
+    except TelegramError as exc:
+        raise ServiceError(f"Telegram does not accept this token: {exc}") from None
+    changed = value != await token(session)
+    values: dict[str, Any] = {"telegram_bot_token": value, "telegram_state": {"bot": me.get("username", "")}}
+    if changed:  # another bot: the link was with the old one
+        values |= {"telegram_link": None, "telegram_code": None}
+    await settings_service.update(session, values, managed=True)
+    return me
+
+
+async def new_code(session: AsyncSession, user: User) -> dict:
+    """A one-time code that links the Telegram account it is sent from to this (admin) user."""
+    if not await token(session):
+        raise ServiceError("Set the bot's token first")
+    code = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(8))
+    expires = utcnow() + timedelta(minutes=CODE_MINUTES)
+    await settings_service.update(session, {"telegram_code": {"code": code, "user_id": user.id, "expires": expires.isoformat(), "tries": 0}}, managed=True)
+    return {"code": code, "expires_at": expires}
+
+
+async def try_code(session: AsyncSession, text: str, chat_id: int, tg_user: dict) -> str | None:
+    """Link the sender when ``text`` is the open code. Returns the linked user's name, or None."""
+    pending = await settings_service.get(session, "telegram_code")
+    if not pending or datetime.fromisoformat(pending["expires"]) < utcnow():
+        return None
+    if text.strip().upper() != pending["code"]:
+        pending["tries"] = pending.get("tries", 0) + 1
+        await settings_service.update(session, {"telegram_code": pending if pending["tries"] < CODE_TRIES else None}, managed=True)
+        return None
+    user = await session.get(User, pending["user_id"])
+    if user is None or not user.is_admin:
+        return None
+    name = " ".join(filter(None, [tg_user.get("first_name"), tg_user.get("last_name")])) or tg_user.get("username") or ""
+    await settings_service.update(
+        session,
+        {"telegram_link": {"user_id": user.id, "chat_id": chat_id, "tg_user_id": tg_user["id"], "name": user.name, "tg_name": name, "at": utcnow().isoformat()},
+         "telegram_code": None},
+        managed=True,
+    )  # fmt: skip
+    return user.name
+
+
+async def unlink(session: AsyncSession) -> None:
+    keep = {k: v for k, v in (await state(session)).items() if k == "bot"}
+    await settings_service.update(session, {"telegram_link": None, "telegram_code": None, "telegram_state": keep}, managed=True)
+
+
+async def view(session: AsyncSession) -> dict:
+    linked = await link(session)
+    pending = await settings_service.get(session, "telegram_code")
+    return {
+        "has_token": bool(await token(session)),
+        "bot": (await state(session)).get("bot", ""),
+        "linked": {"name": linked["name"], "tg_name": linked.get("tg_name", "")} if linked else None,
+        "code_pending": bool(pending and datetime.fromisoformat(pending["expires"]) >= utcnow()),
+        "web_url": await settings_service.get(session, "telegram_web_url"),
+    }
+
+
+# --- texts ------------------------------------------------------------------------------------
+
+
+def esc(text: str | None) -> str:
+    return html.escape(text or "", quote=False)
+
+
+def cut(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+async def web_link(session: AsyncSession, project_id: int | None = None, task_id: int | None = None, label: str = "Open in PlainBoard") -> str:
+    base = (await settings_service.get(session, "telegram_web_url") or "").rstrip("/")
+    if not base:
+        return ""
+    query = "&".join(f"{k}={v}" for k, v in (("project", project_id), ("task", task_id)) if v)
+    return f'<a href="{html.escape(base + "/" + ("?" + query if query else ""))}">{esc(label)}</a>'
+
+
+async def _zone(session: AsyncSession) -> ZoneInfo:
+    try:
+        return ZoneInfo(await settings_service.get(session, "timezone") or "UTC")
+    except Exception:
+        return ZoneInfo("UTC")
+
+
+def _local(at: datetime | int | None, zone: ZoneInfo, now: datetime) -> str:
+    if at is None:
+        return ""
+    moment = datetime.fromtimestamp(at, UTC) if isinstance(at, int) else at.replace(tzinfo=UTC)
+    local = moment.astimezone(zone)
+    return f"{local:%H:%M}" if local.date() == now.astimezone(zone).date() else f"{local:%a %H:%M}"
+
+
+WINDOWS = {"five_hour": "5h", "seven_day": "7d"}
+
+
+async def status_body(session: AsyncSession, runners) -> str:
+    """The live status without its time: health, subscriptions, and per project running / for you / later."""
+    zone, now = await _zone(session), datetime.now(UTC)
+    out = await health_service.check(session, runners, None)
+    lines = ["<b>PlainBoard</b>"]
+    if out.issues:
+        lines += [("⛔ " if i.blocking else "⚠️ ") + esc(health_service.describe(i)) for i in out.issues]
+    else:
+        lines.append("✅ Nothing is paused, every runner is connected.")
+    limits = await limits_service.current(session)
+    shown = []
+    for account in limits.accounts:
+        parts = [
+            f"{WINDOWS.get(w.name, w.name)}{' ' + esc(w.model) if w.model else ''} {round(w.utilization * 100)}%"
+            + (f" (resets {_local(w.resets_at, zone, now)})" if w.resets_at else "")
+            for w in account.windows
+        ]
+        if parts:
+            shown.append(f"{esc(account.label)}: " + ", ".join(parts))
+    if shown:
+        lines += ["", "<b>Subscriptions</b>", *shown]
+    counts = await _per_project(session)
+    if counts:
+        lines += ["", "<b>Projects</b>"]
+        for name, running, asked, later in counts:
+            facts = [f"{running} running" if running else "", f"<b>{asked} for you</b>" if asked else "", f"{later} later" if later else ""]
+            lines.append(f"{esc(name)}: " + (" · ".join(f for f in facts if f) or "quiet"))
+    return "\n".join(lines)
+
+
+async def _per_project(session: AsyncSession) -> list[tuple[str, int, int, int]]:
+    projects = list(await session.scalars(select(Project).order_by(Project.name)))
+    running = dict((await session.execute(select(Run.project_id, func.count()).where(Run.status == RunStatus.RUNNING).group_by(Run.project_id))).all())
+    asked: dict[int, int] = {}
+    later: dict[int, int] = {}
+    q = select(Decision.project_id, Decision.status, func.count()).where(Decision.status.in_((DecisionStatus.OPEN, DecisionStatus.ANNOUNCED))).group_by(Decision.project_id, Decision.status)
+    for pid, status, count in (await session.execute(q)).all():
+        (asked if status == DecisionStatus.OPEN else later)[pid] = count
+    return [(p.name, running.get(p.id, 0), asked.get(p.id, 0), later.get(p.id, 0)) for p in projects]
+
+
+async def status_text(session: AsyncSession, body: str) -> str:
+    zone = await _zone(session)
+    stamp = datetime.now(UTC).astimezone(zone)
+    return cut(f"{body}\n\n<i>As of {stamp:%H:%M}</i>", TEXT_LIMIT)
+
+
+REFRESH = {"inline_keyboard": [[{"text": "Refresh", "callback_data": "r"}]]}
+
+
+async def request_message(session: AsyncSession, decision: Decision) -> tuple[str, dict | None, list[Attachment]]:
+    """The text, buttons and current pictures of a request."""
+    task = await session.get(Task, decision.task_id)
+    project = await session.get(Project, decision.project_id)
+    where = f"{esc(project.name if project else '')} #{task.number if task else '?'} {esc(task.title if task else '')}"
+    lines = [f"<b>{TITLES.get(decision.kind, 'Request')}</b> · {where}", "", f"<b>{esc(decision.question)}</b>"]
+    if decision.details:
+        lines += ["", esc(cut(decision.details, 1500))]
+    for i, option in enumerate(decision.options, 1):
+        if option.get("description"):
+            lines.append(f"{i}. <b>{esc(option['label'])}</b>: {esc(cut(option['description'], 300))}")
+    if link_ := await web_link(session, decision.project_id, decision.task_id):
+        lines += ["", link_]
+    lines += ["", "<i>Reply to this message to answer in your own words.</i>" if decision.kind != DecisionKind.ACTION else "<i>Press Done when it is done; a reply adds a note.</i>"]
+    if decision.kind == DecisionKind.ACTION:
+        keyboard = {"inline_keyboard": [[{"text": "Done", "callback_data": f"a:{decision.id}:-1"}]]}
+    elif decision.options:
+        keyboard = {"inline_keyboard": [[{"text": cut(o["label"], 60), "callback_data": f"a:{decision.id}:{i}"}] for i, o in enumerate(decision.options)]}
+    else:
+        keyboard = None
+    ids = [*decision.attachment_ids, *(a for o in decision.options for a in o.get("attachment_ids", []))]
+    found = list(await session.scalars(select(Attachment).where(Attachment.id.in_(ids)))) if ids else []
+    order = {i: n for n, i in enumerate(dict.fromkeys(ids))}
+    pictures = sorted((a for a in found if not a.purged_at and a.content_type in IMAGE_TYPES and a.size <= PHOTO_BYTES), key=lambda a: order[a.id])
+    return cut("\n".join(lines), TEXT_LIMIT), keyboard, pictures[:PHOTO_LIMIT]
+
+
+def outcome(decision: Decision, by_telegram: bool = False) -> str:
+    if decision.status == DecisionStatus.ANSWERED:
+        from .decisions import answer_summary
+
+        said = "Done" if decision.kind == DecisionKind.ACTION else answer_summary(decision)
+        return f"✅ <b>{esc(said)}</b>" + ("" if by_telegram else " <i>(answered in PlainBoard)</i>")
+    if decision.status == DecisionStatus.WITHDRAWN:
+        return "<i>Withdrawn: no longer needed.</i>"
+    return ""
+
+
+def photo_file(attachment: Attachment) -> tuple[str, bytes, str] | None:
+    path: Path = board_service.storage_path(attachment)
+    try:
+        return attachment.filename, path.read_bytes(), attachment.content_type
+    except OSError:
+        return None

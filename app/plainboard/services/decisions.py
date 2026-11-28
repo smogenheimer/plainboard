@@ -138,6 +138,20 @@ async def answer(
     return decision
 
 
+async def respond(session: AsyncSession, runs, decision: Decision, *, option_index: int | None = None, text: str = "", author: str | None = None) -> Decision:
+    """The user answers a request, from the web UI or Telegram: an action is done, anything else is answered;
+    the agent that asked hears it (``runs``: the RunManager)."""
+    if decision.kind == DecisionKind.ACTION:  # done: as the ticket's user action always was
+        task = await board_service.get_task(session, decision.task_id)
+        await board_service.finish_user_action(session, task, text, author, decision=decision)
+        await board_service.publish_task(session, task)
+        await runs.user_action_done(session, task, decision.question, text, author)
+        return decision
+    await answer(session, decision, option_index=option_index, text=text, author_name=author)
+    await runs.decision_answered(session, decision, author)
+    return decision
+
+
 async def withdraw(session: AsyncSession, decision: Decision) -> Decision:
     if decision.status not in (DecisionStatus.OPEN, DecisionStatus.ANNOUNCED):
         raise ServiceError("This decision is already closed", 409)

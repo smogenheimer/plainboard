@@ -32,6 +32,7 @@ class Config(BaseSettings):
     allowed_origins: str = ""  # further origins (comma separated) whose pages may use the signed-in API and sockets
     scheduler_interval_seconds: float = 20.0
     job_watch_interval_seconds: float = 10.0
+    telegram_interval_seconds: float = 60.0  # the Telegram status and pushes (orchestration/telegram.py): at most this often
     limits_interval_seconds: float = 900.0  # how often the plan limits of all subscriptions are read
     limit_pause_interval_seconds: float = 60.0  # how often projects are paused before their limits, or resumed
     landing_interval_seconds: float = 30.0  # how often trains of finished branches are looked at
