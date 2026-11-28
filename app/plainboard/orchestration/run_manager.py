@@ -1612,7 +1612,8 @@ class RunManager:
             # Projects a person paused for good. Read from the database with every look: whoever queued
             # a turn for one of them (a chat, a schedule, a report), it does not start.
             resting = set(await s.scalars(select(Project.id).where(Project.paused_at.is_not(None)))) if queued else set()
-            # Projects whose subscriptions are all nearly used up (services/limit_pause.py): a chat with the user still starts.
+            # Projects whose subscriptions are all nearly used up (services/limit_pause.py). A chat still starts here and is
+            # refused in _prepare while the rest is the supervisor's (accounts.kept_back).
             limited = set(await s.scalars(select(Project.id).where(Project.limit_paused_at.is_not(None), Project.limit_pause))) if queued else set()
             # The supervisor's project (#27): no pause holds it, and it takes no slot. Its moments are the ones where nothing else runs.
             system = await supervisor_service.system_ids(s) if queued else set()
