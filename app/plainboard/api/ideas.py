@@ -165,8 +165,10 @@ async def answer_question(project_id: int, idea_id: int, body: IdeaAnswer, sessi
     """The answer to the model's question about the idea; the model works it in."""
     project = await project_service.get(session, project_id)
     idea = await idea_service.get(session, project_id, idea_id)
-    change = await runs.ideas.answer(session, project, idea, body.option_index, body.text, who.name)
-    return await idea_service.change_out(session, change, with_ideas=True)
+    change, error = await runs.ideas.answer(session, project, idea, body.option_index, body.text, who.name)
+    out = await idea_service.change_out(session, change, with_ideas=True)
+    out.error = error
+    return out
 
 
 @router.delete("/{idea_id}/question", response_model=IdeaOut)

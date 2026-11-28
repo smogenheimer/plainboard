@@ -108,6 +108,8 @@ class ContextManager:
         todos = prompts.todo_block(todo_items, todo_total)
 
         def sections() -> dict[str, str]:
+            if agent.supervisor:
+                return prompts.supervisor_sections(agent, conv.summary)
             return prompts.system_prompt_sections(
                 project,
                 agent,

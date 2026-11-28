@@ -14,14 +14,18 @@ async def push(session: AsyncSession, agent_id: int, text: str) -> None:
 
 
 async def consume(session: AsyncSession, agent_id: int) -> list[str]:
-    items = (
+    return [item.text for item in await consume_items(session, agent_id)]
+
+
+async def consume_items(session: AsyncSession, agent_id: int) -> list[InboxItem]:
+    items = list(
         await session.scalars(select(InboxItem).where(InboxItem.agent_id == agent_id, InboxItem.consumed_at.is_(None)).order_by(InboxItem.id))
-    ).all()
+    )
     now = utcnow()
     for item in items:
         item.consumed_at = now
     await session.commit()
-    return [item.text for item in items]
+    return items
 
 
 async def pending_count(session: AsyncSession, agent_id: int) -> int:

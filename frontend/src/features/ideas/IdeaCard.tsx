@@ -3,7 +3,7 @@ import { ArrowRight, Check, Copy, GripVertical, Loader2, MessageCircleQuestion, 
 import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { api, errorMessage } from "../../api/client";
-import { showIdeaChange } from "../../api/events";
+import { showIdeaChange, showIdeaNote } from "../../api/events";
 import type { Idea, IdeaChange } from "../../api/types";
 import { IconButton, Input } from "../../components/ui";
 
@@ -206,7 +206,9 @@ export function IdeaQuestion({ idea, canWrite }: { idea: Idea; canWrite: boolean
     setBusy(true);
     setError("");
     try {
-      showIdeaChange(await api.post<IdeaChange>(`${base}/answer`, body));
+      const change = await api.post<IdeaChange>(`${base}/answer`, body);
+      showIdeaChange(change);
+      if (change.error) showIdeaNote({ project_id: idea.project_id, error: change.error, text: t("ideas.answerUnread", { error: change.error }) });
     } catch (err) {
       setError(errorMessage(err));
     } finally {

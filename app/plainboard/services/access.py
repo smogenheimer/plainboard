@@ -49,7 +49,7 @@ PROJECT_RANK = {Need.VIEWER: 1, Need.MEMBER: 2, Need.OWNER: 3}
 READS = ("GET", "HEAD", "OPTIONS")
 # What a read key never gets, although it is a GET: the keys themselves, the provider accounts and
 # their sign-in, and what is fetched with the installation's GitHub token.
-READ_KEY_HIDDEN = ("/api/access-keys", "/api/accounts", "/api/github", "/api/projects/{project_id}/github", "/api/tokens")
+READ_KEY_HIDDEN = ("/api/access-keys", "/api/accounts", "/api/github", "/api/projects/{project_id}/github", "/api/tokens", "/api/supervisor")
 # What a personal token never reaches: tokens and keys are made in the browser, by the person signed in.
 TOKEN_HIDDEN = ("/api/tokens", "/api/access-keys", "/api/auth/me")
 
@@ -107,6 +107,7 @@ RULES: tuple[Rule, ...] = (
     Rule("/api/settings", Need.USER, Need.ADMIN),  # reading shows no secret, and the UI needs the defaults
     Rule("/api/settings/check/github", Need.CREATOR),
     Rule("/api/settings/telegram", Need.ADMIN),  # the bot and the admin's linked account
+    Rule("/api/supervisor", Need.ADMIN),  # the supervisor (#27-#29): reads every project, so only the admin talks to it
     Rule("/api/telegram/app", Need.PUBLIC),  # the Mini App (#26): Telegram's signed initData of the linked admin (telegram.app_user)
     Rule("/api/settings/attachment-retention", Need.ADMIN),  # what the default retention would delete in the projects that follow it  # a token typed for a new project; the installation's: admins
     # Everyone adds their own subscriptions; who may change one is its owner or an admin (accounts.managed),

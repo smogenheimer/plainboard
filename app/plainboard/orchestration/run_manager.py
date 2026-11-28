@@ -89,6 +89,7 @@ from ..services import search as search_service
 from ..services import accounts as account_service
 from ..services import limits as limits_service
 from ..services import settings as settings_service
+from ..services import supervisor as supervisor_service
 from ..services.errors import NotFound, ServiceError, WaitEnded
 from ..services.util import truncate
 from ..tools import registry
@@ -485,6 +486,8 @@ class RunManager:
             for runner_id in self.runners.in_use()[1:]:
                 self.runners.away_since.setdefault(runner_id, time.monotonic())  # until it connects
         await self._recover_interrupted()
+        async with self._sm() as s:
+            await supervisor_service.recover(s)  # proposals a restart cut off while they were carried out
         await self.settle_open_assignments()  # an assignment that waited for a job when the app stopped must not wait forever
         self._dispatcher = asyncio.create_task(self._dispatch_loop(), name="run-dispatcher")
         self._wake.set()
@@ -1099,6 +1102,8 @@ class RunManager:
                 if account is None and (why := await account_service.shut_out(s, manager.provider, manager)):
                     log.info("Skipping ticket state for %s: %s", task_id, why)
                     return
+                if account_service.kept_back(account, await limits_service.windows(s), manager, manager.summary_model):
+                    return  # the rest is the supervisor's; written later
                 values = await settings_service.get_all(s)
                 credentials = settings_service.credentials(values, account=account_service.fields(account))
                 before = await ticket_state.text_for(s, task.id)
@@ -1273,6 +1278,8 @@ class RunManager:
         whoever asks for it: the turns that run are told to wrap up, the background jobs are stopped,
         and what is queued or gets queued waits. Unlike "pause everything" it does not end by itself.
         Saved at once; telling the turns and stopping the jobs goes on in the background (``_rest_project``)."""
+        if project.system:
+            raise ServiceError("The supervisor is never paused")
         project.paused_at, project.paused_by = project.paused_at or utcnow(), project.paused_by or by
         await s.commit()
         await flow_log.record(s, project.id, "project.paused", by=by)
@@ -1610,8 +1617,11 @@ class RunManager:
             # Projects a person paused for good. Read from the database with every look: whoever queued
             # a turn for one of them (a chat, a schedule, a report), it does not start.
             resting = set(await s.scalars(select(Project.id).where(Project.paused_at.is_not(None)))) if queued else set()
-            # Projects whose subscriptions are all nearly used up (services/limit_pause.py): a chat with the user still starts.
+            # Projects whose subscriptions are all nearly used up (services/limit_pause.py). A chat still starts here and is
+            # refused in _prepare while the rest is the supervisor's (accounts.kept_back).
             limited = set(await s.scalars(select(Project.id).where(Project.limit_paused_at.is_not(None), Project.limit_pause))) if queued else set()
+            # The supervisor's project (#27): no pause holds it, and it takes no slot. Its moments are the ones where nothing else runs.
+            system = await supervisor_service.system_ids(s) if queued else set()
             # A paused agent keeps its assignments in the queue; only its turn to wrap up still runs.
             paused = set(await s.scalars(select(Agent.id).where(~Agent.enabled))) if queued else set()
             # An agent finishes its open assignment before it starts another one.
@@ -1642,14 +1652,14 @@ class RunManager:
                 return 3, run.id
 
             candidates = [
-                (r.id, r.agent_id, r.project_id, r.parent_run_id is not None, r.agent_id in managers)
+                (r.id, r.agent_id, r.project_id, r.parent_run_id is not None, r.agent_id in managers or r.project_id in system)
                 for r in sorted(queued, key=order)
                 # A repair for landing does not wait for the agent's open assignment: that one may wait for
                 # exactly this landing, and the two would wait for each other for good.
                 if not (r.trigger == RunTrigger.ASSIGNMENT and r.agent_id in occupied and r.assignment_id not in fixes) and not (r.agent_id in paused and r.assignment_id and not r.stop_requested_at)
                 and not gathering(r)
                 # Everything is paused: only what wraps up still starts, and the answer a turn that wraps up waits for.
-                and not ((self.paused or r.project_id in resting) and not r.stop_requested_at and r.parent_run_id is None)
+                and not ((self.paused or r.project_id in resting) and not r.stop_requested_at and r.parent_run_id is None and r.project_id not in system)
                 and not (r.project_id in limited and r.trigger != RunTrigger.CHAT and not r.stop_requested_at and r.parent_run_id is None)
                 # An external runner that is away: its turns wait for it in the queue. One that runs idle to
                 # update itself still starts what a running turn waits for (an answer) and what wraps up.
@@ -1843,7 +1853,8 @@ class RunManager:
             await s.commit()
             await s.refresh(run)  # a chat message may have joined until now
 
-            updates = await inbox.consume(s, agent.id)
+            consumed = await inbox.consume_items(s, agent.id)
+            updates = [item.text for item in consumed]
             self._job_news.discard(agent.id)
             self._comment_news.pop(agent.id, None)
             files = await board_service.chat_attachments(s, project.id, run.attachment_ids) if run.attachment_ids else []
@@ -1952,6 +1963,14 @@ class RunManager:
             account = await account_service.pick(s, agent.provider, agent, conv, fresh=turn.resume_session_id is None, where=where)
             if account is None and (why := await account_service.shut_out(s, agent.provider, agent) or await account_service.not_signed_in(s, agent.provider, agent, where)):
                 raise RuntimeError(why)  # the turn fails with the reason, instead of at the provider for a missing key
+            # The rest of a subscription is the supervisor's (#27). Other turns are held in the queue before that
+            # (_held_by_limits); chats and nested turns need an answer now, so they are refused here.
+            if (run.trigger == RunTrigger.CHAT or run.parent_run_id is not None) and not run.stop_requested_at and account_service.kept_back(account, await limits_service.windows(s), agent):
+                if consumed and not agent.is_manager:  # _give_back_updates already handles managers
+                    for item in consumed:
+                        item.consumed_at = None
+                    await s.commit()
+                raise RuntimeError(RESERVED)
             if account:
                 conv.account_key, run.account_key = account.key, account.key
                 await s.commit()
@@ -2503,6 +2522,12 @@ async def _overload_backoff(s: AsyncSession, agent_id: int) -> float | None:
     now = time.time()
     ends = [w["until"] for w in waits if w and w.get("reason") == "overload" and not w.get("resumed") and (w.get("until") or 0) > now]
     return min(ends) if ends else None
+
+
+RESERVED = (
+    "Every subscription this agent may use is at least 95 % used. The last 5 % is kept for the supervisor, so it can still "
+    "answer. Send it again when a subscription has room (its window resets), or add another subscription or an API key."
+)
 
 
 def _overloaded(error: str | None) -> bool:

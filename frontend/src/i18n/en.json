@@ -502,6 +502,25 @@
     "publicUrl": "Mini App address (optional)",
     "publicUrlHint": "A public https:// address of this PlainBoard. The bot then opens status and requests as an app in Telegram. Your reverse proxy only needs to forward /tg, /assets and /api/telegram/app (see the guide)."
   },
+  "supervisor": {
+    "loadOlderProposals": "Load older pending proposals",
+    "title": "Supervisor",
+    "description": "Ask PlainBoard itself: why nothing runs, what waits for you; it proposes changes with buttons",
+    "intro": "The supervisor is PlainBoard's own assistant. It reads every project, keeps running while everything is paused, and has the last 5 % of every subscription to itself. It never changes anything on its own: what it suggests shows up here with buttons. This is the same conversation as in Telegram.",
+    "empty": "Ask something, e.g. \"Why is nothing running?\" or \"What is waiting for me?\"",
+    "placeholder": "Message to the supervisor",
+    "send": "Send",
+    "new": "Start a new conversation",
+    "fresh": "New conversation",
+    "change": "Change",
+    "changePlaceholder": "What should change?",
+    "sendChange": "Send",
+    "no": "No",
+    "yes": { "default": "Yes", "ticket": "Create", "comment": "Comment", "answer": "Send answer", "message": "Send", "pause": "Pause", "resume": "Resume" },
+    "status": { "working": "being carried out", "done": "done", "declined": "declined", "failed": "failed" },
+    "model": "Model",
+    "modelHint": "Default: the installation's summary model, small and cheap. Give it a subscription of its own under Subscriptions if you want it apart from the projects."
+  },
   "tgApp": {
     "notSignedIn": "Open this page from your PlainBoard bot in Telegram. Only the account linked in PlainBoard's settings gets in.",
     "refresh": "Refresh",
@@ -1955,6 +1974,7 @@
     "topics_other": "{{count}} topics",
     "rearrange": "Rearrange",
     "sortFailed": "The AI could not sort the ideas: {{error}}",
+    "answerUnread": "Your answer was added to the idea as written; the AI could not work it in: {{error}}",
     "placeholder": "Add an idea…",
     "placeholderFirst": "What comes to mind?",
     "attach": "Add pictures or files",

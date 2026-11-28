@@ -35,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..events import bus
 from ..models import Agent, Idea, IdeaChange, IdeaStatus, Project, Run, RunStatus, RunTrigger, utcnow
 from ..services import accounts as account_service
+from ..services import limits as limits_service
 from ..services import agents as agent_service
 from ..services import ideas as idea_service
 from ..services import settings as settings_service
@@ -69,6 +70,7 @@ class Ideas:
         self._locks: dict[int, asyncio.Lock] = {}
         self._tried: dict[int, set[int]] = {}  # project -> the unsorted ideas last sent to be sorted
         self._shut: set[int] = set()  # projects whose idea model could not be used (``blocked``) at the last call
+        self._reserved: set[int] = set()  # projects whose last call was refused: what is left is kept for the supervisor
         self._retry: set[int] = set()  # projects whose ideas left unsorted go to the model even one alone
 
     def _lock(self, project_id: int) -> asyncio.Lock:
@@ -154,8 +156,9 @@ class Ideas:
         can't be used (``blocked``); once it can again, they are."""
         if blocked:
             return
-        if project_id in self._shut:  # it can be used again: what waited for it is sorted now
+        if project_id in self._shut or project_id in self._reserved:  # it can be used again: what waited for it is sorted now
             self._shut.discard(project_id)
+            self._reserved.discard(project_id)
             self._tried.pop(project_id, None)
             if ids:
                 self._retry.add(project_id)
@@ -277,17 +280,18 @@ class Ideas:
 
     # --- while the person waits ----------------------------------------------------------------
 
-    async def answer(self, s: AsyncSession, project: Project, idea: Idea, option_index: int | None, text: str, author: str) -> IdeaChange:
+    async def answer(self, s: AsyncSession, project: Project, idea: Idea, option_index: int | None, text: str, author: str) -> tuple[IdeaChange, str]:
         """The person's answer to the model's question about an idea, worked into it by the model; an option of
-        a conflict question (keep one, keep both) is done without it."""
+        a conflict question (keep one, keep both) is done without it. Also why the model did not work it in, if
+        it did not (the answer is then added to the idea as written)."""
         if not text.strip() and idea_service.conflict_choice(idea, option_index) is not None:
-            return await idea_service.resolve_conflict(s, idea, option_index, author)
+            return await idea_service.resolve_conflict(s, idea, option_index, author), ""
         answer = await idea_service.take_answer(s, idea, option_index, text)
         prompt = await idea_service.intent_prompt(s, project, "", draft=idea, answer=answer)
-        data, _error = await self._ask(s, project, idea_service.INTENT_SYSTEM, prompt)
+        data, error = await self._ask(s, project, idea_service.INTENT_SYSTEM, prompt)
         change = await idea_service.apply_intent(s, project.id, data, answer, author, draft=idea)
         self.sort_soon(project.id)
-        return change
+        return change, error if data is None else ""
 
     # --- the call ------------------------------------------------------------------------------
 
@@ -325,6 +329,11 @@ class Ideas:
             if why:
                 self._shut.add(project.id)
             why = why or await account_service.not_signed_in(s, provider, manager, where)
+        elif account_service.kept_back(account, await limits_service.windows(s), manager, model):
+            why = "Every subscription is at least 95 % used; the rest is kept for the supervisor."
+            self._reserved.add(project.id)  # sorted once there is room again (``sort_left``)
+        else:
+            self._reserved.discard(project.id)
         if not why:
             self._shut.discard(project.id)
         values = await settings_service.get_all(s)

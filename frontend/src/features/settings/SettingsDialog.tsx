@@ -19,6 +19,7 @@ import { AccountEditor } from "./AccountEditor";
 import { AccountsEditor } from "./AccountsEditor";
 import { EndpointAccounts } from "./EndpointAccounts";
 import { McpAccessEditor } from "./McpAccessEditor";
+import { SupervisorChat } from "./SupervisorChat";
 import { TelegramEditor } from "./TelegramEditor";
 import { PauseEditor } from "./PauseEditor";
 import { RetentionConfirm } from "../projects/RetentionConfirm";
@@ -412,6 +413,7 @@ export function SettingsDialog({ open, onClose, section }: { open: boolean; onCl
         { id: "search", label: t("search.title"), description: t("search.description"), content: <SearchEditor enabled={stored.semantic_search ?? true} /> },
         { id: "runners", label: t("runners.title"), description: t("runners.description"), content: <RunnersEditor /> },
         { id: "telegram", label: t("telegram.title"), description: t("telegram.description"), content: <TelegramEditor /> },
+        { id: "supervisor", label: t("supervisor.title"), description: t("supervisor.description"), content: <SupervisorChat /> },
         {
           id: "usage",
           label: t("usage.title"),

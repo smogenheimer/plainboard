@@ -64,7 +64,7 @@ async def _user(session, init_data: str | None) -> User:
 @router.get("/overview", response_model=AppOverview)
 async def overview(session: Session, runs: Runs, x_telegram_init_data: str | None = Header(default=None)) -> AppOverview:
     user = await _user(session, x_telegram_init_data)
-    projects = list(await session.scalars(select(Project).order_by(Project.name)))
+    projects = list(await session.scalars(select(Project).where(Project.system.is_(False)).order_by(Project.name)))
     counts = {name: (running, asked, later) for name, running, asked, later in await telegram_service.per_project(session)}
     out: list[AppRequest] = []
     q = (

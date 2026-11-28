@@ -308,7 +308,7 @@ async def tokens(session: AsyncSession, project_ids: set[int] | None, days: int 
     since = datetime.combine(today - timedelta(days=days - 1), datetime.min.time())
     dates = [(today - timedelta(days=n)).isoformat() for n in range(days - 1, -1, -1)]
     index = {d: i for i, d in enumerate(dates)}
-    query = select(Project.id, Project.name)
+    query = select(Project.id, Project.name).where(Project.system.is_(False))
     if project_ids is not None:
         query = query.where(Project.id.in_(project_ids or {-1}))
     out = {pid: TokenProject(id=pid, name=name, tokens=[0] * days, costs=[0.0] * days) for pid, name in await session.execute(query)}

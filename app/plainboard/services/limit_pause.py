@@ -3,7 +3,7 @@
 When every subscription a project may run on is nearly used up (``accounts.SWITCH_AT``, the line from
 which the choice of an account calls one nearly full), a new turn would only use up the rest and stop
 half-way with the provider's limit message. So PlainBoard starts no new turn of it (a chat with the user
-still starts), the turns that run wrap up at a safe point, and its open assignments stay open and wait
+is refused with the reason: the rest is the supervisor's, ``accounts.RESERVE_AT``), the turns that run wrap up at a safe point, and its open assignments stay open and wait
 in the queue. As soon as one subscription has room again (its window reset, or a new reading says so),
 it goes on. A project that may also use an API key or an endpoint has no plan limit and never pauses.
 A project whose owner switched it off (``Project.limit_pause``) never pauses so.

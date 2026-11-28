@@ -84,6 +84,8 @@ export function useIdeaChange(): IdeaChange | null {
 export interface IdeaNote {
   project_id: number;
   error: string;
+  /** Shown instead of "could not sort" (already translated). */
+  text?: string;
 }
 let ideaNote: IdeaNote | null = null;
 const noteListeners = new Set<() => void>();
