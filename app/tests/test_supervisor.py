@@ -163,3 +163,18 @@ def test_the_last_five_percent_is_kept_for_the_supervisor(client, project):
     run = _say(client, "SAY still here")
     assert run["status"] == "succeeded"
     assert runner(client).specs[-1].credentials.claude_oauth_token == "tok-a"
+
+
+def test_without_a_signed_in_subscription_it_answers_with_the_plain_status(client, project, monkeypatch):
+    from plainboard.services import accounts
+
+    async def none(*args, **kwargs):
+        return None
+
+    async def why(*args, **kwargs):
+        return "'Claude' is not signed in"
+
+    monkeypatch.setattr(accounts, "pick", none)
+    monkeypatch.setattr(accounts, "not_signed_in", why)
+    out = client.post("/api/supervisor/messages", json={"text": "status?"}).json()
+    assert out["run_id"] is None and "cannot run ('Claude' is not signed in)" in out["plain"] and "Demo Project" in out["plain"]

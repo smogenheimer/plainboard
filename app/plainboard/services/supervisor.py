@@ -138,11 +138,14 @@ def request_line(decision: Decision, project_: Project, task: Task) -> str:
     return f"R{decision.id} [{decision.kind}] {project_.name} #{task.number} {task.title}: {truncate(decision.question, 200)}" + (f" ({options})" if options else "")
 
 
-async def plain_answer(session: AsyncSession, runners, until: str = "") -> str:
-    """The answer when no subscription has room: the data, and when the model is back."""
+async def plain_answer(session: AsyncSession, runners, until: str = "", why: str = "") -> str:
+    """The answer when no model can run: the data, and when the model is back (or why it cannot run)."""
     rows = await open_requests(session)
+    head = f"The supervisor's model cannot run ({why.rstrip('.')}), so this is the plain status." if why else (
+        "No subscription has room for the supervisor's model right now" + (f" (back {until})" if until else "") + ", so this is the plain status. Ask again then."
+    )
     parts = [
-        "No subscription has room for the supervisor's model right now" + (f" (back {until})" if until else "") + ", so this is the plain status. Ask again then.",
+        head,
         await overview(session, runners),
     ]
     if rows:
@@ -267,12 +270,18 @@ async def send(session: AsyncSession, runs, text: str, user: User | None, *, cha
     if not text:
         raise ServiceError("Write something.")
     me = await agent(session)
-    if until := await account_service.used_up_until(session, me):
+    until = await account_service.used_up_until(session, me)
+    why = ""
+    if not until:  # no subscription it may use, or none signed in: no model either
+        where = runs.runners.where(me.project_id)
+        if await account_service.pick(session, me.provider, me, where=where) is None:
+            why = await account_service.shut_out(session, me.provider, me) or await account_service.not_signed_in(session, me.provider, me, where)
+    if until or why:
         zone = (await settings_service.get_all(session))["timezone"]
         from zoneinfo import ZoneInfo
 
-        back = datetime.fromtimestamp(until, UTC).astimezone(ZoneInfo(zone)).strftime("%a %H:%M")
-        answer = await plain_answer(session, runs.runners, back)
+        back = datetime.fromtimestamp(until, UTC).astimezone(ZoneInfo(zone)).strftime("%a %H:%M") if until else ""
+        answer = await plain_answer(session, runs.runners, back, why)
         conv = await agent_service.conversation_for(session, me.id)
         author = user.name if user else None
         rows = [
