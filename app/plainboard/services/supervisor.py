@@ -308,12 +308,12 @@ async def send(session: AsyncSession, runs, text: str, user: User | None, *, cha
     if not text:
         raise ServiceError("Write something.")
     me = await agent(session)
-    until = await account_service.used_up_until(session, me)
+    where = runs.runners.where(me.project_id)  # only subscriptions signed in on its runner count as room
+    until = await account_service.used_up_until(session, me, where)
     why = ""
-    if not until and await account_service.all_used_up(session, me):
+    if not until and await account_service.all_used_up(session, me, where):
         why = "every subscription it may use is used up, and when one resets is not known"
     if not until and not why:  # no subscription it may use, or none signed in: no model either
-        where = runs.runners.where(me.project_id)
         if await account_service.pick(session, me.provider, me, where=where) is None:
             why = await account_service.shut_out(session, me.provider, me) or await account_service.not_signed_in(session, me.provider, me, where)
     if until or why:
@@ -372,9 +372,20 @@ async def decide(session: AsyncSession, runs, proposal: Proposal, action: str, u
     if action == "change":
         if not text.strip():
             raise ServiceError("Say what should change.")
-        if not await decline(session, proposal, "Replaced by a changed proposal"):
-            await session.refresh(proposal)
+        if not await _claim(session, proposal, ProposalStatus.DECLINED):
             return proposal, None, ""  # pressed yes or no elsewhere first
-        run, plain = await send(session, runs, f"Change P{proposal.id}: {text.strip()}", user, channel=channel)
+        proposal_id = proposal.id
+        try:
+            run, plain = await send(session, runs, f"Change P{proposal_id}: {text.strip()}", user, channel=channel)
+        except Exception:  # the change did not reach the supervisor: the proposal is open again, to try once more
+            await session.rollback()
+            await session.execute(
+                update(Proposal).where(Proposal.id == proposal_id, Proposal.status == ProposalStatus.DECLINED).values(status=ProposalStatus.OPEN, decided_at=None)
+            )
+            await session.commit()
+            raise
+        proposal.result = "Replaced by a changed proposal"
+        await session.commit()
+        await _tell(session, proposal)
         return proposal, run, plain
     raise ServiceError("yes, no or change")

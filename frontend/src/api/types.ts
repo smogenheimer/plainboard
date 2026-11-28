@@ -1230,6 +1230,8 @@ export interface IdeaChange {
   undone_at: string | null;
   /** The ideas it touched, as they are now (only in the answer to an action). */
   ideas: Idea[];
+  /** Why the AI could not work an answer in (it was added as written); only in the answer to an answer. */
+  error?: string;
 }
 
 export interface IdeaVersion {

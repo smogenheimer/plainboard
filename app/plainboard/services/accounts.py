@@ -534,10 +534,10 @@ async def _candidates(session: AsyncSession, provider: str, agent: Agent | None,
     return accounts
 
 
-async def used_up_until(session: AsyncSession, agent: Agent) -> int | None:
+async def used_up_until(session: AsyncSession, agent: Agent, where: Where | None = None) -> int | None:
     """When the first of the subscriptions the agent's turns may run on is free again (unix
     seconds), if every one of them is used up; None if one has room, or a reset time is unknown."""
-    accounts = await _candidates(session, agent.provider, agent)
+    accounts = await _candidates(session, agent.provider, agent, where=where)
     return _used_up_until(accounts, await limits_service.windows(session), agent)
 
 
@@ -555,9 +555,9 @@ def _used_up_until(accounts: list[Account], found: dict[str, list[LimitWindow]],
     return min(ends) if ends else None
 
 
-async def all_used_up(session: AsyncSession, agent: Agent) -> bool:
+async def all_used_up(session: AsyncSession, agent: Agent, where: Where | None = None) -> bool:
     """Every account the agent may use is a subscription without room for it, whether or not a reset time is known."""
-    accounts = await _candidates(session, agent.provider, agent)
+    accounts = await _candidates(session, agent.provider, agent, where=where)
     found = await limits_service.windows(session)
     return bool(accounts) and all(has_plan(a) and used_up_now(a, found, agent.model, full_at(agent)) for a in accounts)
 

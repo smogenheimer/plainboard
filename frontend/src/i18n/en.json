@@ -1956,6 +1956,7 @@
     "topics_other": "{{count}} topics",
     "rearrange": "Rearrange",
     "sortFailed": "The AI could not sort the ideas: {{error}}",
+    "answerUnread": "Your answer was added to the idea as written; the AI could not work it in: {{error}}",
     "placeholder": "Add an idea…",
     "placeholderFirst": "What comes to mind?",
     "attach": "Add pictures or files",

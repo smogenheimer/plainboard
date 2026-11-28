@@ -189,7 +189,7 @@ def test_without_a_model_a_reply_answers_the_request_directly(client, project, m
     client.portal.call(watcher.tick)
     state = client.portal.call(_state)
 
-    async def used_up(session, agent):
+    async def used_up(session, agent, where=None):
         return int(time.time()) + 3600
 
     monkeypatch.setattr(accounts, "used_up_until", used_up)

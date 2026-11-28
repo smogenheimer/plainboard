@@ -119,7 +119,7 @@ def test_without_room_it_answers_with_the_plain_status(client, project, monkeypa
 
     from plainboard.services import accounts
 
-    async def used_up(session, agent):
+    async def used_up(session, agent, where=None):
         return int(time.time()) + 3600
 
     monkeypatch.setattr(accounts, "used_up_until", used_up)

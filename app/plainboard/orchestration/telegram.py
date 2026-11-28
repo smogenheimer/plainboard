@@ -34,6 +34,7 @@ FLOW_KINDS = ("train.landed", "train.failed", "manager.told_of_standstill")
 PER_TICK = 8  # pushes of one kind per tick at most; the rest says how many more
 KEEP = 300  # sent request ids remembered
 ANSWER_SECONDS = 900  # how long an answer of the supervisor is waited for; later it comes with a tick
+SEND_TRIES = 3  # an answer Telegram refused is tried again with the next ticks, this often at most
 HINT = "Write to the supervisor in your own words. A reply to a request is about that request. /status sends the status anew, /neu starts a new conversation."
 
 
@@ -255,6 +256,8 @@ class TelegramWatcher:
             return
         left: list[int] = []
         shown: dict[str, int] = {}
+        known = st.get("props", {})
+        progress: dict[str, dict] = st.get("sup_sent", {})  # run -> pieces already sent, tries; what is sent is not sent again
         for run_id in waiting:
             run = await s.get(Run, run_id)
             if run is None:
@@ -265,20 +268,29 @@ class TelegramWatcher:
             text = run.result_text or ""
             if run.status != RunStatus.SUCCEEDED and not text:
                 text = f"❌ {run.error or 'The turn ended without an answer.'}"
-            try:  # one that fails is dropped, not sent again every minute
-                for piece in tg.pieces(text):
+            done = progress.pop(str(run_id), {"pieces": 0, "tries": 0})
+            try:
+                for i, piece in enumerate(tg.pieces(text)):
+                    if i < done["pieces"]:
+                        continue
                     try:
                         await self._send(bot, linked["chat_id"], tg.md(piece))
                     except TelegramError:  # Telegram refused the markup: the plain text then
                         await self._send(bot, linked["chat_id"], esc(piece))
+                    done["pieces"] = i + 1
                 for proposal in await supervisor_service.of_run(s, run_id):
-                    if proposal.status == ProposalStatus.OPEN:
+                    if proposal.status == ProposalStatus.OPEN and str(proposal.id) not in known and str(proposal.id) not in shown:
                         body, keyboard = tg.proposal_message(proposal)
                         shown[str(proposal.id)] = await self._send(bot, linked["chat_id"], body, keyboard)
-            except TelegramError as exc:
-                log.warning("Telegram: the supervisor's answer to run %s was not sent: %s", run_id, exc)
+            except TelegramError as exc:  # the rest with a later tick, a few times; not every minute forever
+                done["tries"] += 1
+                log.warning("Telegram: the supervisor's answer to run %s was not sent (try %s): %s", run_id, done["tries"], exc)
+                if done["tries"] < SEND_TRIES:
+                    left.append(run_id)
+                    progress[str(run_id)] = done
         st = await tg.state(s)
         st["sup_runs"] = left
+        st["sup_sent"] = {k: v for k, v in progress.items() if int(k) in left}
         st["props"] = dict(list({**st.get("props", {}), **shown}.items())[-KEEP:])
         await tg.save_state(s, st)
 

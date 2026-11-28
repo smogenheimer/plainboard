@@ -1743,6 +1743,7 @@ class IdeaChangeOut(ORM):
     created_at: UTCDateTime
     undone_at: UTCDateTime | None
     ideas: list[IdeaOut] = Field(default_factory=list)  # the ideas it touched, as they are now (with an answer only)
+    error: str = ""  # an answer the model could not work in (added as written): why (with an answer only)
 
 
 class IdeaModelBlocked(BaseModel):
