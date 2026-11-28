@@ -702,6 +702,7 @@ class AgentOut(ORM):
     status: Literal["idle", "queued", "running", "background"] = "idle"
     running_jobs: int = 0
     job_commands: list[str] = Field(default_factory=list)  # what the running jobs are (shortened)
+    limit_wait: dict | None = None  # its open assignment waits for a usage limit or an overload: reason, account, until
     open_todos: int = 0
     own_notes: int = 0
     context_tokens: int = 0

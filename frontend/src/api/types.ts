@@ -180,6 +180,8 @@ export interface Agent {
   status: "idle" | "queued" | "running" | "background";
   running_jobs: number;
   job_commands: string[];
+  /** Its open assignment waits for a usage limit or an overload backoff (#5); null once it goes on. */
+  limit_wait?: LimitWait | null;
   open_todos: number;
   own_notes: number;
   context_tokens: number;

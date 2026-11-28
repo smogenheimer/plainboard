@@ -122,6 +122,8 @@
   },
   "limitWait": {
     "badge": "Waiting",
+    "short": "waits",
+    "until": "till {{time}}",
     "reason": {
       "overload": "provider overloaded",
       "limit": "usage limit",

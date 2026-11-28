@@ -223,6 +223,7 @@ function handle(qc: QueryClient, pid: number, event: ServerEvent) {
       break;
     case "assignment":
       invalidateSoon(qc, qk.assignments(pid));
+      invalidateSoon(qc, qk.agents(pid)); // its limit wait shows in Running now
       invalidateSoon(qc, qk.flow(pid));
       invalidateSoon(qc, ["task"]);
       break;
