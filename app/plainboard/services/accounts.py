@@ -546,9 +546,17 @@ def _used_up_until(accounts: list[Account], found: dict[str, list[LimitWindow]],
     for account in accounts:
         if not used_up_now(account, found, agent.model, full_at(agent)):
             return None
-        resets = [w.resets_at for w in found.get(account.key, []) if (w.status == "rejected" or w.utilization >= full_at(agent)) and limits_service.applies(w, agent.model)]
-        if (not resets or not all(resets)) and full_at(agent) < 1 and not used_up_now(account, found, agent.model):
-            resets = [int(time.time()) + RESERVE_RECHECK]  # in the supervisor's reserve, reset unknown: look again later
+        recheck = int(time.time()) + RESERVE_RECHECK  # in the supervisor's reserve, reset unknown: look again later
+        resets: list[int | None] = []
+        for w in found.get(account.key, []):
+            if not limits_service.applies(w, agent.model):
+                continue
+            if w.status == "rejected" or w.utilization >= 1:
+                resets.append(w.resets_at)  # used up: an unknown reset stays unknown
+            elif w.utilization >= full_at(agent):
+                resets.append(w.resets_at or recheck)  # never hides the known reset of a used-up window
+        if not resets and full_at(agent) < 1 and not used_up_now(account, found, agent.model):
+            resets = [recheck]
         if not resets or not all(resets):
             return None
         ends.append(max(resets))  # type: ignore[type-var]
