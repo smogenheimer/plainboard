@@ -1,5 +1,5 @@
 import clsx from "clsx";
-import { AlertCircle, Archive, Bell, CalendarClock, ChevronRight, ClipboardList, HelpCircle, Mail, Paperclip, RefreshCw, Ticket, Wrench } from "lucide-react";
+import { AlertCircle, Archive, Bell, CalendarClock, ChevronRight, ClipboardList, Hourglass, HelpCircle, Mail, Paperclip, RefreshCw, Ticket, Wrench } from "lucide-react";
 import { memo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useDirectory, useMe } from "../../api/queries";
@@ -13,6 +13,7 @@ import { Markdown, TicketText } from "../../components/Markdown";
 import { chatTime, formatDateTime, formatTokens } from "../../lib/format";
 import { CodeLine, useShowCode } from "./ToolCode";
 import { useShell } from "../layout/shell-context";
+import { limitWaitText } from "../../lib/limitWait";
 
 /** Every entry of the chat is a ruled row with the same inset. */
 export const CHAT_ROW = "border-b border-line px-4 py-2.5";
@@ -22,7 +23,17 @@ const LINK = "shrink-0 underline decoration-line-2 underline-offset-[3px] hover:
  * stays clean (messages only, events as one-line notes). `follows`: the agent wrote the message
  * before it too, a moment ago, so a design may leave the name out. */
 export const MessageItem = memo(function MessageItem({ message, agent, details, follows = false }: { message: Message; agent: Agent; details: boolean; follows?: boolean }) {
+  const { t } = useTranslation();
   switch (message.kind) {
+    case "limit":
+      // The one notice of a waiting period (usage limit or overload): a wait, not an error (#5).
+      return (
+        <div data-part="msg" data-role="limit" role="status" className={clsx(CHAT_ROW, "flex items-start gap-2 bg-sunk text-muted")}>
+          <Hourglass className="mt-0.5 size-4 shrink-0" />
+          <span className="min-w-0 break-words">{message.meta.reason ? limitWaitText(t, message.meta as never) : message.content}</span>
+          <MessageTime at={message.created_at} />
+        </div>
+      );
     case "tool":
       return details ? <ToolStep message={message} /> : null;
     case "summary":

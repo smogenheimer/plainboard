@@ -120,6 +120,19 @@
     "running": "Working",
     "background": "Background job"
   },
+  "limitWait": {
+    "badge": "Waiting",
+    "reason": {
+      "overload": "provider overloaded",
+      "limit": "usage limit",
+      "model": "model limit"
+    },
+    "overload": "Waiting ({{who}}): retrying at {{time}}",
+    "overloadNow": "Waiting ({{who}}): retrying now",
+    "limit": "Waiting ({{who}}): goes on around {{time}}",
+    "limitNow": "Waiting ({{who}}): goes on with another subscription",
+    "retry": " · retry {{tries}} of {{of}}"
+  },
   "assignment": {
     "queued": "Queued",
     "running": "Working",
@@ -1097,7 +1110,9 @@
     "sshKeyOwn": "Or use your own private key",
     "sshKeyOwnSave": "Use this key",
     "managerParallel": "Managers may raise it up to",
-    "managerParallelHint": "A manager can change the number for its own project, up to this. 0: only people can change it."
+    "managerParallelHint": "A manager can change the number for its own project, up to this. 0: only people can change it.",
+    "limitRetries": "Retries after a usage limit or overload",
+    "limitRetriesHint": "An assignment cut off by a used-up limit or an overloaded provider goes on by itself this often (after the reset, or after a growing backoff), then it fails with \"limit retries exhausted\"."
   },
   "archive": {
     "title": "Archive",

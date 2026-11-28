@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 
 from conftest import agents_by_slug, idle, wait_for
 from plainboard.orchestration.limits_watcher import LimitsWatcher
@@ -777,11 +778,11 @@ def test_an_assignment_cut_off_by_a_limit_goes_on_after_the_reset(client, projec
     assert sum(d["limited_runs"] for d in days) == 1 and sum(d["failed_runs"] for d in days) == 0
 
 
-def test_an_assignment_cut_off_by_limits_too_often_fails(client, project, monkeypatch):
-    from plainboard.orchestration import run_manager
-
-    monkeypatch.setattr(run_manager, "MAX_LIMIT_RESUMES", 0)
+def test_an_assignment_cut_off_by_limits_too_often_fails(client, project):
+    """The retries are a setting (limit_retries, 3 by default): used up, the assignment fails with the reason
+    "limit retries exhausted", and the manager's report says so."""
     pid = project["id"]
+    assert client.put("/api/settings", json={"values": {"limit_retries": 0}}).status_code == 200
     first = accounts(client)["Claude"]
     client.patch(f"/api/accounts/{first['id']}", json={"auth_mode": "oauth_token", "secret": "tok-a"})
     make_dev(client, pid)
@@ -789,7 +790,56 @@ def test_an_assignment_cut_off_by_limits_too_often_fails(client, project, monkey
     args = {"agent": "dev", "title": "Implement endpoints", "instructions": "REJECT tok-a five_hour 3600"}
     chat(client, manager["id"], "TOOL delegate " + json.dumps(args))
     wait_for(lambda: [a["status"] for a in client.get(f"/api/projects/{pid}/assignments").json()] == ["failed"])
-    assert "given up" in client.get(f"/api/projects/{pid}/assignments").json()[0]["result"]
+    (assignment,) = client.get(f"/api/projects/{pid}/assignments").json()
+    assert assignment["result"].startswith("limit retries exhausted") and assignment["limit_wait"] is None
+    from plainboard.models import InboxItem
+    from sqlalchemy import select
+    from test_mcp_server import db
+
+    async def told(s):
+        return list(await s.scalars(select(InboxItem.text).where(InboxItem.agent_id == manager["id"])))
+
+    assert any(f"Assignment #{assignment['id']}" in text and "limit retries exhausted" in text for text in db(told))
+
+
+def test_an_overload_waits_longer_each_time_with_one_notice(client, project, monkeypatch):
+    """Issue #5: an overload retried at once, and all retries were gone within a second; every cut-off turn
+    posted its own error and note. Now the same assignment goes on after a growing backoff, the chat has one
+    notice for the whole streak, and the ticket shows the wait (reason, account, until) while it lasts."""
+    from plainboard.services import accounts as account_service
+
+    monkeypatch.setattr(account_service, "OVERLOAD_BACKOFF", (1, 2))
+    pid = project["id"]
+    first = accounts(client)["Claude"]
+    client.patch(f"/api/accounts/{first['id']}", json={"auth_mode": "oauth_token", "secret": "tok-a"})
+    dev = make_dev(client, pid)
+    manager = agents_by_slug(client, pid)["manager"]
+    args = {"agent": "dev", "title": "Implement endpoints", "instructions": "OVERLOAD 3"}
+    chat(client, manager["id"], "TOOL delegate " + json.dumps(args))
+
+    # While it waits, the assignment says why, on which subscription and until when.
+    wait_for(lambda: ((client.get(f"/api/projects/{pid}/assignments").json() or [{}])[0].get("limit_wait") or {}).get("reason") == "overload")
+    shown = client.get(f"/api/projects/{pid}/assignments").json()[0]["limit_wait"]
+    assert shown["account"] == "Claude" and shown["until"] and not shown.get("resumed")
+
+    wait_for(lambda: client.get(f"/api/projects/{pid}/assignments").json()[0]["status"] == "done", timeout=20)
+    (assignment,) = client.get(f"/api/projects/{pid}/assignments").json()
+    assert assignment["limit_wait"] is None
+    turns = sorted((r for r in client.get(f"/api/projects/{pid}/runs").json() if r["assignment_id"] == assignment["id"]), key=lambda r: r["id"])
+    assert [r["status"] for r in turns] == ["failed", "failed", "failed", "succeeded"]
+
+    def gap(a, b) -> float:
+        return (datetime.fromisoformat(b["started_at"].rstrip("Z")) - datetime.fromisoformat(a["finished_at"].rstrip("Z"))).total_seconds()
+
+    assert gap(turns[0], turns[1]) >= 0.9 and gap(turns[1], turns[2]) >= 1.9 and gap(turns[2], turns[3]) >= 1.9
+
+    messages = client.get(f"/api/agents/{dev['id']}/conversation").json()["messages"]
+    (notice,) = [m for m in messages if m["kind"] == "limit"]
+    assert not [m for m in messages if m["kind"] == "error"]
+    assert notice["meta"]["reason"] == "overload" and notice["meta"]["tries"] == 3 and "retrying at" in notice["content"]
+    assert sum("cut off by a used-up usage limit" in s.prompt for s in runner(client).specs) == 1
+    days = client.get(f"/api/projects/{pid}/stats?days=7").json()["days"]
+    assert sum(d["limited_runs"] for d in days) == 3 and sum(d["failed_runs"] for d in days) == 0
 
 
 def test_only_an_overloaded_provider_counts_as_overload():
