@@ -411,9 +411,15 @@ class LandingWatcher:
         if not r.repo.review_gate or r.repo.land_first or train.direct:
             return "land"
         asked = await self._reviews(s, train)
-        if not asked:
-            await self._ask_review(s, r, train, members)
+        # Older trains deliberately had one ungrouped request. For grouped reviews, all tickets
+        # must have a request, including the ticket we create for any loose branches.
+        reviewed = {d.task_id for d in asked}
+        if not asked or (asked[0].train_id is not None and any(m.task_id not in reviewed for m in members)):
+            await self._ask_review(s, r, train, members, asked)
             return "wait"
+        if train.review_decision_id is None:  # an older group could commit all requests before linking them
+            train.review_decision_id = asked[0].id
+            await s.commit()
         decision = next((d for d in asked if d.status == DecisionStatus.ANSWERED), None)
         if decision is None:
             if any(d.status == DecisionStatus.OPEN for d in asked):
@@ -445,7 +451,7 @@ class LandingWatcher:
             asked = [one]
         return asked
 
-    async def _ask_review(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing]) -> None:
+    async def _ask_review(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing], existing: list[Decision]) -> None:
         """Ask the review on every ticket of the train, each with the diff summary and that ticket's current
         evidence (#21: current attachment versions only). The requests are answered together. Branches handed
         over without a ticket get one, so that nothing lands unreviewed while the gate is on."""
@@ -477,13 +483,28 @@ class LandingWatcher:
         details = "\n".join(lines)
         question = f"Land {len(members)} branch{'es' if len(members) != 1 else ''} on {train.base} in {r.repo.name}?"
         options = [DecisionOption(label="Land it"), DecisionOption(label="Send back", description="Its authors get your note and work on it again")]
-        first = None
+        existing_tasks = {d.task_id for d in existing}
+        resolved = next((d for d in existing if d.status == DecisionStatus.ANSWERED), None)
+        if resolved is None and existing and all(d.status == DecisionStatus.WITHDRAWN for d in existing):
+            resolved = existing[0]
+        added = []
         for t in tickets.values():
-            asked = await decision_service.create(s, t, question, kind=DecisionKind.REVIEW, details=details, options=options, attachment_ids=evidence[t.id], train_id=train.id)
-            first = first or asked
-        assert first is not None
-        train.review_decision_id = first.id
+            if t.id in existing_tasks:
+                continue
+            asked = await decision_service.create(
+                s, t, question, kind=DecisionKind.REVIEW, details=details, options=options,
+                # A recovered closed request was never shown, so there is no evidence snapshot to save.
+                attachment_ids=evidence[t.id] if resolved is None else [], train_id=train.id, defer_publish=True,
+            )
+            if resolved is not None:  # repair a partial group left by the old per-ticket commits
+                asked.status, asked.answer_option, asked.answer_text = resolved.status, resolved.answer_option, resolved.answer_text
+                asked.answered_by, asked.answered_at = resolved.answered_by, resolved.answered_at
+            added.append((asked, t))
+        await s.flush()
+        train.review_decision_id = (existing[0] if existing else added[0][0]).id
         await s.commit()
+        for asked, ticket in added:
+            await decision_service.publish_created(s, asked, ticket)
         await flow_log.record(s, r.project.id, "train.review_asked", train_id=train.id, task_ids=list(tickets), branches=[m.branch for m in members])
 
     @staticmethod

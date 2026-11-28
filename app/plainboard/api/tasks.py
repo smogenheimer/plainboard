@@ -106,7 +106,7 @@ async def start_task(task_id: int, session: Session, runs: Runs, who: Who) -> Ru
 async def user_action_done(task_id: int, body: UserActionDone, session: Session, runs: Runs, who: Who) -> TaskOut:
     task = await board_service.get_task(session, task_id)
     author = await user_service.author(session, who.user, task.project_id)
-    action = await board_service.finish_user_action(session, task, body.note, author)
+    action = await board_service.finish_user_action(session, task, body.note, author, attachment_ids=body.attachment_ids)
     await runs.user_action_done(session, task, action.question, body.note, author)
     (out,) = await board_service.task_outs(session, [task])
     return out
@@ -200,7 +200,7 @@ async def upload(task_id: int, session: Session, files: list[UploadFile] = File(
 async def answer_decision(decision_id: int, body: DecisionAnswer, session: Session, runs: Runs, who: Who) -> DecisionOut:
     decision = await decision_service.get(session, decision_id)
     author = await user_service.author(session, who.user, decision.project_id)
-    await decision_service.respond(session, runs, decision, option_index=body.option_index, text=body.text, author=author)
+    await decision_service.respond(session, runs, decision, option_index=body.option_index, text=body.text, author=author, attachment_ids=body.attachment_ids)
     return DecisionOut.model_validate(decision)
 
 

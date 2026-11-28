@@ -178,13 +178,15 @@ class Outcome:
 
 async def _limit_since_answer(s: AsyncSession, conversation_id: int) -> bool:
     """A turn of this conversation was turned away by a used-up limit after the agent last answered."""
+    order = func.coalesce(Message.meta["cutoff_after_message_id"].as_integer(), Message.id)
     error = await s.scalar(
-        select(Message).where(Message.conversation_id == conversation_id, Message.role == "system", Message.kind.in_(("error", "limit"))).order_by(Message.id.desc()).limit(1)
+        select(Message).where(Message.conversation_id == conversation_id, Message.role == "system", Message.kind.in_(("error", "limit")))
+        .order_by(order.desc(), Message.meta["cutoff_after_message_id"].as_integer().desc().nulls_last(), Message.id.desc()).limit(1)
     )
     if error is None or not (error.meta or {}).get("limit"):
         return False
     answered = await s.scalar(select(func.max(Message.id)).where(Message.conversation_id == conversation_id, Message.role == "assistant"))
-    return answered is None or answered < error.id
+    return answered is None or answered <= (error.meta or {}).get("cutoff_after_message_id", error.id - 1)
 
 
 
@@ -2152,9 +2154,20 @@ class RunManager:
                     conv.context_tokens = res.context_tokens
                 if run.status == RunStatus.FAILED and _session_lost(run.error):
                     conv.provider_session_id = None
+            limit_attempt = None
+            if run.limited and run.assignment_id is not None and run.trigger in (RunTrigger.ASSIGNMENT, RunTrigger.WAKE):
+                assignment = await s.get(Assignment, run.assignment_id)
+                if assignment and assignment.status in (AssignmentStatus.QUEUED, AssignmentStatus.RUNNING):
+                    earlier = await s.scalar(select(func.count(Run.id)).where(Run.assignment_id == assignment.id, Run.limited, Run.id != run.id))
+                    tries = earlier + 1
+                    retries = int(await settings_service.get(s, "limit_retries"))
+                    if tries <= retries:
+                        run.retrying_limit = True
+                        limit_attempt = (tries, retries)
+                    else:
+                        run.error = f"{LIMIT_RETRIES_EXHAUSTED}: cut off by a usage limit or an overload {tries} times ({truncate(run.error or '', 300)})"
             await s.commit()
-            waits = run.limited and run.assignment_id is not None and run.trigger in (RunTrigger.ASSIGNMENT, RunTrigger.WAKE)
-            if run.status != RunStatus.SUCCEEDED and conv and not waits:  # a wait is no error: its one notice comes with _limit_wait
+            if run.status != RunStatus.SUCCEEDED and conv and not run.retrying_limit:  # a wait is no error: its one notice comes with _limit_wait
                 await self._add_message(
                     s,
                     RunContext(run.id, run.project_id, run.agent_id, ""),
@@ -2162,14 +2175,14 @@ class RunManager:
                     role="system",
                     kind="error",
                     content=run.error or "Failed",
-                    meta={"limit": True} if outcome.limited else {},
+                    meta={"limit": True} if run.limited else {},
                 )
             bus.publish(run.project_id, "run.upserted", RunOut.model_validate(run))
             if run.status == RunStatus.FAILED and await self._give_back_updates(s, run) and run.error != LOST:
                 if project := await s.get(Project, run.project_id):
                     await self._maybe_wake(s, project, run.agent_id)
             try:
-                await self._after_run(s, run)
+                await self._after_run(s, run, limit_attempt)
             except Exception:
                 log.exception("Post-run hook failed for run %s", run_id)
             if agent and conv and run.status == RunStatus.SUCCEEDED:
@@ -2181,7 +2194,7 @@ class RunManager:
                         s, RunContext(run.id, run.project_id, run.agent_id, ""), conv.id, role="system", kind="error", content=f"Context compression failed: {exc}"
                     )
 
-    async def _after_run(self, s: AsyncSession, run: Run) -> None:
+    async def _after_run(self, s: AsyncSession, run: Run, limit_attempt: tuple[int, int] | None = None) -> None:
         """Route results: answers to waiting askers, reports to requesters, comments to tickets."""
         ok = run.status == RunStatus.SUCCEEDED
         text = run.result_text or ""
@@ -2204,7 +2217,7 @@ class RunManager:
         elif run.assignment_id and run.trigger in (RunTrigger.ASSIGNMENT, RunTrigger.WAKE):
             assignment = await s.get(Assignment, run.assignment_id)
             if assignment and assignment.status in (AssignmentStatus.QUEUED, AssignmentStatus.RUNNING):
-                await self._assignment_turn_ended(s, run, assignment, agent, project, outcome_text)
+                await self._assignment_turn_ended(s, run, assignment, agent, project, outcome_text, limit_attempt)
 
         elif run.error == LOST and agent.is_manager and not run.assignment_id:
             await self._report_interrupted(s, run)  # the manager's own turn: it hears it and goes on, as after a restart
@@ -2232,7 +2245,7 @@ class RunManager:
             return False
         return bool(await s.scalar(select(Run.id).where(Run.id.in_(told), Run.status == RunStatus.QUEUED).limit(1)))
 
-    async def _assignment_turn_ended(self, s: AsyncSession, run: Run, assignment: Assignment, agent: Agent, project: Project, outcome_text: str) -> None:
+    async def _assignment_turn_ended(self, s: AsyncSession, run: Run, assignment: Assignment, agent: Agent, project: Project, outcome_text: str, limit_attempt: tuple[int, int] | None) -> None:
         """Close the assignment and send its one report, unless it still waits for a job of its own:
         then it stays open, and the turn that the job's result starts continues it."""
         ok = run.status == RunStatus.SUCCEEDED
@@ -2254,18 +2267,12 @@ class RunManager:
             bus.publish(project.id, "assignment.upserted", AssignmentOut.model_validate(assignment))
             return
         if run.status == RunStatus.FAILED and run.limited:
-            earlier = await s.scalar(select(func.count(Run.id)).where(Run.assignment_id == assignment.id, Run.limited))
-            retries = int(await settings_service.get(s, "limit_retries"))
-            if earlier <= retries:
-                await self._limit_wait(s, run, assignment, agent, earlier, retries)
+            if limit_attempt is not None:
+                await self._limit_wait(s, run, assignment, agent, *limit_attempt)
                 bus.publish(project.id, "assignment.upserted", AssignmentOut.model_validate(assignment))
                 await self._settle(s, agent.id)  # its turn waits in the queue until the limit resets or the backoff ends
                 return
-            run.error = f"{LIMIT_RETRIES_EXHAUSTED}: cut off by a usage limit or an overload {earlier} times ({truncate(run.error or '', 300)})"
-            outcome_text = f"failed: {run.error}"
             assignment.limit_wait = None
-            if conv := await s.scalar(select(Conversation).where(Conversation.agent_id == agent.id)):
-                await self._add_message(s, RunContext(run.id, run.project_id, run.agent_id, ""), conv.id, role="system", kind="error", content=run.error, meta={"limit": True})
         if _session_lost(run.error) and run.trigger == RunTrigger.WAKE and assignment.status == AssignmentStatus.RUNNING:
             # Its session is gone (resuming it failed): the assignment goes on in a new session, which gets the
             # original order again (_prepare). Once: a new session that is lost as well goes to the manager.
@@ -2340,7 +2347,8 @@ class RunManager:
         conv = await agent_service.conversation_for(s, agent.id)
         notice = await s.get(Message, previous["message_id"]) if same and previous and previous.get("message_id") else None
         if notice is not None:
-            notice.content, notice.meta = content, {**wait, "limit": True}
+            latest = await s.scalar(select(func.max(Message.id)).where(Message.conversation_id == conv.id))
+            notice.content, notice.meta = content, {**wait, "limit": True, "cutoff_after_message_id": latest}
             await s.commit()
             bus.publish(run.project_id, "message.updated", MessageOut.model_validate(notice))
         else:

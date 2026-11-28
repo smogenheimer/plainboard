@@ -118,6 +118,7 @@ class ResolveDecisionArgs(BaseModel):
     option: int | None = Field(default=None, ge=1, description="Number of the chosen option")
     note: str = Field(default="", description="The user's answer in their words")
     withdraw: bool = Field(default=False, description="The question is no longer needed")
+    attachment_ids: list[int] = Field(default_factory=list, description="Attachment version IDs the user was shown")
 
 
 def ticket_line(task: Task, action: str = "") -> str:
@@ -288,7 +289,7 @@ async def resolve_decision(ctx: ToolContext, args: ResolveDecisionArgs) -> str:
         await decision_service.withdraw(ctx.session, decision)
         return f"Withdrew decision {decision.id}."
     option_index = args.option - 1 if args.option else None
-    await decision_service.answer(ctx.session, decision, option_index=option_index, text=args.note, by="agent", agent_id=ctx.agent.id)
+    await decision_service.answer(ctx.session, decision, option_index=option_index, text=args.note, by="agent", agent_id=ctx.agent.id, attachment_ids=args.attachment_ids)
     if decision.requested_by_agent_id not in (None, ctx.agent.id):  # e.g. a doc agent's proposal (#156)
         await ctx.runs.decision_answered(ctx.session, decision)
     return f"Recorded decision {decision.id}."

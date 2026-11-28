@@ -280,6 +280,37 @@ def cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+_HTML_TOKEN = re.compile(r"<[^>]+>|&(?:[a-z]+|#[0-9]+|#x[0-9a-f]+);|.", re.DOTALL | re.IGNORECASE)
+
+
+def _html_size(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def cut_html(text: str, limit: int = TEXT_LIMIT) -> str:
+    """Shorten our generated Telegram HTML, keeping whole entities and closing open tags."""
+    if _html_size(text) <= limit:
+        return text
+    out: list[str] = []
+    closing: list[str] = []
+    remaining = limit - 1  # reserve the ellipsis
+    for match in _HTML_TOKEN.finditer(text):
+        token = match[0]
+        end = ""
+        if token.startswith("</"):
+            remaining += len(closing.pop())
+        elif token.startswith("<"):
+            end = "</" + re.match(r"<([a-z]+)", token)[1] + ">"
+        cost = _html_size(token) + len(end)
+        if cost > remaining:
+            break
+        out.append(token)
+        remaining -= cost
+        if end:
+            closing.append(end)
+    return "".join([*out, "…", *reversed(closing)])
+
+
 async def web_link(session: AsyncSession, project_id: int | None = None, task_id: int | None = None, label: str = "Open in PlainBoard") -> str:
     base = (await settings_service.get(session, "telegram_web_url") or "").rstrip("/")
     if not base:
@@ -350,10 +381,11 @@ async def per_project(session: AsyncSession) -> list[tuple[str, int, int, int]]:
 async def status_text(session: AsyncSession, body: str) -> str:
     zone = await _zone(session)
     stamp = datetime.now(UTC).astimezone(zone)
-    return cut(f"{body}\n\n<i>As of {stamp:%H:%M}</i>", TEXT_LIMIT)
+    footer = f"\n\n<i>As of {stamp:%H:%M}</i>"
+    return cut_html(body, TEXT_LIMIT - len(footer)) + footer
 
 
-async def request_message(session: AsyncSession, decision: Decision) -> tuple[str, dict | None, list[Attachment]]:
+async def request_message(session: AsyncSession, decision: Decision, *, result: str | None = None) -> tuple[str, dict | None, list[Attachment]]:
     """The text, buttons and current pictures of a request."""
     task = await session.get(Task, decision.task_id)
     project = await session.get(Project, decision.project_id)
@@ -368,7 +400,10 @@ async def request_message(session: AsyncSession, decision: Decision) -> tuple[st
             lines.append(f"{i}. <b>{esc(option['label'])}</b>{about}")
     if link_ := await web_link(session, decision.project_id, decision.task_id):
         lines += ["", link_]
-    lines += ["", "<i>Reply to this message to answer or to ask about it.</i>" if decision.kind != DecisionKind.ACTION else "<i>Press Done when it is done; a reply adds a note.</i>"]
+    footer = result
+    if footer is None:
+        footer = "<i>Reply to this message to answer or to ask about it.</i>" if decision.kind != DecisionKind.ACTION else "<i>Press Done when it is done; a reply adds a note.</i>"
+    footer = "\n\n" + cut_html(footer, 600)
     if decision.kind == DecisionKind.ACTION:
         keyboard = {"inline_keyboard": [[{"text": "Done", "callback_data": f"a:{decision.id}:-1"}]]}
     elif decision.options:
@@ -380,7 +415,7 @@ async def request_message(session: AsyncSession, decision: Decision) -> tuple[st
     found = list(await session.scalars(select(Attachment).where(Attachment.id.in_(ids)))) if ids else []
     order = {i: n for n, i in enumerate(dict.fromkeys(ids))}
     pictures = sorted((a for a in found if not a.purged_at and a.content_type in IMAGE_TYPES and a.size <= PHOTO_BYTES), key=lambda a: order[a.id])
-    return cut("\n".join(lines), TEXT_LIMIT), keyboard, pictures[:PHOTO_LIMIT]
+    return cut_html("\n".join(lines), TEXT_LIMIT - _html_size(footer)) + footer, keyboard, pictures[:PHOTO_LIMIT]
 
 
 def outcome(decision: Decision, by_telegram: bool = False) -> str:

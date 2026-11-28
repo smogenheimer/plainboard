@@ -273,18 +273,24 @@ async def stale_reviews(session: AsyncSession) -> list[tuple[Project, Agent, lis
     return stale
 
 
-async def finish_user_action(session: AsyncSession, task: Task, note: str = "", author_name: str | None = None, decision: Decision | None = None) -> Decision:
+async def finish_user_action(
+    session: AsyncSession, task: Task, note: str = "", author_name: str | None = None, decision: Decision | None = None,
+    *, attachment_ids: list[int] | None = None,
+) -> Decision:
     """The user did what the ticket waited for: its open request of kind action (or ``decision``) is answered. Returns it."""
     decision = decision or await session.scalar(
         select(Decision).where(Decision.task_id == task.id, Decision.kind == DecisionKind.ACTION, Decision.status == DecisionStatus.OPEN).order_by(Decision.id)
     )
     # Taken by whoever closes it: a second click while the first one is on its way tells the manager nothing twice.
     taken = None
-    if decision is not None:
+    if decision is not None and decision.status == DecisionStatus.OPEN:
+        from .decisions import viewed_evidence
+
+        viewed = await viewed_evidence(session, decision, attachment_ids)
         taken = await session.execute(
             update(Decision)
             .where(Decision.id == decision.id, Decision.status == DecisionStatus.OPEN)
-            .values(status=DecisionStatus.ANSWERED, answer_text=note.strip(), answered_by="user", answered_at=utcnow())
+            .values(status=DecisionStatus.ANSWERED, answer_text=note.strip(), answered_by="user", answered_at=utcnow(), attachment_ids=viewed.attachment_ids)
         )
     if taken is None or not taken.rowcount:
         await session.rollback()

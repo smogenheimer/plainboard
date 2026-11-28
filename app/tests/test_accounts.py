@@ -876,3 +876,39 @@ async def test_limit_wait_uses_one_snapshot_and_ignores_a_reset_that_has_passed(
     assert await service.limit_wait(None, agent) == {"account": "Test plan", "window": "five_hour", "until": reset}
     assert await service.limit_wait(None, agent) is None
     assert await service.limit_wait(None, agent) is None
+
+
+def test_reusing_limit_notice_records_a_cutoff_after_a_new_reply(client, project):
+    from plainboard.db import sessionmaker
+    from plainboard.models import Agent, Assignment, Message, Run, RunTrigger
+    from plainboard.orchestration.run_manager import _limit_since_answer
+    from plainboard.services.agents import conversation_for
+
+    pid = project["id"]
+    agent_id = agents_by_slug(client, pid)["manager"]["id"]
+    manager = client.app_ref.state.runs
+
+    async def run():
+        async with sessionmaker()() as s:
+            agent = await s.get(Agent, agent_id)
+            conv = await conversation_for(s, agent_id)
+            a = Assignment(project_id=pid, agent_id=agent_id, title="Retry", instructions="")
+            s.add(a)
+            await s.flush()
+            cut = Run(project_id=pid, agent_id=agent_id, assignment_id=a.id, trigger=RunTrigger.ASSIGNMENT, error="503 Service Unavailable")
+            s.add(cut)
+            await s.flush()
+            await manager._limit_wait(s, cut, a, agent, 1, 3)
+            notice = a.limit_wait["message_id"]
+            assert await _limit_since_answer(s, conv.id)
+            s.add(Message(conversation_id=conv.id, role="assistant", kind="text", content="Still working"))
+            await s.commit()
+            assert not await _limit_since_answer(s, conv.id)
+            await manager._limit_wait(s, cut, a, agent, 2, 3)
+            assert a.limit_wait["message_id"] == notice
+            assert await _limit_since_answer(s, conv.id)
+            s.add(Message(conversation_id=conv.id, role="assistant", kind="text", content="Finished"))
+            await s.commit()
+            assert not await _limit_since_answer(s, conv.id)
+
+    client.portal.call(run)

@@ -187,7 +187,8 @@ class TelegramWatcher:
             user = await s.get(User, linked["user_id"]) if linked else None
             author = await user_service.author(s, user, decision.project_id)
             try:
-                await decision_service.respond(s, self._runs, decision, option_index=option, text=text, author=author)
+                shown = (await tg.state(s)).get("request_files", {}).get(str(decision_id), [])
+                await decision_service.respond(s, self._runs, decision, option_index=option, text=text, author=author, attachment_ids=shown)
             except ServiceError as exc:
                 return str(exc)[:190]
         await self._close(s, bot, decision, by_telegram=True)
@@ -310,7 +311,12 @@ class TelegramWatcher:
             st["change"] = dict(list({**st.get("change", {}), str(prompt["message_id"]): proposal.id}.items())[-20:])
             await tg.save_state(s, st)
             return ""
-        proposal, _, _ = await supervisor_service.decide(s, self._runs, proposal, "yes" if action == "y" else "no", await self._user(s), channel="telegram")
+        shown = None
+        if action == "y" and proposal.kind == "answer":
+            shown = (await tg.state(s)).get("request_files", {}).get(str(proposal.data["request_id"]))
+        proposal, _, _ = await supervisor_service.decide(
+            s, self._runs, proposal, "yes" if action == "y" else "no", await self._user(s), channel="telegram", attachment_ids=shown,
+        )
         await self._proposal_closed(s, bot, proposal)
         return tg.cut(proposal.result or proposal.status, 190)
 
@@ -444,19 +450,21 @@ class TelegramWatcher:
             return
         chat_id = (await tg.link(s))["chat_id"]
         opened = dict(st.get("open", {}))
+        request_files = dict(st.get("request_files", {}))
         for decision in new:
             text, keyboard, pictures = await tg.request_message(s, decision)
-            await self._photos(bot, chat_id, pictures)
+            request_files[str(decision.id)] = await self._photos(bot, chat_id, pictures)
             opened[str(decision.id)] = await self._send(bot, chat_id, text, keyboard)
             asked.append(decision.id)
         st = await tg.state(s)
-        st["asked"], st["open"] = asked[-KEEP:], opened
+        st["asked"], st["open"], st["request_files"] = asked[-KEEP:], opened, request_files
         await tg.save_state(s, st)
 
-    async def _photos(self, bot: Bot, chat_id: int, pictures) -> None:
-        files = {f"f{i}": f for i, a in enumerate(pictures) if (f := tg.photo_file(a))}
+    async def _photos(self, bot: Bot, chat_id: int, pictures) -> list[int]:
+        sent = [(a.id, f) for a in pictures if (f := tg.photo_file(a))]
+        files = {f"f{i}": f for i, (_, f) in enumerate(sent)}
         if not files:
-            return
+            return []
         try:
             if len(files) == 1:
                 (data,) = files.values()
@@ -466,6 +474,8 @@ class TelegramWatcher:
                 await bot.call("sendMediaGroup", files=files, chat_id=str(chat_id), media=media, disable_notification="true")
         except TelegramError as exc:
             log.info("Telegram: pictures not sent: %s", exc)
+            return []
+        return [attachment_id for attachment_id, _ in sent]
 
     async def _closed(self, s: AsyncSession, bot: Bot) -> None:
         """Requests answered or withdrawn elsewhere: their message says so, the buttons go."""
@@ -482,14 +492,15 @@ class TelegramWatcher:
         if message_id is None:
             return
         if decision is not None:
-            text, _, _ = await tg.request_message(s, decision)
+            text, _, _ = await tg.request_message(s, decision, result=tg.outcome(decision, by_telegram))
             try:
                 await bot.call("editMessageText", chat_id=(await tg.link(s))["chat_id"], message_id=message_id, parse_mode="HTML",
-                               text=tg.cut(text.rsplit("\n\n", 1)[0] + "\n\n" + tg.outcome(decision, by_telegram), tg.TEXT_LIMIT), link_preview_options={"is_disabled": True})  # fmt: skip
+                               text=text, link_preview_options={"is_disabled": True})  # fmt: skip
             except TelegramError as exc:
                 log.info("Telegram: request message not updated: %s", exc)
         st = await tg.state(s)
         st.get("open", {}).pop(key, None)
+        st.get("request_files", {}).pop(key, None)
         await tg.save_state(s, st)
 
     async def _flow(self, s: AsyncSession, bot: Bot) -> None:
@@ -520,7 +531,7 @@ class TelegramWatcher:
             .join(Project, Project.id == Run.project_id)
             .where(Run.status == RunStatus.FAILED, Run.finished_at > since, Run.finished_at <= now)
             # A turn a usage limit or an overload cut off waits, it did not fail (#5): only the one that gives up is told.
-            .where(~Run.limited | Run.error.startswith("limit retries exhausted"))
+            .where(~Run.retrying_limit)
             .order_by(Run.id)
         )
         failed = (await s.execute(q)).all()

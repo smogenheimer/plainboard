@@ -97,7 +97,10 @@ def test_an_open_request_shows_the_current_version_and_an_answered_one_what_was_
         return d["attachment_ids"], [o["attachment_ids"] for o in d["options"]]
 
     assert shown() == ([second["id"], hud["id"]], [[second["id"]], [hud["id"]]])
-    assert client.post(f"/api/decisions/{decision_id}/answer", json={"option_index": 0}).status_code == 200
+    url = f"/api/decisions/{decision_id}/answer"
+    assert client.post(url, json={"option_index": 0}).status_code == 409
+    assert client.post(url, json={"option_index": 0, "attachment_ids": [first["id"], hud["id"]]}).status_code == 409
+    assert client.post(url, json={"option_index": 0, "attachment_ids": [second["id"], hud["id"]]}).status_code == 200
     upload(client, task["id"], "menu.png", b"png3")  # a newer one after the answer: the answer stays with what was shown
     assert shown() == ([second["id"], hud["id"]], [[second["id"]], [hud["id"]]])
 

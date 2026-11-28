@@ -761,6 +761,7 @@ class TaskUpdate(BaseModel):
 
 class UserActionDone(BaseModel):
     note: str = ""
+    attachment_ids: list[int] = Field(default_factory=list)
 
 
 class TaskOut(ORM):
@@ -1013,6 +1014,7 @@ class DecisionOption(BaseModel):
 class DecisionAnswer(BaseModel):
     option_index: int | None = Field(default=None, ge=0)
     text: str = ""
+    attachment_ids: list[int] = Field(default_factory=list, description="Version IDs shown for the request and its options")
 
 
 class DecisionOut(ORM):

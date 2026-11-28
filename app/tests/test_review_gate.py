@@ -130,7 +130,7 @@ def test_the_review_shows_the_diff_summary_and_asks_on_every_ticket_of_the_train
         assert client.get(f"/api/tasks/{task['id']}").json()["waiting_on"] == "you"
 
     # Answered on one ticket, answered on both: it lands once.
-    assert client.post(f"/api/decisions/{second['id']}/answer", json={"option_index": 0}).status_code == 200
+    assert client.post(f"/api/decisions/{second['id']}/answer", json={"option_index": 0, "attachment_ids": [shot]}).status_code == 200
     assert review_of(client, menu["id"])["status"] == "answered"
     land_tick(client)
     wait_for(lambda: idle(client, pid_of(client)))
@@ -152,4 +152,59 @@ def test_a_branch_without_a_ticket_waits_for_the_review_too(client, project):
     assert client.post(f"/api/decisions/{review['id']}/answer", json={"option_index": 0}).status_code == 200
     land_tick(client)
     wait_for(lambda: idle(client, pid_of(client)))
+    assert len(fake.land_specs) == 1
+
+
+def test_review_group_is_atomic_and_recovers_an_old_partial_group(client, project, monkeypatch):
+    from plainboard.models import Decision
+    from plainboard.services import decisions
+    from plainboard.services.errors import ServiceError
+    from sqlalchemy import delete
+    from test_mcp_server import db
+
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a", "feat-b"])
+    gate(client, pid)
+    first, second = [
+        client.post(f"/api/projects/{pid}/tasks", json={"title": branch, "status": "in_progress"}).json()["id"]
+        for branch in ("feat-a", "feat-b")
+    ]
+    tie(client, "feat-a", first)
+    tie(client, "feat-b", second)
+    land_tick(client)
+
+    create = decisions.create
+
+    async def fail_second(session, task, *args, **kwargs):
+        if task.id == second:
+            raise ServiceError("interrupted")
+        return await create(session, task, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(decisions, "create", fail_second)
+        finish_check(client, fake)
+    assert all(not client.get(f"/api/tasks/{i}").json()["decisions"] for i in (first, second))
+
+    land_tick(client)
+    original = review_of(client, first)["id"]
+
+    async def remove_second(s):
+        await s.execute(delete(Decision).where(Decision.task_id == second))
+        await s.commit()
+
+    db(remove_second)
+    land_tick(client)
+    assert not fake.land_specs
+    assert review_of(client, first)["id"] == original
+    recovered = review_of(client, second)
+    assert recovered["status"] == "open"
+    assert client.post(f"/api/decisions/{original}/answer", json={"option_index": 0}).status_code == 200
+    assert review_of(client, second)["status"] == "answered"
+    db(remove_second)
+    upload(client, second, "not-reviewed.png")
+    land_tick(client)
+    assert not fake.land_specs
+    restored = review_of(client, second)
+    assert restored["status"] == "answered" and restored["attachment_ids"] == []
+    land_tick(client)
     assert len(fake.land_specs) == 1
