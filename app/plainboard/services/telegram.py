@@ -189,7 +189,7 @@ async def app_user(session: AsyncSession, init_data: str) -> User:
     if datetime.now(UTC) - signed > timedelta(hours=INIT_DATA_HOURS) or tg_user.get("id") != linked["tg_user_id"]:
         raise ServiceError("Not signed in", 401)
     user = await session.get(User, linked["user_id"])
-    if user is None or not user.is_admin:
+    if user is None or not user.is_admin or not user.enabled:
         raise ServiceError("Not signed in", 401)
     return user
 

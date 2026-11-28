@@ -178,3 +178,37 @@ def test_without_a_signed_in_subscription_it_answers_with_the_plain_status(clien
     monkeypatch.setattr(accounts, "not_signed_in", why)
     out = client.post("/api/supervisor/messages", json={"text": "status?"}).json()
     assert out["run_id"] is None and "cannot run ('Claude' is not signed in)" in out["plain"] and "Demo Project" in out["plain"]
+
+
+def test_a_proposal_is_carried_out_once_even_when_pressed_twice_at_once(client, project):
+    import asyncio
+
+    from plainboard.db import sessionmaker
+    from plainboard.services import supervisor
+
+    _say(client, _tool("propose_ticket", project="Demo Project", title="Once"))
+    (proposal,) = client.get("/api/supervisor/proposals", params={"open": True}).json()
+    runs = client.app_ref.state.runs
+
+    async def press():
+        async with sessionmaker()() as s:
+            row = await supervisor.get_proposal(s, proposal["id"])
+            return (await supervisor.carry_out(s, runs, row, None)).status
+
+    async def both():
+        return await asyncio.gather(press(), press())
+
+    assert "done" in client.portal.call(both)
+    assert len(client.get(f"/api/projects/{project['id']}/tasks").json()) == 1
+
+
+def test_an_imported_project_never_becomes_the_system_project():
+    from plainboard.services.transfer import TABLES
+
+    resets = {t.name: t.reset for t in TABLES}
+    assert resets["projects"]["system"] is False and resets["agents"]["supervisor"] is False
+
+
+def test_the_system_project_cannot_be_changed(client, project):
+    me = _me(client)
+    assert client.patch(f"/api/projects/{me['project_id']}", json={"limit_pause": True}).status_code == 403

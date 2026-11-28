@@ -61,6 +61,7 @@ SWITCH_AT = 0.95  # an account this full hands new turns to one with more room; 
 # From here a subscription runs only the supervisor (#27): the last share is kept for it, so it still answers
 # when the projects have used up the rest. Every other turn counts such a subscription as used up.
 RESERVE_AT = SWITCH_AT
+RESERVE_RECHECK = 900  # seconds: a turn held by the reserve without a known reset looks again after this
 
 
 def full_at(agent: Agent | None) -> float:
@@ -542,6 +543,8 @@ async def used_up_until(session: AsyncSession, agent: Agent) -> int | None:
         if not used_up_now(account, found, agent.model, full_at(agent)):
             return None
         resets = [w.resets_at for w in found.get(account.key, []) if (w.status == "rejected" or w.utilization >= full_at(agent)) and limits_service.applies(w, agent.model)]
+        if (not resets or not all(resets)) and full_at(agent) < 1 and not used_up_now(account, found, agent.model):
+            resets = [int(time.time()) + RESERVE_RECHECK]  # in the supervisor's reserve, reset unknown: look again later
         if not resets or not all(resets):
             return None
         ends.append(max(resets))  # type: ignore[type-var]

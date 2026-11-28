@@ -118,7 +118,7 @@ class TelegramWatcher:
                 return
             linked = await tg.link(s)
             if query := update.get("callback_query"):
-                if linked and query.get("from", {}).get("id") == linked["tg_user_id"]:
+                if linked and query.get("from", {}).get("id") == linked["tg_user_id"] and await self._user(s) is not None:
                     await self._button(s, bot, query)
                 else:
                     await bot.call("answerCallbackQuery", callback_query_id=query["id"])
@@ -137,6 +137,9 @@ class TelegramWatcher:
                 return
             if sender.get("id") != linked["tg_user_id"]:
                 return  # only the linked admin
+            if await self._user(s) is None:
+                await self._send(bot, linked["chat_id"], "Your PlainBoard account is no longer an enabled admin, so this bot does nothing for it.")
+                return
             replied = (message.get("reply_to_message") or {}).get("message_id")
             st = await tg.state(s)
             asked = {v: int(k) for k, v in st.get("open", {}).items()}
@@ -192,8 +195,10 @@ class TelegramWatcher:
     # --- the supervisor (#29) -----------------------------------------------------------------
 
     async def _user(self, s: AsyncSession) -> User | None:
+        """The linked person, while they are an enabled admin: the supervisor reads every project."""
         linked = await tg.link(s)
-        return await s.get(User, linked["user_id"]) if linked else None
+        user = await s.get(User, linked["user_id"]) if linked else None
+        return user if user is not None and user.is_admin and user.enabled else None
 
     async def _talk(self, s: AsyncSession, bot: Bot, text: str, request: tuple[int, str] | None = None) -> None:
         """A message to the supervisor. Its answer follows when its turn is over (``_answers``). When no
@@ -260,12 +265,18 @@ class TelegramWatcher:
             text = run.result_text or ""
             if run.status != RunStatus.SUCCEEDED and not text:
                 text = f"❌ {run.error or 'The turn ended without an answer.'}"
-            for piece in tg.pieces(text):
-                await self._send(bot, linked["chat_id"], tg.md(piece))
-            for proposal in await supervisor_service.of_run(s, run_id):
-                if proposal.status == ProposalStatus.OPEN:
-                    body, keyboard = tg.proposal_message(proposal)
-                    shown[str(proposal.id)] = await self._send(bot, linked["chat_id"], tg.cut(body, tg.TEXT_LIMIT), keyboard)
+            try:  # one that fails is dropped, not sent again every minute
+                for piece in tg.pieces(text):
+                    try:
+                        await self._send(bot, linked["chat_id"], tg.md(piece))
+                    except TelegramError:  # Telegram refused the markup: the plain text then
+                        await self._send(bot, linked["chat_id"], esc(piece))
+                for proposal in await supervisor_service.of_run(s, run_id):
+                    if proposal.status == ProposalStatus.OPEN:
+                        body, keyboard = tg.proposal_message(proposal)
+                        shown[str(proposal.id)] = await self._send(bot, linked["chat_id"], tg.cut(body, tg.TEXT_LIMIT), keyboard)
+            except TelegramError as exc:
+                log.warning("Telegram: the supervisor's answer to run %s was not sent: %s", run_id, exc)
         st = await tg.state(s)
         st["sup_runs"] = left
         st["props"] = dict(list({**st.get("props", {}), **shown}.items())[-KEEP:])
@@ -353,11 +364,11 @@ class TelegramWatcher:
             await self._status(s, bot)
             await self._requests(s, bot)
             await self._closed(s, bot)
-            await self._answers(s, bot)  # what a restart or a long turn left unsent
-            await self._forget_proposals(s, bot)
             await self._flow(s, bot)
             await self._failed_runs(s, bot)
             await self._alarms(s, bot)
+            await self._answers(s, bot)  # what a restart or a long turn left unsent
+            await self._forget_proposals(s, bot)
 
     async def _begin(self, s: AsyncSession) -> None:
         """Just linked: from now on. What happened before is in the status, not in a flood of pushes."""

@@ -143,6 +143,8 @@ async def create(session: AsyncSession, data: ProjectCreate, owner: User | None 
 
 
 async def update(session: AsyncSession, project: Project, data: ProjectUpdate) -> Project:
+    if project.system:
+        raise ServiceError("PlainBoard's own project cannot be changed.", 403)
     fields = data.model_dump(exclude_unset=True)
     if "github_token" in fields:
         project.github_token_enc = encrypt(fields.pop("github_token"))

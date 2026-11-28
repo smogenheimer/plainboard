@@ -14,7 +14,8 @@ carries out (``carry_out``), through the same services as the web UI.
 
 from __future__ import annotations
 
-from sqlalchemy import false, func, select
+from sqlalchemy import false, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import Agent, Decision, DecisionStatus, Project, Proposal, ProposalStatus, Run, RunStatus, Task, User, utcnow
@@ -31,6 +32,7 @@ AGENT_NAME = "Supervisor"
 CONTEXT_LIMIT = 80_000  # summarized early: a long chat is mostly old news
 KEEP_RECENT = 8
 KINDS = ("ticket", "comment", "answer", "message", "pause", "resume")
+WORKING = "working"  # pressed yes, being carried out
 VISIBLE = Project.system == false()  # every list of projects a person or an agent reads
 
 
@@ -44,7 +46,11 @@ async def project(session: AsyncSession) -> Project:
         slug += "-x"
     found = Project(name=NAME, slug=slug, system=True, semantic_search=False, limit_pause=False, description="PlainBoard's own project: the supervisor.")
     session.add(found)
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError:  # made by another request at the same moment
+        await session.rollback()
+        return await session.scalar(select(Project).where(Project.system.is_(True)))
     return found
 
 
@@ -72,6 +78,11 @@ async def agent(session: AsyncSession) -> Agent:
     found.mcp_servers, found.repositories = [], []
     session.add(found)
     await session.commit()
+    first = await session.scalar(select(Agent).where(Agent.project_id == home.id, Agent.supervisor.is_(True)).order_by(Agent.id))
+    if first is not None and first.id != found.id:  # two first uses at the same moment: the older one stays
+        await session.delete(found)
+        await session.commit()
+        return first
     return found
 
 
@@ -176,9 +187,17 @@ async def of_run(session: AsyncSession, run_id: int) -> list[Proposal]:
     return list(await session.scalars(select(Proposal).where(Proposal.run_id == run_id).order_by(Proposal.id)))
 
 
+async def _claim(session: AsyncSession, proposal: Proposal, status: str) -> bool:
+    """Takes the open proposal for one press; a second press at the same moment (web and Telegram) gets False."""
+    claimed = await session.execute(update(Proposal).where(Proposal.id == proposal.id, Proposal.status == ProposalStatus.OPEN).values(status=status, decided_at=utcnow()))
+    await session.commit()
+    await session.refresh(proposal)
+    return claimed.rowcount == 1
+
+
 async def decline(session: AsyncSession, proposal: Proposal, result: str = "Declined") -> Proposal:
-    if proposal.status == ProposalStatus.OPEN:
-        proposal.status, proposal.decided_at, proposal.result = ProposalStatus.DECLINED, utcnow(), result
+    if await _claim(session, proposal, ProposalStatus.DECLINED):
+        proposal.result = result
         await session.commit()
         await _tell(session, proposal)
     return proposal
@@ -197,7 +216,7 @@ async def carry_out(session: AsyncSession, runs, proposal: Proposal, user: User 
     from . import decisions as decision_service
     from . import users as user_service
 
-    if proposal.status != ProposalStatus.OPEN:
+    if not await _claim(session, proposal, WORKING):
         return proposal
     data = proposal.data or {}
     try:
