@@ -124,7 +124,7 @@ class CleanupRuns:
             why = ""
             if account is None:  # never another model or provider than the one set: the manager hears why
                 why = await account_service.shut_out(s, provider, manager) or await account_service.not_signed_in(s, provider, manager, where)
-            elif account_service.kept_back(account, await limits_service.windows(s), manager):
+            elif account_service.kept_back(account, await limits_service.windows(s), manager, model):
                 why = "Every subscription is at least 95 % used; the rest is kept for the supervisor."
             values = await settings_service.get_all(s)
             credentials = settings_service.credentials(values, account=account_service.fields(account))

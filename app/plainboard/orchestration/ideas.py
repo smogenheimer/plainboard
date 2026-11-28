@@ -326,7 +326,7 @@ class Ideas:
             if why:
                 self._shut.add(project.id)
             why = why or await account_service.not_signed_in(s, provider, manager, where)
-        elif account_service.kept_back(account, await limits_service.windows(s), manager):
+        elif account_service.kept_back(account, await limits_service.windows(s), manager, model):
             why = "Every subscription is at least 95 % used; the rest is kept for the supervisor."
         if not why:
             self._shut.discard(project.id)

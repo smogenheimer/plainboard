@@ -8,7 +8,7 @@ import { Markdown } from "../../components/Markdown";
 import { Button, ErrorText, Field, Input, Spinner, Textarea } from "../../components/ui";
 
 type Supervisor = { agent_id: number; project_id: number; provider: string; model: string; effort: string | null; account_id: number | null; instructions: string };
-type Proposal = { id: number; kind: string; project_id: number | null; run_id: number | null; summary: string; status: "open" | "done" | "declined" | "failed"; result: string };
+type Proposal = { id: number; kind: string; project_id: number | null; run_id: number | null; summary: string; status: "open" | "working" | "done" | "declined" | "failed"; result: string };
 type Sent = { run_id: number | null; plain: string };
 
 /** One proposal of the supervisor: nothing happens until a button is pressed (#28). */
@@ -78,9 +78,15 @@ export function SupervisorChat() {
     queryFn: () => api.get<Conversation & { messages: Message[] }>(`/agents/${agentId}/conversation?limit=80`),
     refetchInterval: waiting !== null ? 1500 : 8000,
   });
-  const proposals = useQuery({
-    queryKey: ["supervisor", "proposals"],
-    queryFn: () => api.get<Proposal[]>("/supervisor/proposals?limit=30"),
+  // What waits for a press, however many were decided since; and the last few decided ones, apart.
+  const pending = useQuery({
+    queryKey: ["supervisor", "proposals", "open"],
+    queryFn: () => api.get<Proposal[]>("/supervisor/proposals?open=true&limit=200"),
+    refetchInterval: waiting !== null ? 1500 : 8000,
+  });
+  const recent = useQuery({
+    queryKey: ["supervisor", "proposals", "recent"],
+    queryFn: () => api.get<Proposal[]>("/supervisor/proposals?limit=10"),
     refetchInterval: waiting !== null ? 1500 : 8000,
   });
   const [text, setText] = useState("");
@@ -90,8 +96,8 @@ export function SupervisorChat() {
 
   const messages = (conversation.data?.messages ?? []).filter((m) => (m.kind === "text" && m.content.trim()) || m.kind === "error" || m.kind === "summary");
   const last = messages[messages.length - 1];
-  const open = (proposals.data ?? []).filter((p) => p.status === "open").reverse();
-  const decided = (proposals.data ?? []).filter((p) => p.status !== "open").slice(0, 3).reverse();
+  const open = [...(pending.data ?? [])].reverse();
+  const decided = (recent.data ?? []).filter((p) => p.status !== "open").slice(0, 3).reverse();
 
   useEffect(() => {
     // The answer is there once the newest message is the supervisor's and newer than what we sent after.

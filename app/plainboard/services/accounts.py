@@ -484,11 +484,12 @@ def used_up_now(account: Account, windows: dict[str, list[LimitWindow]], model: 
     return _rank(account, windows.get(account.key, []), model=model, full=full)[0] == USED_UP
 
 
-def kept_back(account: Account | None, windows: dict[str, list[LimitWindow]], agent: Agent | None) -> bool:
-    """The account has room only in the supervisor's reserve, and the turn is not the supervisor's."""
+def kept_back(account: Account | None, windows: dict[str, list[LimitWindow]], agent: Agent | None, model: str | None = None) -> bool:
+    """The account has room only in the supervisor's reserve, and the turn is not the supervisor's.
+    ``model``: what the turn runs on, the agent's own model if not given."""
     if account is None or full_at(agent) >= 1 or not has_plan(account):
         return False
-    model = agent.model if agent else None
+    model = model or (agent.model if agent else None)
     return used_up_now(account, windows, model, full_at(agent)) and not used_up_now(account, windows, model)
 
 
@@ -551,12 +552,19 @@ async def used_up_until(session: AsyncSession, agent: Agent) -> int | None:
     return min(ends) if ends else None
 
 
+async def all_used_up(session: AsyncSession, agent: Agent) -> bool:
+    """Every account the agent may use is a subscription without room for it, whether or not a reset time is known."""
+    accounts = await _candidates(session, agent.provider, agent)
+    found = await limits_service.windows(session)
+    return bool(accounts) and all(has_plan(a) and used_up_now(a, found, agent.model, full_at(agent)) for a in accounts)
+
+
 async def limit_wait(session: AsyncSession, agent: Agent) -> dict[str, Any] | None:
     """Why the agent's queued turns wait, if every subscription it may run on is used up: the one that is
     free first (its label), the window that holds it and when it resets (unix seconds). None if one has room,
     or the reset time is unknown. What the chat shows instead of a turn that seems stuck (#5)."""
     until = await used_up_until(session, agent)
-    if until is None:
+    if until is None or until <= time.time():
         return None
     found = await limits_service.windows(session)
     for account in await _candidates(session, agent.provider, agent):

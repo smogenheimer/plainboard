@@ -251,7 +251,7 @@ class TelegramWatcher:
         """What the supervisor said in the turns asked from Telegram that are over, and what it proposed in them."""
         st = await tg.state(s)
         waiting: list[int] = st.get("sup_runs", [])
-        if not waiting or (linked := await tg.link(s)) is None:
+        if not waiting or (linked := await tg.link(s)) is None or await self._user(s) is None:
             return
         left: list[int] = []
         shown: dict[str, int] = {}
@@ -274,7 +274,7 @@ class TelegramWatcher:
                 for proposal in await supervisor_service.of_run(s, run_id):
                     if proposal.status == ProposalStatus.OPEN:
                         body, keyboard = tg.proposal_message(proposal)
-                        shown[str(proposal.id)] = await self._send(bot, linked["chat_id"], tg.cut(body, tg.TEXT_LIMIT), keyboard)
+                        shown[str(proposal.id)] = await self._send(bot, linked["chat_id"], body, keyboard)
             except TelegramError as exc:
                 log.warning("Telegram: the supervisor's answer to run %s was not sent: %s", run_id, exc)
         st = await tg.state(s)
@@ -323,7 +323,7 @@ class TelegramWatcher:
             return
         body, _ = tg.proposal_message(proposal)
         try:
-            await bot.call("editMessageText", chat_id=(await tg.link(s))["chat_id"], message_id=message_id, parse_mode="HTML", text=tg.cut(body, tg.TEXT_LIMIT),
+            await bot.call("editMessageText", chat_id=(await tg.link(s))["chat_id"], message_id=message_id, parse_mode="HTML", text=body,
                            link_preview_options={"is_disabled": True})  # fmt: skip
         except TelegramError as exc:
             log.info("Telegram: proposal message not updated: %s", exc)

@@ -485,6 +485,8 @@ class RunManager:
             for runner_id in self.runners.in_use()[1:]:
                 self.runners.away_since.setdefault(runner_id, time.monotonic())  # until it connects
         await self._recover_interrupted()
+        async with self._sm() as s:
+            await supervisor_service.recover(s)  # proposals a restart cut off while they were carried out
         await self.settle_open_assignments()  # an assignment that waited for a job when the app stopped must not wait forever
         self._dispatcher = asyncio.create_task(self._dispatch_loop(), name="run-dispatcher")
         self._wake.set()
@@ -1099,6 +1101,8 @@ class RunManager:
                 if account is None and (why := await account_service.shut_out(s, manager.provider, manager)):
                     log.info("Skipping ticket state for %s: %s", task_id, why)
                     return
+                if account_service.kept_back(account, await limits_service.windows(s), manager, manager.summary_model):
+                    return  # the rest is the supervisor's; written later
                 values = await settings_service.get_all(s)
                 credentials = settings_service.credentials(values, account=account_service.fields(account))
                 before = await ticket_state.text_for(s, task.id)
@@ -1943,7 +1947,7 @@ class RunManager:
                 raise RuntimeError(why)  # the turn fails with the reason, instead of at the provider for a missing key
             # The rest of a subscription is the supervisor's (#27). Other turns are held in the queue before that
             # (_held_by_limits); a chat starts at once, so it is refused here. What already began finishes.
-            if run.trigger == RunTrigger.CHAT and not run.stop_requested_at and account_service.kept_back(account, await limits_service.windows(s), agent):
+            if (run.trigger == RunTrigger.CHAT or run.parent_run_id is not None) and not run.stop_requested_at and account_service.kept_back(account, await limits_service.windows(s), agent):
                 raise RuntimeError(RESERVED)
             if account:
                 conv.account_key, run.account_key = account.key, account.key

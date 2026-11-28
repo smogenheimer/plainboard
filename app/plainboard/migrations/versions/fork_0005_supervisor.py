@@ -15,6 +15,8 @@ depends_on = None
 def upgrade() -> None:
     with op.batch_alter_table("projects") as batch:
         batch.add_column(sa.Column("system", sa.Boolean(), nullable=False, server_default=sa.false()))
+    # At most one system project, also when two first uses race (services/supervisor.project).
+    op.create_index("uq_projects_system", "projects", ["system"], unique=True, sqlite_where=sa.text("system"), postgresql_where=sa.text("system"))
     with op.batch_alter_table("agents") as batch:
         batch.add_column(sa.Column("supervisor", sa.Boolean(), nullable=False, server_default=sa.false()))
     op.create_table(
@@ -41,5 +43,6 @@ def downgrade() -> None:
     op.drop_table("proposals")
     with op.batch_alter_table("agents") as batch:
         batch.drop_column("supervisor")
+    op.drop_index("uq_projects_system", "projects")
     with op.batch_alter_table("projects") as batch:
         batch.drop_column("system")

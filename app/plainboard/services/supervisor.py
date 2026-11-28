@@ -77,7 +77,11 @@ async def agent(session: AsyncSession) -> Agent:
     )
     found.mcp_servers, found.repositories = [], []
     session.add(found)
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError:  # made by another request at the same moment (the slug is unique per project)
+        await session.rollback()
+        return await session.scalar(select(Agent).where(Agent.project_id == home.id, Agent.supervisor.is_(True)).order_by(Agent.id))
     first = await session.scalar(select(Agent).where(Agent.project_id == home.id, Agent.supervisor.is_(True)).order_by(Agent.id))
     if first is not None and first.id != found.id:  # two first uses at the same moment: the older one stays
         await session.delete(found)
@@ -195,12 +199,25 @@ async def _claim(session: AsyncSession, proposal: Proposal, status: str) -> bool
     return claimed.rowcount == 1
 
 
-async def decline(session: AsyncSession, proposal: Proposal, result: str = "Declined") -> Proposal:
-    if await _claim(session, proposal, ProposalStatus.DECLINED):
-        proposal.result = result
+async def decline(session: AsyncSession, proposal: Proposal, result: str = "Declined") -> bool:
+    """Drops an open proposal; False when a press elsewhere took it first."""
+    if not await _claim(session, proposal, ProposalStatus.DECLINED):
+        return False
+    proposal.result = result
+    await session.commit()
+    await _tell(session, proposal)
+    return True
+
+
+async def recover(session: AsyncSession) -> None:
+    """At start: a proposal a restart cut off while it was carried out may or may not have happened. It is not done
+    again; the admin is told to look."""
+    rows = list(await session.scalars(select(Proposal).where(Proposal.status == WORKING)))
+    for proposal in rows:
+        proposal.status, proposal.decided_at = ProposalStatus.FAILED, utcnow()
+        proposal.result = "PlainBoard restarted while this was carried out: it may or may not have happened. Check the project."
+    if rows:
         await session.commit()
-        await _tell(session, proposal)
-    return proposal
 
 
 async def _tell(session: AsyncSession, proposal: Proposal) -> None:
@@ -218,6 +235,7 @@ async def carry_out(session: AsyncSession, runs, proposal: Proposal, user: User 
 
     if not await _claim(session, proposal, WORKING):
         return proposal
+    proposal_id = proposal.id  # a rollback below expires the row
     data = proposal.data or {}
     try:
         target = await session.get(Project, proposal.project_id) if proposal.project_id else None
@@ -260,11 +278,11 @@ async def carry_out(session: AsyncSession, runs, proposal: Proposal, user: User 
             else:
                 await runs.resume_project(session, target)
                 result = f"{target.name} goes on"
-        proposal = await session.get(Proposal, proposal.id) or proposal
+        proposal = await session.get(Proposal, proposal_id) or proposal
         proposal.status, proposal.result = ProposalStatus.DONE, result
     except (ServiceError, KeyError, ValueError) as exc:
         await session.rollback()
-        proposal = await session.get(Proposal, proposal.id) or proposal
+        proposal = await session.get(Proposal, proposal_id) or proposal
         proposal.status, proposal.result = ProposalStatus.FAILED, truncate(str(exc) or type(exc).__name__, 500)
     proposal.decided_at = utcnow()
     await session.commit()
@@ -291,7 +309,9 @@ async def send(session: AsyncSession, runs, text: str, user: User | None, *, cha
     me = await agent(session)
     until = await account_service.used_up_until(session, me)
     why = ""
-    if not until:  # no subscription it may use, or none signed in: no model either
+    if not until and await account_service.all_used_up(session, me):
+        why = "every subscription it may use is used up, and when one resets is not known"
+    if not until and not why:  # no subscription it may use, or none signed in: no model either
         where = runs.runners.where(me.project_id)
         if await account_service.pick(session, me.provider, me, where=where) is None:
             why = await account_service.shut_out(session, me.provider, me) or await account_service.not_signed_in(session, me.provider, me, where)
@@ -321,6 +341,8 @@ async def start_fresh(session: AsyncSession, runs) -> None:
     from ..models import Message
 
     me = await agent(session)
+    for run_id in await session.scalars(select(Run.id).where(Run.agent_id == me.id, Run.status.in_((RunStatus.QUEUED, RunStatus.RUNNING)))):
+        await runs.cancel_run(run_id)  # a turn still on its way would bring the old session back
     conv = await agent_service.conversation_for(session, me.id)
     top = await session.scalar(select(func.max(Message.id)).where(Message.conversation_id == conv.id)) or 0
     marker = await runs.context.new_topic(session, conv, f"fresh:{top}", before_id=top + 1)
@@ -329,8 +351,9 @@ async def start_fresh(session: AsyncSession, runs) -> None:
         from ..schemas import MessageOut
 
         bus.publish(me.project_id, "message.created", MessageOut.model_validate(marker))
-    for proposal in await session.scalars(select(Proposal).where(Proposal.status == ProposalStatus.OPEN)):
-        proposal.status, proposal.decided_at, proposal.result = ProposalStatus.DECLINED, utcnow(), "Conversation started anew"
+    await session.execute(
+        update(Proposal).where(Proposal.status == ProposalStatus.OPEN).values(status=ProposalStatus.DECLINED, decided_at=utcnow(), result="Conversation started anew")
+    )  # only what is still open: a press at the same moment keeps its proposal
     await session.commit()
     await agent_service.publish(session, me)
 
@@ -342,11 +365,15 @@ async def decide(session: AsyncSession, runs, proposal: Proposal, action: str, u
     if action == "yes":
         return await carry_out(session, runs, proposal, user), None, ""
     if action == "no":
-        return await decline(session, proposal), None, ""
+        await decline(session, proposal)
+        await session.refresh(proposal)
+        return proposal, None, ""
     if action == "change":
         if not text.strip():
             raise ServiceError("Say what should change.")
-        await decline(session, proposal, "Replaced by a changed proposal")
+        if not await decline(session, proposal, "Replaced by a changed proposal"):
+            await session.refresh(proposal)
+            return proposal, None, ""  # pressed yes or no elsewhere first
         run, plain = await send(session, runs, f"Change P{proposal.id}: {text.strip()}", user, channel=channel)
         return proposal, run, plain
     raise ServiceError("yes, no or change")

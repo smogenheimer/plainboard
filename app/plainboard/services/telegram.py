@@ -380,7 +380,12 @@ def pieces(text: str, limit: int = TEXT_LIMIT - 200) -> list[str]:
 def proposal_message(proposal) -> tuple[str, dict | None]:
     """A proposal of the supervisor with its buttons; a decided one says what became of it, without buttons."""
     head, _, rest = (proposal.summary or "").partition("\n")
-    text = f"💡 <b>{esc(head)}</b>" + (f"\n{esc(cut(rest, 2500))}" if rest else "")
+    room = 2500
+    while True:  # cut the source, never the HTML: escaping can make it longer
+        text = f"💡 <b>{esc(cut(head, 300))}</b>" + (f"\n{esc(cut(rest, room))}" if rest else "")
+        if len(text) <= TEXT_LIMIT - 300 or room < 100:
+            break
+        room //= 2
     if proposal.status == "open":
         row = [
             {"text": PROPOSAL_YES.get(proposal.kind, "Yes"), "callback_data": f"p:{proposal.id}:y"},

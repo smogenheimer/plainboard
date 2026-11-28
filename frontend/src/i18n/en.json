@@ -502,7 +502,7 @@
     "sendChange": "Send",
     "no": "No",
     "yes": { "default": "Yes", "ticket": "Create", "comment": "Comment", "answer": "Send answer", "message": "Send", "pause": "Pause", "resume": "Resume" },
-    "status": { "done": "done", "declined": "declined", "failed": "failed" },
+    "status": { "working": "being carried out", "done": "done", "declined": "declined", "failed": "failed" },
     "model": "Model",
     "modelHint": "Default: the installation's summary model, small and cheap. Give it a subscription of its own under Subscriptions if you want it apart from the projects."
   },

@@ -49,7 +49,7 @@ PROJECT_RANK = {Need.VIEWER: 1, Need.MEMBER: 2, Need.OWNER: 3}
 READS = ("GET", "HEAD", "OPTIONS")
 # What a read key never gets, although it is a GET: the keys themselves, the provider accounts and
 # their sign-in, and what is fetched with the installation's GitHub token.
-READ_KEY_HIDDEN = ("/api/access-keys", "/api/accounts", "/api/github", "/api/projects/{project_id}/github", "/api/tokens")
+READ_KEY_HIDDEN = ("/api/access-keys", "/api/accounts", "/api/github", "/api/projects/{project_id}/github", "/api/tokens", "/api/supervisor")
 # What a personal token never reaches: tokens and keys are made in the browser, by the person signed in.
 TOKEN_HIDDEN = ("/api/tokens", "/api/access-keys", "/api/auth/me")
 

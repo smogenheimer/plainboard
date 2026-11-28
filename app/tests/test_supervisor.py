@@ -212,3 +212,32 @@ def test_an_imported_project_never_becomes_the_system_project():
 def test_the_system_project_cannot_be_changed(client, project):
     me = _me(client)
     assert client.patch(f"/api/projects/{me['project_id']}", json={"limit_pause": True}).status_code == 403
+
+
+def test_a_change_after_yes_sends_nothing_and_a_restart_settles_what_was_cut_off(client, project):
+    from plainboard.db import sessionmaker
+    from plainboard.models import Proposal
+    from plainboard.services import supervisor
+
+    _say(client, _tool("propose_ticket", project="Demo Project", title="Raced"))
+    (proposal,) = client.get("/api/supervisor/proposals", params={"open": True}).json()
+    assert client.post(f"/api/supervisor/proposals/{proposal['id']}", json={"action": "yes"}).json()["proposal"]["status"] == "done"
+    out = client.post(f"/api/supervisor/proposals/{proposal['id']}", json={"action": "change", "text": "other title"}).json()
+    assert out["proposal"]["status"] == "done" and out["sent"] is None
+
+    async def cut_off() -> str:
+        async with sessionmaker()() as s:
+            row = await s.get(Proposal, proposal["id"])
+            row.status = supervisor.WORKING
+            await s.commit()
+            await supervisor.recover(s)
+            await s.refresh(row)
+            return row.status + " " + row.result
+
+    assert client.portal.call(cut_off).startswith("failed PlainBoard restarted")
+
+
+def test_read_keys_do_not_reach_the_supervisor():
+    from plainboard.services.access import READ_KEY_HIDDEN
+
+    assert "/api/supervisor" in READ_KEY_HIDDEN
