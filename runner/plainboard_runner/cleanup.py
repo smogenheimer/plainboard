@@ -36,6 +36,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from collections.abc import Collection
 from pathlib import Path
 
 from plainboard_protocol import SCRATCH, CandidatesSpec, CleanedItem, CleanupCandidate, CleanupFolder, CleanupResult, CleanupSpec, DeleteSpec, TrimSpec, UnpushedSpec, UnpushedWork
@@ -540,7 +541,7 @@ def _on_path(folder: Path, home: Path) -> bool:
     return re.search(rf"(?:{prefix})/{re.escape(folder.name)}(?=[/:\s\"']|$)", text, re.M) is not None
 
 
-def _clone_state(repo: Path, name: str) -> tuple[str, str]:
+def _clone_state(repo: Path, name: str, cwds: Collection[str]) -> tuple[str, str]:
     """keep: work that would be lost with the folder. A worktree (``.git`` is a file) shares branches and
     stashes with its main clone, which keeps them: only its uncommitted changes and commits on no branch
     (detached HEAD) are its own."""
@@ -556,6 +557,20 @@ def _clone_state(repo: Path, name: str) -> tuple[str, str]:
             return "keep", f"{name} has a stash"
         if _git(repo, "rev-list", "-n1", "HEAD", "--branches", "--not", "--remotes").strip():
             return "keep", f"{name} has unpushed commits"
+        busy = None
+        # Linked worktrees rely on this clone for their index and repository data.
+        for line in _git(repo, "worktree", "list", "--porcelain", "-z").split("\0")[1:]:
+            if not line.startswith("worktree "):
+                continue
+            linked = Path(line[len("worktree ") :])
+            if not (linked / ".git").is_file():
+                continue
+            if _clone_state(linked, linked.name, cwds)[0] != "safe":
+                return "keep", f"{name} has a worktree with work: {linked}"
+            if busy is None and any(_within(c, str(linked)) for c in cwds):
+                busy = linked
+        if busy is not None:
+            return "busy", f"a process works in a worktree of {name}: {busy}"
     except (subprocess.SubprocessError, OSError) as exc:
         return "unsure", f"{name}: git could not tell ({type(exc).__name__})"
     return "safe", ""
@@ -563,22 +578,27 @@ def _clone_state(repo: Path, name: str) -> tuple[str, str]:
 
 def extra_folders(folder: Path, clones: list[str]) -> list[Path]:
     """Folders at the top of an agent's folder besides its clones of the project's repositories: worktrees,
-    more clones, scratch folders (its ``SCRATCH`` too). Never other hidden ones (tool settings) nor build outputs (listed as such)."""
+    more clones, scratch folders, and the folders in its ``SCRATCH`` (that one itself stays, the runner made it). Never
+    other hidden ones (tool settings) nor build outputs (listed as such)."""
     try:
         children = sorted(p for p in folder.iterdir() if p.is_dir() and not p.is_symlink())
     except OSError:
         return []
-    return [
-        p
-        for p in children
-        if p.name not in clones and (not p.name.startswith(".") or p.name == SCRATCH) and not (p.name in HARD_BUILD and _marked(p)) and not _tagged(p)
-    ]
+    found = []
+    for p in children:
+        if p.name in clones or (p.name.startswith(".") and p.name != SCRATCH) or (p.name in HARD_BUILD and _marked(p)) or _tagged(p):
+            continue
+        if p.name == SCRATCH:
+            found += extra_folders(p, [])
+        else:
+            found.append(p)
+    return found
 
 
 def _work_state(folder: Path, busy: bool, cwds: set[str]) -> tuple[str, str]:
     """How safe an extra work folder is to delete: kept with work that is nowhere else; busy while its agent
     works or a process works in it; unsure if something in it is not in a clone."""
-    safety, why = assess(folder)
+    safety, why = assess(folder, cwds=cwds)
     if safety == "keep":
         return safety, why
     if any(_within(c, str(folder)) for c in cwds):
@@ -604,13 +624,14 @@ def _remove_workdir(path: Path, result: CleanupResult) -> None:
             log.warning("git worktree prune in %s failed: %s", common, exc)
 
 
-def assess(folder: Path, top: Path | None = None, depth: int = SEARCH_DEPTH) -> tuple[str, str]:
+def assess(folder: Path, top: Path | None = None, depth: int = SEARCH_DEPTH, *, cwds: Collection[str] = ()) -> tuple[str, str]:
     """How safe a folder outside the workspaces is to delete: safe if it holds only clones without own
-    work and build outputs; keep if a clone in it has work that is nowhere else; else unsure."""
+    work and build outputs; keep if a clone in it has work that is nowhere else; busy if a linked
+    worktree is in use; else unsure."""
     top = top or folder
     name = folder.relative_to(top).as_posix() if folder != top else folder.name
     if _is_repo(folder):
-        return _clone_state(folder, name)
+        return _clone_state(folder, name, cwds)
     if (folder / "CACHEDIR.TAG").exists() or (folder.name in MARKERS and _marked(folder)):
         return "safe", ""
     try:
@@ -628,7 +649,7 @@ def assess(folder: Path, top: Path | None = None, depth: int = SEARCH_DEPTH) -> 
         elif depth == 0:
             state = ("unsure", f"{entry.relative_to(top.parent).as_posix()} was not looked into")
         else:
-            state = assess(entry, top, depth - 1)
+            state = assess(entry, top, depth - 1, cwds=cwds)
         if _RANK[state[0]] > _RANK[worst[0]]:
             worst = state
         if worst[0] == "keep":
@@ -673,9 +694,10 @@ def _home_agents(home: Path, proc: Path = Path("/proc")) -> list[tuple[str, int]
 def _home_state(path: Path, home: Path, cwds: set[str]) -> tuple[str, str]:
     if _on_path(path, home):
         return "keep", "holds tools on PATH"
-    if any(_within(c, str(path)) for c in cwds):
+    safety, why = assess(path, cwds=cwds)
+    if safety != "keep" and any(_within(c, str(path)) for c in cwds):
         return "busy", "a process works in it"
-    return assess(path)
+    return safety, why
 
 
 def _remotes(folder: Path) -> list[str]:

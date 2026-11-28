@@ -330,6 +330,47 @@ def test_extra_work_folders_of_an_agent_are_offered_and_go_only_without_own_work
     assert subprocess.run(["git", "rev-parse", "--verify", "-q", "feature"], cwd=repo, capture_output=True).returncode == 0
 
 
+def test_a_clone_stays_while_a_worktree_of_it_has_work(ws, tmp_path):
+    from plainboard_protocol import SCRATCH, CandidatesSpec
+
+    folder = agent(ws, "dev")
+    (folder / SCRATCH).mkdir()
+    main = clone(tmp_path, folder / SCRATCH, name="main")
+    git(main, "worktree", "add", "-q", "-b", "wt", "../wt")
+    git(main, "push", "-q", "origin", "wt")
+    (folder / SCRATCH / "wt" / "staged.rs").write_text("only in the index")
+    git(folder / SCRATCH / "wt", "add", "staged.rs")
+
+    folders = [CleanupFolder(path=str(folder), clones=[])]
+    found = {os.path.relpath(c.path, folder): c.safety for c in cleanup.candidates(CandidatesSpec(folders=folders), sizes=False) if c.what == "workdir"}
+    assert found == {f"{SCRATCH}/main": "keep", f"{SCRATCH}/wt": "keep"}
+
+
+def test_a_clone_is_busy_while_a_process_works_in_its_clean_worktree(ws, tmp_path):
+    from plainboard_protocol import CandidatesSpec, DeleteSpec
+
+    home = Path.home()
+    main = clone(tmp_path, home, name="main")
+    linked = home / "linked"
+    git(main, "worktree", "add", "-q", "--detach", str(linked))
+
+    def main_safety():
+        return next(c.safety for c in cleanup.candidates(CandidatesSpec(), sizes=False) if c.path == str(main))
+
+    assert main_safety() == "safe"
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], cwd=linked) as proc:
+        try:
+            assert main_safety() == "busy"
+            result = cleanup.delete(DeleteSpec(paths=[str(main)]))
+            assert main.is_dir() and not result.items
+            assert any(": busy" in reason for reason in result.skipped)
+            (linked / "src.rs").write_text("unsaved work")
+            assert main_safety() == "keep"
+            assert not cleanup.delete(DeleteSpec(paths=[str(main)], force=True)).items
+        finally:
+            proc.terminate()
+
+
 def test_temp_leftovers_go_only_when_nothing_in_them_changed_for_days_and_nobody_works_there(tmp_path, monkeypatch):
     tmp = tmp_path / "tmp"
     old = time.time() - 5 * DAY
@@ -376,6 +417,7 @@ def test_folders_in_a_home_folder_are_offered_one_by_one_with_their_build_output
     clone(tmp_path, dev)
     (dev / SCRATCH / "target-x").mkdir(parents=True)
     (dev / SCRATCH / "target-x" / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+    (dev / SCRATCH / "wt").mkdir()
     monkeypatch.setattr(cleanup, "_sizes", {})
     monkeypatch.setattr(cleanup, "_home_agents", lambda home: [(str(scratch / "k483" / "rel"), 7)])
 
@@ -389,7 +431,8 @@ def test_folders_in_a_home_folder_are_offered_one_by_one_with_their_build_output
     assert safety["home/scratch/hil/target-pf7"] == ("build", "safe", "")
     assert safety["home/scratch/a88-fp-target"] == ("home", "safe", "") and found["home/scratch/a88-fp-target"].bytes > 0
     assert sum(1 for p in found if p == "home/scratch/a88-fp-target") == 1  # not as a build output too
-    assert safety[f"ws/p/dev/{SCRATCH}"][0] == "workdir" and safety[f"ws/p/dev/{SCRATCH}/target-x"] == ("build", "safe", "")
+    assert f"ws/p/dev/{SCRATCH}" not in found and safety[f"ws/p/dev/{SCRATCH}/target-x"] == ("build", "safe", "")  # it stays, what is in it may go
+    assert safety[f"ws/p/dev/{SCRATCH}/wt"][0] == "workdir"
 
     result = cleanup.delete(DeleteSpec(paths=[str(scratch / "hil" / "target-pf7"), str(scratch / "k483")], folders=folders))
     assert [i.path for i in result.items] == [str(scratch / "hil" / "target-pf7")]

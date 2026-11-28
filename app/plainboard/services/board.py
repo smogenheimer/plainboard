@@ -47,7 +47,7 @@ from ..schemas import AssignmentOut, AttachmentOut, CommentOut, DecisionOut, Pub
 from . import customer_texts, flow_log, ticket_state
 from . import mentions as mention_service
 from .errors import NotFound, ServiceError
-from .timing import duration
+from .timing import duration, ticket_times
 from .util import truncate
 
 log = logging.getLogger(__name__)
@@ -647,10 +647,13 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
         landing[task_id] = max(landing.get(task_id, "waiting"), phase, key=LANDING_ORDER.index)
     actions = await open_actions(session, ids)
     pauses = await _pauses(session, {t.project_id for t in tasks})
+    times = await ticket_times(session, ids, OPEN_ASSIGNMENT_STATUSES)
     out = []
     for task in tasks:
         item = TaskOut.model_validate(task)
         item.user_action = actions.get(task.id, "")
+        if (spent := times.get(task.id)) is not None:
+            item.work_seconds, item.working_since, item.waiting_job = spent.seconds, spent.since, spent.job
         item.landing = landing.get(task.id) if task.id not in active and task.id not in manager_busy else None
         item.comment_count = comments.get(task.id, 0)
         item.attachment_count = files.get(task.id, 0)

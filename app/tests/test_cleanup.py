@@ -204,12 +204,12 @@ def test_a_cleanup_run_of_its_own_decides_and_the_manager_hears_it_without_a_tur
         return CompletionResult(text=json.dumps({"delete": [target, kept, "/etc"], "keep": [{"path": workdir, "why": "may hold work"}]}), input_tokens=300, output_tokens=40)
 
     fake.complete = complete
-    assert client.patch(f"/api/projects/{pid}", json={"cleanup_model": "claude-sonnet-5-5"}).json()["cleanup_model"] == "claude-sonnet-5-5"
+    assert client.patch(f"/api/projects/{pid}", json={"cleanup_model": "claude-sonnet-5-5", "cleanup_effort": "low"}).json()["cleanup_effort"] == "low"
     cleanups = client.app_ref.state.cleanup.cleanups
     _tick(client)
     client.portal.call(cleanups.wait)
     (spec,) = asked
-    assert (spec.provider, spec.model, spec.system_prompt) == ("claude_code", "claude-sonnet-5-5", prompts.CLEANUP_SYSTEM)
+    assert (spec.provider, spec.model, spec.effort, spec.system_prompt) == ("claude_code", "claude-sonnet-5-5", "low", prompts.CLEANUP_SYSTEM)
     assert spec.prompt.startswith("Disk space: 85 % used") and "free 8.0 GB." in spec.prompt  # to a little below the target
     assert f"Safe (made again when needed):\n- 30.0 GB {target}: build output of Manager; safe" in spec.prompt  # the same lines as list_cleanup
     assert workdir not in spec.prompt  # unsure ones are never the model's to delete
@@ -427,11 +427,13 @@ def test_the_regular_cleanup_after_an_assignment_deletes_only_that_agents_extra_
         CleanupCandidate(path=extra, what="workdir", bytes=GB, safety="safe"),
         CleanupCandidate(path=kept, what="workdir", bytes=GB, safety="keep", why="ws has unpushed commits"),
         CleanupCandidate(path=target, what="build", bytes=5 * GB, safety="safe"),
+        CleanupCandidate(path=f"/workspaces/{slug}/manager/.scratch", what="workdir", bytes=512, safety="safe"),  # an older runner
+        CleanupCandidate(path=f"/workspaces/{slug}/manager/.scratch/tiny", what="workdir", bytes=4096, safety="safe"),
     ]
 
-    async def ended():
+    async def ended(at=1):
         async with sessionmaker()() as s:
-            s.add(Assignment(project_id=pid, agent_id=manager["id"], title="Done", instructions="x", status="done", finished_at=utcnow() + timedelta(minutes=1)))
+            s.add(Assignment(project_id=pid, agent_id=manager["id"], title="Done", instructions="x", status="done", finished_at=utcnow() + timedelta(minutes=at)))
             await s.commit()
 
     client.portal.call(ended)
@@ -446,6 +448,14 @@ def test_the_regular_cleanup_after_an_assignment_deletes_only_that_agents_extra_
     _tick(client, utcnow() + timedelta(minutes=10))
     client.portal.call(watcher.wait_regular)
     assert len(fake.deletes) == deletes + 1  # each ended assignment once
+
+    small = f"/workspaces/{slug}/manager/.scratch/wt"
+    fake.candidates = [CleanupCandidate(path=small, what="workdir", bytes=5 * 2**20, safety="safe")]
+    client.portal.call(ended, 12)
+    _tick(client, utcnow() + timedelta(minutes=15))
+    client.portal.call(watcher.wait_regular)
+    assert fake.deletes[-1].paths == [small] and len([t for t in _inbox(client, manager["id"]) if "assignment ended" in t]) == 1  # no note for 5 MB
+    assert client.get("/api/usage").json()["cleanups"][0]["level"] == "after"
 
 
 def test_folders_of_the_home_go_to_the_project_whose_members_name_them_and_a_mixed_one_is_split():
