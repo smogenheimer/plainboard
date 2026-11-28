@@ -183,3 +183,55 @@ def test_a_request_shows_its_current_pictures(client, project):
     client.portal.call(watcher.tick)
     assert len(fake.sent("sendPhoto")) == 1
     assert [b[0]["text"] for b in [p for p in fake.sent() if "Menu ok?" in p["text"]][0]["reply_markup"]["inline_keyboard"]] == ["Approve", "Request changes"]
+
+
+def signed(user: dict, bot_token: str = "123:abc", age: int = 0) -> str:
+    """initData as Telegram signs it for a Mini App."""
+    import hashlib
+    import hmac
+    import time
+    from urllib.parse import urlencode
+
+    fields = {"auth_date": str(int(time.time()) - age), "query_id": "AAH", "user": json.dumps(user)}
+    check = "\n".join(f"{k}={v}" for k, v in sorted(fields.items()))
+    secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+    return urlencode({**fields, "hash": hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()})
+
+
+def test_the_mini_app_lets_in_only_the_linked_admin_with_fresh_signed_data(client, project):
+    from plainboard.schemas import DecisionOption
+
+    link(client)
+    pid = project["id"]
+    decision_id = ask(client, pid, question="Which colour?", options=[DecisionOption(label="Red")], details="x")
+    client.cookies.clear()  # the Mini App has no login cookie
+
+    def get(init: str | None):
+        return client.get("/api/telegram/app/overview", headers={"X-Telegram-Init-Data": init} if init is not None else {})
+
+    assert get(None).status_code == 401
+    assert get(signed({"id": 999})).status_code == 401  # someone else
+    assert get(signed(ADMIN_TG, bot_token="999:other")).status_code == 401  # not signed with this bot's token
+    assert get(signed(ADMIN_TG, age=3 * 86400)).status_code == 401  # too old
+    tampered = signed(ADMIN_TG).replace("query_id=AAH", "query_id=XYZ")
+    assert get(tampered).status_code == 401
+
+    ok = get(signed(ADMIN_TG))
+    assert ok.status_code == 200, ok.text
+    body = ok.json()
+    assert body["user"] == "Admin" and [r["decision"]["question"] for r in body["requests"]] == ["Which colour?"]
+    resp = client.post(f"/api/telegram/app/decisions/{decision_id}/answer", json={"option_index": 0}, headers={"X-Telegram-Init-Data": signed(ADMIN_TG)})
+    assert resp.status_code == 200 and resp.json()["status"] == "answered"
+    # Nothing else of PlainBoard opens with it.
+    assert client.get(f"/api/projects/{pid}/tasks", headers={"X-Telegram-Init-Data": signed(ADMIN_TG)}).status_code == 401
+
+
+def test_the_mini_app_address_must_be_https_and_sets_the_menu_button(client):
+    fake, watcher = link(client)
+    assert client.put("/api/settings/telegram", json={"public_url": "http://board.example"}).status_code == 400
+    assert client.put("/api/settings/telegram", json={"public_url": "https://board.example/"}).status_code == 200
+    client.portal.call(watcher.tick)
+    (menu,) = [p for m, p in fake.calls if m == "setChatMenuButton" and p["menu_button"].get("type") == "web_app"]
+    assert menu["menu_button"]["web_app"]["url"] == "https://board.example/tg"
+    status = fake.sent("editMessageText")[-1] if fake.sent("editMessageText") else fake.sent()[-1]
+    assert status["reply_markup"]["inline_keyboard"][0][1]["web_app"]["url"] == "https://board.example/tg"

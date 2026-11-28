@@ -213,6 +213,16 @@ class TelegramWatcher:
     async def _status(self, s: AsyncSession, bot: Bot, *, force: bool = False, anew: bool = False) -> None:
         linked = await tg.link(s)
         st = await tg.state(s)
+        app = await tg.app_url(s)
+        if st.get("menu", "") != app:  # the Mini App behind the chat's menu button (#26), or the plain commands again
+            button = {"type": "web_app", "text": "PlainBoard", "web_app": {"url": app}} if app else {"type": "default"}
+            try:
+                await bot.call("setChatMenuButton", chat_id=linked["chat_id"], menu_button=button)
+                st["menu"] = app
+                await tg.save_state(s, st)
+                force = True  # the status's buttons change with it
+            except TelegramError as exc:
+                log.info("Telegram: menu button not set: %s", exc)
         body = await tg.status_body(s, self._runs.runners)
         if not force and body == st.get("body") and st.get("status_id"):
             return
@@ -221,12 +231,12 @@ class TelegramWatcher:
         if message_id:
             try:
                 await bot.call("editMessageText", chat_id=linked["chat_id"], message_id=message_id, text=text, parse_mode="HTML",
-                               link_preview_options={"is_disabled": True}, reply_markup=tg.REFRESH)  # fmt: skip
+                               link_preview_options={"is_disabled": True}, reply_markup=await tg.keyboard(s))  # fmt: skip
             except TelegramError as exc:
                 if "not modified" not in str(exc):
                     message_id = None  # deleted, or too old to edit: a new one
         if not message_id:
-            message_id = await self._send(bot, linked["chat_id"], text, tg.REFRESH, quiet=True)
+            message_id = await self._send(bot, linked["chat_id"], text, await tg.keyboard(s), quiet=True)
             try:
                 await bot.call("pinChatMessage", chat_id=linked["chat_id"], message_id=message_id, disable_notification=True)
             except TelegramError as exc:

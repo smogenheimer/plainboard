@@ -4,7 +4,24 @@ import { useTranslation } from "react-i18next";
 import { api } from "../../api/client";
 import { Button, ErrorText, Field, Input } from "../../components/ui";
 
-type TelegramState = { has_token: boolean; bot: string; linked: { name: string; tg_name: string } | null; code_pending: boolean; web_url: string };
+type TelegramState = { has_token: boolean; bot: string; linked: { name: string; tg_name: string } | null; code_pending: boolean; web_url: string; public_url: string };
+
+/** One address setting with its own Save. */
+function AddressField({ label, hint, value, placeholder, onSave, busy }: { label: string; hint: string; value: string; placeholder: string; onSave: (v: string) => void; busy: boolean }) {
+  const { t } = useTranslation();
+  const [draft, setDraft] = useState<string | null>(null);
+  const shown = draft ?? value;
+  return (
+    <Field label={label} hint={hint}>
+      <div className="flex gap-2">
+        <Input value={shown} onChange={(e) => setDraft(e.target.value)} placeholder={placeholder} />
+        <Button disabled={busy || draft === null || draft === value} onClick={() => { onSave(shown.trim()); setDraft(null); }}>
+          {t("common.save")}
+        </Button>
+      </div>
+    </Field>
+  );
+}
 
 /** Telegram (#23): the bot's token, the code that links the admin's account, the address links in messages lead to. */
 export function TelegramEditor() {
@@ -13,7 +30,6 @@ export function TelegramEditor() {
   const queryKey = ["telegram"];
   const state = useQuery({ queryKey, queryFn: () => api.get<TelegramState>("/settings/telegram") });
   const [token, setToken] = useState("");
-  const [webUrl, setWebUrl] = useState<string | null>(null);
   const [code, setCode] = useState<string | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
@@ -32,7 +48,6 @@ export function TelegramEditor() {
   };
   const data = state.data;
   if (!data) return <ErrorText error={state.error} />;
-  const shownUrl = webUrl ?? data.web_url;
 
   return (
     <div className="space-y-6">
@@ -78,14 +93,10 @@ export function TelegramEditor() {
           )}
         </Field>
       )}
-      <Field label={t("telegram.webUrl")} hint={t("telegram.webUrlHint")}>
-        <div className="flex gap-2">
-          <Input value={shownUrl} onChange={(e) => setWebUrl(e.target.value)} placeholder="https://plainboard.example" />
-          <Button disabled={busy || webUrl === null || webUrl === data.web_url} onClick={() => run(async () => { await api.put("/settings/telegram", { web_url: shownUrl.trim() }); setWebUrl(null); })}>
-            {t("common.save")}
-          </Button>
-        </div>
-      </Field>
+      <AddressField label={t("telegram.webUrl")} hint={t("telegram.webUrlHint")} value={data.web_url} placeholder="https://plainboard.example" busy={busy}
+        onSave={(v) => run(() => api.put("/settings/telegram", { web_url: v }))} />
+      <AddressField label={t("telegram.publicUrl")} hint={t("telegram.publicUrlHint")} value={data.public_url} placeholder="https://board.example.com" busy={busy}
+        onSave={(v) => run(() => api.put("/settings/telegram", { public_url: v }))} />
       <ErrorText error={error} />
     </div>
   );

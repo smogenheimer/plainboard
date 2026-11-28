@@ -9,8 +9,12 @@ the Bot API client, the settings and the texts. Telegram's HTML subset only (b i
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import html
+import json
 import secrets
+from urllib.parse import parse_qsl
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -56,8 +60,6 @@ class Bot:
         url = f"{API}/bot{self._token}/{method}"
         try:
             if files:
-                import json
-
                 data = {k: v if isinstance(v, str) else json.dumps(v) for k, v in params.items() if v is not None}
                 resp = await self._client.post(url, data=data, files=files, timeout=wait)
             else:
@@ -157,7 +159,52 @@ async def view(session: AsyncSession) -> dict:
         "linked": {"name": linked["name"], "tg_name": linked.get("tg_name", "")} if linked else None,
         "code_pending": bool(pending and datetime.fromisoformat(pending["expires"]) >= utcnow()),
         "web_url": await settings_service.get(session, "telegram_web_url"),
+        "public_url": await settings_service.get(session, "telegram_public_url"),
     }
+
+
+# --- the Mini App (#26) ------------------------------------------------------------------------
+
+INIT_DATA_HOURS = 24
+
+
+async def app_user(session: AsyncSession, init_data: str) -> User:
+    """The admin behind a Mini App request: Telegram signs ``initData`` with the bot's token (HMAC-SHA256 with the
+    key HMAC("WebAppData", token)); it must be fresh and from the linked account. Anything else is refused."""
+    bot_token, linked = await token(session), await link(session)
+    fields = dict(parse_qsl(init_data or "", keep_blank_values=True))
+    given = fields.pop("hash", "")
+    if not bot_token or not linked or not given:
+        raise ServiceError("Not signed in", 401)
+    check = "\n".join(f"{k}={v}" for k, v in sorted(fields.items()))
+    secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+    if not hmac.compare_digest(hmac.new(secret, check.encode(), hashlib.sha256).hexdigest(), given):
+        raise ServiceError("Not signed in", 401)
+    try:
+        signed = datetime.fromtimestamp(int(fields.get("auth_date", "0")), UTC)
+        tg_user = json.loads(fields.get("user") or "{}")
+    except (ValueError, TypeError):
+        raise ServiceError("Not signed in", 401) from None
+    if datetime.now(UTC) - signed > timedelta(hours=INIT_DATA_HOURS) or tg_user.get("id") != linked["tg_user_id"]:
+        raise ServiceError("Not signed in", 401)
+    user = await session.get(User, linked["user_id"])
+    if user is None or not user.is_admin:
+        raise ServiceError("Not signed in", 401)
+    return user
+
+
+async def app_url(session: AsyncSession) -> str:
+    """The Mini App's address, when PlainBoard is reachable over public HTTPS; else "" (no app button)."""
+    base = (await settings_service.get(session, "telegram_public_url") or "").rstrip("/")
+    return f"{base}/tg" if base.startswith("https://") else ""
+
+
+async def keyboard(session: AsyncSession) -> dict:
+    """The status message's buttons: Refresh, and the Mini App when there is one."""
+    row = [{"text": "Refresh", "callback_data": "r"}]
+    if url := await app_url(session):
+        row.append({"text": "Open app", "web_app": {"url": url}})
+    return {"inline_keyboard": [row]}
 
 
 # --- texts ------------------------------------------------------------------------------------
@@ -218,7 +265,7 @@ async def status_body(session: AsyncSession, runners) -> str:
             shown.append(f"{esc(account.label)}: " + ", ".join(parts))
     if shown:
         lines += ["", "<b>Subscriptions</b>", *shown]
-    counts = await _per_project(session)
+    counts = await per_project(session)
     if counts:
         lines += ["", "<b>Projects</b>"]
         for name, running, asked, later in counts:
@@ -227,7 +274,7 @@ async def status_body(session: AsyncSession, runners) -> str:
     return "\n".join(lines)
 
 
-async def _per_project(session: AsyncSession) -> list[tuple[str, int, int, int]]:
+async def per_project(session: AsyncSession) -> list[tuple[str, int, int, int]]:
     projects = list(await session.scalars(select(Project).order_by(Project.name)))
     running = dict((await session.execute(select(Run.project_id, func.count()).where(Run.status == RunStatus.RUNNING).group_by(Run.project_id))).all())
     asked: dict[int, int] = {}
@@ -242,9 +289,6 @@ async def status_text(session: AsyncSession, body: str) -> str:
     zone = await _zone(session)
     stamp = datetime.now(UTC).astimezone(zone)
     return cut(f"{body}\n\n<i>As of {stamp:%H:%M}</i>", TEXT_LIMIT)
-
-
-REFRESH = {"inline_keyboard": [[{"text": "Refresh", "callback_data": "r"}]]}
 
 
 async def request_message(session: AsyncSession, decision: Decision) -> tuple[str, dict | None, list[Attachment]]:

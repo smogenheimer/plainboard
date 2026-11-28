@@ -25,11 +25,13 @@ class TelegramOut(BaseModel):
     linked: TelegramLinked | None = None
     code_pending: bool = False
     web_url: str = ""
+    public_url: str = ""
 
 
 class TelegramIn(BaseModel):
     token: str | None = Field(default=None, max_length=200)  # "" removes the bot
     web_url: str | None = Field(default=None, max_length=300)
+    public_url: str | None = Field(default=None, max_length=300)  # https only: Telegram opens Mini Apps over HTTPS
 
 
 class TelegramCode(BaseModel):
@@ -54,6 +56,11 @@ async def put_telegram(body: TelegramIn, session: Session, request: Request) -> 
         if url and not url.startswith(("http://", "https://")):
             raise ServiceError("The address starts with http:// or https://")
         await settings_service.update(session, {"telegram_web_url": url})
+    if body.public_url is not None:
+        url = body.public_url.strip().rstrip("/")
+        if url and not url.startswith("https://"):
+            raise ServiceError("The Mini App needs an https:// address")
+        await settings_service.update(session, {"telegram_public_url": url})
     if body.token is not None:
         await telegram_service.set_token(session, request.app.state.telegram.client, body.token)
     _wake(request)

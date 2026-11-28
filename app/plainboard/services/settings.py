@@ -93,6 +93,7 @@ SETTINGS: dict[str, SettingDef] = {
     "telegram_code": SettingDef(None, managed=True, private=True),
     "telegram_state": SettingDef(None, managed=True, private=True),
     "telegram_web_url": SettingDef(""),  # where people open PlainBoard: the links in messages lead there
+    "telegram_public_url": SettingDef(""),  # public HTTPS address of the Mini App (#26); "": no app button
 }
 
 

@@ -482,7 +482,17 @@
     "newCode": "Make a code",
     "sendCode": "Send this to @{{bot}} within 15 minutes:",
     "webUrl": "PlainBoard's address",
-    "webUrlHint": "Where you open PlainBoard. Links in the messages lead there; empty: no links."
+    "webUrlHint": "Where you open PlainBoard. Links in the messages lead there; empty: no links.",
+    "publicUrl": "Mini App address (optional)",
+    "publicUrlHint": "A public https:// address of this PlainBoard. The bot then opens status and requests as an app in Telegram. Your reverse proxy only needs to forward /tg, /assets and /api/telegram/app (see the guide)."
+  },
+  "tgApp": {
+    "notSignedIn": "Open this page from your PlainBoard bot in Telegram. Only the account linked in PlainBoard's settings gets in.",
+    "refresh": "Refresh",
+    "counts": "{{running}} running · {{asked}} for you · {{later}} later",
+    "forYou": "For you ({{count}})",
+    "nothing": "Nothing waits for you.",
+    "later": "Needed later ({{count}})"
   },
   "lightbox": {
     "position": "{{current}} of {{total}}",
