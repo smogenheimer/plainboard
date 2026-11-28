@@ -3,6 +3,7 @@ import { Shield } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { AgentDot, AgentSquare } from "../../components/ui";
 import { formatTokens } from "../../lib/format";
+import { limitWaitText } from "../../lib/limitWait";
 import { useIsDesktop, useMediaQuery } from "../../lib/hooks";
 import { useShell } from "../layout/shell-context";
 import { ChatAside } from "./ChatAside";
@@ -29,7 +30,7 @@ export function ChatView({ agentId, onSelectAgent }: { agentId: number; onSelect
                 type="button"
                 onClick={() => onSelectAgent(agent.id)}
                 aria-current={agent.id === agentId ? "true" : undefined}
-                title={[t(`agentStatus.${agent.status}`), ...(agent.status === "background" ? agent.job_commands : [])].join("\n")}
+                title={[agent.limit_wait ? limitWaitText(t, agent.limit_wait) : t(`agentStatus.${agent.status}`), ...(agent.status === "background" ? agent.job_commands : [])].join("\n")}
                 className={clsx("grid w-full grid-cols-[9px_auto_minmax(0,1fr)] items-center gap-x-2 border-b border-line px-2.5 py-2 text-left", agent.id === agentId ? "bg-sunk" : "hover:bg-sunk")}
               >
                 <AgentDot status={agent.status} />

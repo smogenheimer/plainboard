@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { useAgents, useRuns, useTasks } from "../../api/queries";
 import type { Run } from "../../api/types";
 import { AgentDot } from "../../components/ui";
+import { limitWaitText } from "../../lib/limitWait";
 import { useSince } from "../../lib/time";
 import { useShell } from "./shell-context";
 
@@ -21,10 +22,19 @@ function useRows() {
   const tasks = useTasks(project.id).data ?? [];
   const running = useRunningRuns(project.id);
   const since = useSince();
+  const { t } = useTranslation();
   return agents.map((agent) => {
     const run = running.get(agent.id);
     const task = tasks.find((x) => (run?.task_id ? x.id === run.task_id : agent.is_manager ? x.manager_active : x.active_agent_ids.includes(agent.id)));
-    return { agent, ticket: agent.status !== "idle" && task ? `#${task.number}` : "", time: run ? since(run.started_at ?? run.created_at) : "" };
+    // Waiting for a usage limit or an overload backoff (#5): the wait, not "Queued".
+    const wait = agent.limit_wait ? limitWaitText(t, agent.limit_wait) : "";
+    const until = agent.limit_wait?.until ? new Date(agent.limit_wait.until * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) : "";
+    return {
+      agent,
+      ticket: agent.status !== "idle" && task ? `#${task.number}` : "",
+      time: wait ? (until ? t("limitWait.until", { time: until }) : t("limitWait.short")) : run ? since(run.started_at ?? run.created_at) : "",
+      wait,
+    };
   });
 }
 
@@ -36,15 +46,15 @@ export function RunningNow({ variant, onTight }: { variant: "table" | "strip"; o
   const rows = useRows();
 
   if (variant === "strip") {
-    const busy = rows.filter((row) => row.agent.status !== "idle");
+    const busy = rows.filter((row) => row.agent.status !== "idle" || row.wait);
     if (!busy.length) return null;
     return (
       <div className="flex shrink-0 items-center gap-4 overflow-x-auto px-4 pb-2.5 whitespace-nowrap text-fg-2 [scrollbar-width:none]">
-        {busy.map(({ agent, ticket, time }) => (
+        {busy.map(({ agent, ticket, time, wait }) => (
           <button key={agent.id} type="button" onClick={() => openChat(agent.id)} className="inline-flex items-center gap-1.5" title={t("shell.openChat", { name: agent.name })}>
             <AgentDot status={agent.status} />
             {[agent.name, ticket].filter(Boolean).join(" ")}
-            {time && ` · ${time}`}
+            {wait ? <span className="text-you-fg">{` · ${wait}`}</span> : time && ` · ${time}`}
           </button>
         ))}
       </div>
@@ -66,8 +76,9 @@ function RunningTable({ rows, onTight }: { rows: Row[]; onTight?: (tier: number)
   const probe = useRef<HTMLDivElement>(null);
   const [fit, setFit] = useState(Infinity);
   const [tier, setTier] = useState(0);
-  const sorted = [...rows].sort((a, b) => Number(a.agent.status === "idle") - Number(b.agent.status === "idle"));
-  const busy = sorted.filter((row) => row.agent.status !== "idle");
+  const idleRow = (row: Row) => row.agent.status === "idle" && !row.wait;
+  const sorted = [...rows].sort((a, b) => Number(idleRow(a)) - Number(idleRow(b)));
+  const busy = sorted.filter((row) => !idleRow(row));
 
   useLayoutEffect(() => {
     const me = section.current;
@@ -145,20 +156,20 @@ function RunningTable({ rows, onTight }: { rows: Row[]; onTight?: (tier: number)
   );
 }
 
-function RowLine({ row: { agent, ticket, time }, onOpen }: { row: Row; onOpen?: () => void }) {
+function RowLine({ row: { agent, ticket, time, wait }, onOpen }: { row: Row; onOpen?: () => void }) {
   const { t } = useTranslation();
-  const idle = agent.status === "idle";
+  const idle = agent.status === "idle" && !wait;
   const cls = "grid w-full grid-cols-[9px_minmax(0,1fr)_auto_auto] items-center gap-x-2 border-b border-line py-[7px] text-left hover:bg-sunk";
   const cells = (
     <>
       <AgentDot status={agent.status} />
       <span className={clsx("truncate", idle && "text-fg-3")}>{agent.name}</span>
       <span className="text-fg-2">{ticket}</span>
-      <span className={clsx("min-w-7 text-right", idle ? "text-fg-3" : "text-fg-2")}>{idle ? t("agentStatus.idle").toLowerCase() : time}</span>
+      <span className={clsx("min-w-7 text-right", idle ? "text-fg-3" : wait ? "text-you-fg" : "text-fg-2")}>{idle ? t("agentStatus.idle").toLowerCase() : time}</span>
     </>
   );
   return onOpen ? (
-    <button type="button" onClick={onOpen} title={[t("shell.openChat", { name: agent.name }), t(`agentStatus.${agent.status}`), ...agent.job_commands].join("\n")} className={cls}>
+    <button type="button" onClick={onOpen} title={[t("shell.openChat", { name: agent.name }), wait || t(`agentStatus.${agent.status}`), ...agent.job_commands].join("\n")} className={cls}>
       {cells}
     </button>
   ) : (
