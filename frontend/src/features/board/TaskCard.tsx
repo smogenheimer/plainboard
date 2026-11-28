@@ -6,6 +6,7 @@ import { memo, type CSSProperties, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { Priority, Task } from "../../api/types";
 import { AgentSquare } from "../../components/ui";
+import { questionKinds } from "../../lib/requests";
 import { useSince } from "../../lib/time";
 import { useRunningRuns } from "../layout/RunningNow";
 import { useShell } from "../layout/shell-context";
@@ -86,15 +87,15 @@ export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: 
         </h3>
         {task.user_action && (
           <p className="mt-1.5 break-words">
-            <ForYouPlate>{t("board.userAction")}</ForYouPlate>
+            <ForYouPlate>{t("decision.titles.action")}</ForYouPlate>
             <span className="line-clamp-3">{task.user_action}</span>
           </p>
         )}
-        {task.open_decisions > 0 && (
-          <p className="mt-1.5">
-            <ForYouPlate>{t("decision.title")}</ForYouPlate>
+        {questionKinds(task).map((kind) => (
+          <p key={kind} className="mt-1.5">
+            <ForYouPlate>{t(`decision.titles.${kind}`)}</ForYouPlate>
           </p>
-        )}
+        ))}
         {(hasTags || hasCounts || active) && (
           <div className="mt-1.5 flex flex-wrap items-center gap-1">
             {task.priority !== "medium" && <span data-part="tag" data-priority={task.priority} className={clsx(TAG, priorityStyle[task.priority])}>{t(`priority.${task.priority}`)}</span>}

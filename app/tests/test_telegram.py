@@ -121,6 +121,29 @@ def test_a_request_is_pushed_once_with_buttons_and_answered_from_telegram(client
     assert "✅ <b>Blue</b>" in fake.sent("editMessageText")[-1]["text"]
 
 
+def test_markdown_becomes_telegrams_html_and_the_rest_is_escaped():
+    from plainboard.services.telegram import md
+
+    text = "## Plan\n- **Bold** and *it* <b>raw</b> & `a<b`\n1. [Docs](https://x.example/?a=1&b=2)\n```\nif a < b:\n```"
+    assert md(text) == (
+        "<b>Plan</b>\n• <b>Bold</b> and <i>it</i> &lt;b&gt;raw&lt;/b&gt; &amp; <code>a&lt;b</code>\n"
+        '1. <a href="https://x.example/?a=1&amp;b=2">Docs</a>\n<pre>if a &lt; b:</pre>'
+    )
+    assert md("snake_case_name and 2 * 3 * 4") == "snake_case_name and 2 * 3 * 4"
+
+
+def test_a_request_lists_every_option_once_one_is_described(client, project):
+    from plainboard.schemas import DecisionOption
+
+    fake, watcher = link(client)
+    options = [DecisionOption(label="Approve"), DecisionOption(label="Request changes", description="Say **what**")]
+    ask(client, project["id"], question="Menu ok?", kind="review", details="See `menu.png`", options=options, no_evidence_reason="Text only")
+    client.portal.call(watcher.tick)
+    (pushed,) = [p for p in fake.sent() if "Menu ok?" in p["text"]]
+    assert "1. <b>Approve</b>\n2. <b>Request changes</b>: Say <b>what</b>" in pushed["text"]
+    assert "See <code>menu.png</code>" in pushed["text"]
+
+
 def test_a_reply_answers_in_words_and_an_answer_in_the_web_closes_the_message(client, project):
     fake, watcher = link(client)
     pid = project["id"]

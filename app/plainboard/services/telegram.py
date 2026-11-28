@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import html
 import json
+import re
 import secrets
 from urllib.parse import parse_qsl
 from datetime import UTC, datetime, timedelta
@@ -214,6 +215,67 @@ def esc(text: str | None) -> str:
     return html.escape(text or "", quote=False)
 
 
+_INLINE = re.compile(
+    r"`(?P<code>[^`\n]+)`"
+    r"|\[(?P<label>[^\]\n]+)\]\((?P<url>https?://[^)\s]+)\)"
+    r"|\*\*(?P<b1>.+?)\*\*|(?<!\w)__(?P<b2>.+?)__(?!\w)"
+    r"|~~(?P<s>.+?)~~"
+    r"|(?<![\w*])\*(?![\s*])(?P<i1>[^*\n]+?)(?<!\s)\*(?![\w*])|(?<!\w)_(?![\s_])(?P<i2>[^_\n]+?)(?<!\s)_(?!\w)"
+)
+_FENCE = re.compile(r"^\s*(```|~~~)")
+_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$")
+_BULLET = re.compile(r"^(\s*)[-*+]\s+(.*)$")
+_QUOTE = re.compile(r"^\s{0,3}>\s?(.*)$")
+_RULE = re.compile(r"^\s{0,3}([-*_])(\s*\1){2,}\s*$")
+
+
+def _inline(text: str) -> str:
+    out, at = [], 0
+    for m in _INLINE.finditer(text):
+        out.append(esc(text[at : m.start()]))
+        at = m.end()
+        g = m.groupdict()
+        if g["code"] is not None:
+            out.append(f"<code>{esc(g['code'])}</code>")
+        elif g["url"] is not None:
+            out.append(f'<a href="{html.escape(g["url"])}">{_inline(g["label"])}</a>')
+        elif (bold := g["b1"] or g["b2"]) is not None:
+            out.append(f"<b>{_inline(bold)}</b>")
+        elif g["s"] is not None:
+            out.append(f"<s>{_inline(g['s'])}</s>")
+        else:
+            out.append(f"<i>{_inline(g['i1'] or g['i2'])}</i>")
+    return "".join(out) + esc(text[at:])
+
+
+def md(text: str | None) -> str:
+    """Markdown as Telegram's HTML subset: bold, italic, strike, code, code blocks and links; headings as bold
+    lines, list items and quotes as plain lines; everything else escaped."""
+    lines, block = [], None
+    for line in (text or "").split("\n"):
+        if _FENCE.match(line):
+            if block is None:
+                block = []
+            else:
+                lines.append(f"<pre>{esc(chr(10).join(block))}</pre>")
+                block = None
+        elif block is not None:
+            block.append(line)
+        elif m := _HEADING.match(line):
+            lines.append(f"<b>{_inline(m[1])}</b>")
+        elif _RULE.match(line):
+            lines.append("")
+        elif m := _BULLET.match(line):
+            lines.append(f"{m[1]}• {_inline(m[2])}")
+        elif m := _QUOTE.match(line):
+            lines.append(f"│ {_inline(m[1])}")
+        else:
+            lines.append(_inline(line))
+    if block is not None:  # an unclosed fence runs to the end
+        lines.append(f"<pre>{esc(chr(10).join(block))}</pre>")
+    return "\n".join(lines)
+
+
 def cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
@@ -296,12 +358,14 @@ async def request_message(session: AsyncSession, decision: Decision) -> tuple[st
     task = await session.get(Task, decision.task_id)
     project = await session.get(Project, decision.project_id)
     where = f"{esc(project.name if project else '')} #{task.number if task else '?'} {esc(task.title if task else '')}"
-    lines = [f"<b>{TITLES.get(decision.kind, 'Request')}</b> · {where}", "", f"<b>{esc(decision.question)}</b>"]
+    lines = [f"<b>{TITLES.get(decision.kind, 'Request')}</b> · {where}", "", f"<b>{_inline(decision.question)}</b>"]
     if decision.details:
-        lines += ["", esc(cut(decision.details, 1500))]
-    for i, option in enumerate(decision.options, 1):
-        if option.get("description"):
-            lines.append(f"{i}. <b>{esc(option['label'])}</b>: {esc(cut(option['description'], 300))}")
+        lines += ["", md(cut(decision.details, 1500))]
+    if decision.kind != DecisionKind.ACTION and any(o.get("description") for o in decision.options):  # all of them, or the buttons say it
+        lines.append("")
+        for i, option in enumerate(decision.options, 1):
+            about = f": {md(cut(option['description'], 300))}" if option.get("description") else ""
+            lines.append(f"{i}. <b>{esc(option['label'])}</b>{about}")
     if link_ := await web_link(session, decision.project_id, decision.task_id):
         lines += ["", link_]
     lines += ["", "<i>Reply to this message to answer in your own words.</i>" if decision.kind != DecisionKind.ACTION else "<i>Press Done when it is done; a reply adds a note.</i>"]

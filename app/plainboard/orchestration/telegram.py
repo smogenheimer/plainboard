@@ -381,7 +381,7 @@ async def _flow_text(s: AsyncSession, event: FlowEvent) -> str:
         names = ", ".join(f"#{n} {esc(t)}" for n, t in tickets) or esc(", ".join(data.get("branches", [])))
         return f"✅ <b>Landed</b> · {where}: {names}"
     if event.kind == "train.failed":
-        return f"❌ <b>Check run failed</b> · {where}: {esc(', '.join(data.get('branches', [])))}\n{esc(tg.cut(data.get('summary') or '', 600))}"
+        return f"❌ <b>Check run failed</b> · {where}: {esc(', '.join(data.get('branches', [])))}\n{tg.md(tg.cut(data.get('summary') or '', 600))}"
     if event.kind == "manager.told_of_standstill":
         return f"⏸ <b>Standstill</b> · {where}: nothing moved; the manager was told."
     return ""
