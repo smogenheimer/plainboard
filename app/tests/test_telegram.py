@@ -182,6 +182,18 @@ def test_a_request_shows_its_current_pictures(client, project):
     client.portal.call(make)
     client.portal.call(watcher.tick)
     assert len(fake.sent("sendPhoto")) == 1
+
+    async def ask_old():  # asked before a newer version came: the app shows the current one (#21)
+        async with sessionmaker()() as s:
+            draft = (await decisions.create(s, await s.get(Task, task["id"]), "Hud ok?", kind="review", attachment_ids=[hud["id"]])).id
+        return draft
+
+    hud = client.post(f"/api/tasks/{task['id']}/attachments", files={"files": ("hud.png", b"\x89PNG one", "image/png")}).json()[0]
+    client.portal.call(ask_old)
+    hud2 = client.post(f"/api/tasks/{task['id']}/attachments", files={"files": ("hud.png", b"\x89PNG two", "image/png")}).json()[0]
+    client.cookies.clear()
+    body = client.get("/api/telegram/app/overview", headers={"X-Telegram-Init-Data": signed(ADMIN_TG)}).json()
+    assert [r["decision"]["attachment_ids"] for r in body["requests"] if r["decision"]["question"] == "Hud ok?"] == [[hud2["id"]]]
     assert [b[0]["text"] for b in [p for p in fake.sent() if "Menu ok?" in p["text"]][0]["reply_markup"]["inline_keyboard"]] == ["Approve", "Request changes"]
 
 

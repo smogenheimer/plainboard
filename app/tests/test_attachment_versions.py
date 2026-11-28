@@ -31,6 +31,8 @@ def test_a_file_of_the_same_name_is_the_next_version(client, project):
     other = upload(client, task["id"], "hud.png")
     second = upload(client, task["id"], "menu.png", b"png2")
     third = upload(client, task["id"], "menu.png", b"png3")
+    assert (first["version"], second["version"], third["version"], other["version"]) == (1, 2, 3, 1)  # the upload says it too
+    assert third["replaces_id"] == second["id"]
     assert files_of(client, task["id"]) == {
         first["id"]: ("menu.png", 1, second["id"]),
         other["id"]: ("hud.png", 1, None),
@@ -72,6 +74,32 @@ def test_a_request_shows_only_current_versions_and_the_agent_reads_which_is_whic
     wait_for(lambda: idle(client, pid))
     text = [m["meta"]["result"] for m in conversation(client, manager["id"])["messages"] if m["kind"] == "tool"][-1]
     assert f"(old version, replaced by {new['id']})" in text and f"(new version of {old['id']})" in text
+
+
+def test_an_open_request_shows_the_current_version_and_an_answered_one_what_was_decided_on(client, project):
+    from plainboard.models import Task
+    from plainboard.schemas import DecisionOption
+    from plainboard.services import decisions
+
+    task = client.post(f"/api/projects/{project['id']}/tasks", json={"title": "Menu"}).json()
+    first = upload(client, task["id"], "menu.png")
+    hud = upload(client, task["id"], "hud.png")
+
+    async def ask(session):
+        options = [DecisionOption(label="Red", attachment_ids=[first["id"]]), DecisionOption(label="Blue", attachment_ids=[hud["id"]])]
+        return (await decisions.create(session, await session.get(Task, task["id"]), "Menu ok?", options=options, attachment_ids=[first["id"], hud["id"]])).id
+
+    decision_id = call(client, ask)
+    second = upload(client, task["id"], "menu.png", b"png2")
+
+    def shown():
+        (d,) = [d for d in client.get(f"/api/tasks/{task['id']}").json()["decisions"] if d["id"] == decision_id]
+        return d["attachment_ids"], [o["attachment_ids"] for o in d["options"]]
+
+    assert shown() == ([second["id"], hud["id"]], [[second["id"]], [hud["id"]]])
+    assert client.post(f"/api/decisions/{decision_id}/answer", json={"option_index": 0}).status_code == 200
+    upload(client, task["id"], "menu.png", b"png3")  # a newer one after the answer: the answer stays with what was shown
+    assert shown() == ([second["id"], hud["id"]], [[second["id"]], [hud["id"]]])
 
 
 @pytest.mark.skipif(bool(__import__("os").environ.get("PLAINBOARD_DATABASE")), reason="the path from fork_0002 exists on SQLite only: PostgreSQL starts at today's tables")
