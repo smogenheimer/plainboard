@@ -17,9 +17,10 @@ import httpx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ..models import Agent, Decision, DecisionStatus, FlowEvent, Landing, Project, Run, RunStatus, Task, User, utcnow
+from ..models import Agent, Decision, DecisionStatus, FlowEvent, Landing, Project, Proposal, ProposalStatus, Run, RunStatus, Task, User, utcnow
 from ..services import decisions as decision_service
 from ..services import health as health_service
+from ..services import supervisor as supervisor_service
 from ..services import telegram as tg
 from ..services import users as user_service
 from ..services.errors import ServiceError
@@ -32,6 +33,8 @@ ALARMS = ("paused_everything", "project_paused", "limit_paused", "runner_away", 
 FLOW_KINDS = ("train.landed", "train.failed", "manager.told_of_standstill")
 PER_TICK = 8  # pushes of one kind per tick at most; the rest says how many more
 KEEP = 300  # sent request ids remembered
+ANSWER_SECONDS = 900  # how long an answer of the supervisor is waited for; later it comes with a tick
+HINT = "Write to the supervisor in your own words. A reply to a request is about that request. /status sends the status anew, /neu starts a new conversation."
 
 
 class TelegramWatcher:
@@ -43,14 +46,15 @@ class TelegramWatcher:
         self._lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
+        self._waits: set[asyncio.Task[None]] = set()  # answers of the supervisor on their way
 
     def start(self) -> None:
         self._tasks = [asyncio.create_task(self._poll_loop(), name="telegram-poll"), asyncio.create_task(self._tick_loop(), name="telegram-tick")]
 
     async def stop(self) -> None:
-        for task in self._tasks:
+        for task in (*self._tasks, *self._waits):
             task.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+        await asyncio.gather(*self._tasks, *self._waits, return_exceptions=True)
         await self.client.aclose()
 
     def wake(self) -> None:
@@ -125,7 +129,7 @@ class TelegramWatcher:
                 return
             if linked is None:
                 if name := await tg.try_code(s, text, chat["id"], sender):
-                    await self._send(bot, chat["id"], f"Linked to <b>{esc(name)}</b> in PlainBoard. The pinned message shows the status; requests come as messages.")
+                    await self._send(bot, chat["id"], f"Linked to <b>{esc(name)}</b> in PlainBoard. The pinned message shows the status; requests come as messages. Write here to ask the supervisor anything.")
                     await self._begin(s)
                     await self._status(s, bot, force=True, anew=True)
                 elif text.startswith("/start"):
@@ -136,12 +140,24 @@ class TelegramWatcher:
             replied = (message.get("reply_to_message") or {}).get("message_id")
             st = await tg.state(s)
             asked = {v: int(k) for k, v in st.get("open", {}).items()}
-            if replied in asked and text:
-                await self._answer(s, bot, asked[replied], None, text)
-            elif text.startswith(("/status", "/start")):
+            proposed = {v: int(k) for k, v in st.get("props", {}).items()}
+            changing = {int(k): v for k, v in st.get("change", {}).items()}
+            if text.startswith(("/status", "/start")):
                 await self._status(s, bot, force=True, anew=True)
+            elif text.startswith(("/neu", "/new")):
+                await supervisor_service.start_fresh(s, self._runs)
+                await self._forget_proposals(s, bot)
+                await self._send(bot, linked["chat_id"], "New conversation. What the supervisor proposed before is closed.")
+            elif not text or text.startswith("/"):
+                await self._send(bot, linked["chat_id"], HINT)
+            elif replied in changing or replied in proposed:
+                await self._change(s, bot, changing.get(replied) or proposed[replied], text)
+            elif replied in asked:
+                # A reply to a request goes to the supervisor with that request (#29): "2" becomes a proposed
+                # answer, "what is the difference?" an explanation. Without a model it answers, as before.
+                await self._talk(s, bot, f"About request R{asked[replied]} (I replied to its message): {text}", request=(asked[replied], text))
             else:
-                await self._send(bot, linked["chat_id"], "Reply to a request to answer it, or use its buttons. /status sends the status anew.")
+                await self._talk(s, bot, text)
 
     async def _button(self, s: AsyncSession, bot: Bot, query: dict) -> None:
         data = query.get("data") or ""
@@ -152,6 +168,9 @@ class TelegramWatcher:
         elif data.startswith("a:"):
             _, decision_id, option = data.split(":")
             note = await self._answer(s, bot, int(decision_id), None if option == "-1" else int(option), "")
+        elif data.startswith("p:"):
+            _, proposal_id, action = data.split(":")
+            note = await self._press(s, bot, int(proposal_id), action)
         await bot.call("answerCallbackQuery", callback_query_id=query["id"], text=note or None)
 
     async def _answer(self, s: AsyncSession, bot: Bot, decision_id: int, option: int | None, text: str) -> str:
@@ -169,6 +188,150 @@ class TelegramWatcher:
                 return str(exc)[:190]
         await self._close(s, bot, decision, by_telegram=True)
         return "Sent" if decision.status == DecisionStatus.ANSWERED else "Already closed"
+
+    # --- the supervisor (#29) -----------------------------------------------------------------
+
+    async def _user(self, s: AsyncSession) -> User | None:
+        linked = await tg.link(s)
+        return await s.get(User, linked["user_id"]) if linked else None
+
+    async def _talk(self, s: AsyncSession, bot: Bot, text: str, request: tuple[int, str] | None = None) -> None:
+        """A message to the supervisor. Its answer follows when its turn is over (``_answers``). When no
+        subscription has room, the plain status comes at once, and a reply to a request answers it directly."""
+        chat_id = (await tg.link(s))["chat_id"]
+        try:
+            run, plain = await supervisor_service.send(s, self._runs, text, await self._user(s), channel="telegram")
+        except ServiceError as exc:
+            await self._send(bot, chat_id, esc(str(exc)))
+            return
+        if run is None:
+            if request is not None:
+                note = await self._answer(s, bot, request[0], None, request[1])
+                await self._send(bot, chat_id, f"<i>The supervisor has no model right now, so your reply went to the request as your answer: {esc(note)}.</i>")
+            else:
+                for piece in tg.pieces(plain):
+                    await self._send(bot, chat_id, esc(piece))
+            return
+        await self._expect(s, bot, run.id)
+
+    async def _expect(self, s: AsyncSession, bot: Bot, run_id: int) -> None:
+        st = await tg.state(s)
+        st["sup_runs"] = [*(r for r in st.get("sup_runs", []) if r != run_id), run_id][-20:]
+        await tg.save_state(s, st)
+        try:
+            await bot.call("sendChatAction", chat_id=(await tg.link(s))["chat_id"], action="typing")
+        except TelegramError:
+            pass
+        task = asyncio.create_task(self._await(run_id), name=f"telegram-answer-{run_id}")
+        self._waits.add(task)
+        task.add_done_callback(self._waits.discard)
+
+    async def _await(self, run_id: int) -> None:
+        """Waits for the turn to end, then sends its answer. No model: it only looks at the row."""
+        deadline = asyncio.get_running_loop().time() + ANSWER_SECONDS
+        while asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.5)
+            async with self._sm() as s:
+                status = await s.scalar(select(Run.status).where(Run.id == run_id))
+            if status not in (RunStatus.QUEUED, RunStatus.RUNNING):
+                break
+        try:
+            async with self._lock, self._sm() as s:
+                if bot := await self._bot(s):
+                    await self._answers(s, bot)
+        except Exception:
+            log.exception("Telegram: the supervisor's answer was not sent")
+
+    async def _answers(self, s: AsyncSession, bot: Bot) -> None:
+        """What the supervisor said in the turns asked from Telegram that are over, and what it proposed in them."""
+        st = await tg.state(s)
+        waiting: list[int] = st.get("sup_runs", [])
+        if not waiting or (linked := await tg.link(s)) is None:
+            return
+        left: list[int] = []
+        shown: dict[str, int] = {}
+        for run_id in waiting:
+            run = await s.get(Run, run_id)
+            if run is None:
+                continue
+            if run.status in (RunStatus.QUEUED, RunStatus.RUNNING):
+                left.append(run_id)
+                continue
+            text = run.result_text or ""
+            if run.status != RunStatus.SUCCEEDED and not text:
+                text = f"❌ {run.error or 'The turn ended without an answer.'}"
+            for piece in tg.pieces(text):
+                await self._send(bot, linked["chat_id"], tg.md(piece))
+            for proposal in await supervisor_service.of_run(s, run_id):
+                if proposal.status == ProposalStatus.OPEN:
+                    body, keyboard = tg.proposal_message(proposal)
+                    shown[str(proposal.id)] = await self._send(bot, linked["chat_id"], tg.cut(body, tg.TEXT_LIMIT), keyboard)
+        st = await tg.state(s)
+        st["sup_runs"] = left
+        st["props"] = dict(list({**st.get("props", {}), **shown}.items())[-KEEP:])
+        await tg.save_state(s, st)
+
+    async def _press(self, s: AsyncSession, bot: Bot, proposal_id: int, action: str) -> str:
+        proposal = await s.get(Proposal, proposal_id)
+        if proposal is None:
+            return "Not found"
+        if proposal.status != ProposalStatus.OPEN:
+            await self._proposal_closed(s, bot, proposal)
+            return "Already closed"
+        if action == "c":
+            prompt = await bot.call(
+                "sendMessage", chat_id=(await tg.link(s))["chat_id"], text=f"What should change in this proposal (P{proposal.id})? Reply to this message.",
+                reply_markup={"force_reply": True, "input_field_placeholder": "e.g. priority medium"},
+            )  # fmt: skip
+            st = await tg.state(s)
+            st["change"] = dict(list({**st.get("change", {}), str(prompt["message_id"]): proposal.id}.items())[-20:])
+            await tg.save_state(s, st)
+            return ""
+        proposal, _, _ = await supervisor_service.decide(s, self._runs, proposal, "yes" if action == "y" else "no", await self._user(s), channel="telegram")
+        await self._proposal_closed(s, bot, proposal)
+        return tg.cut(proposal.result or proposal.status, 190)
+
+    async def _change(self, s: AsyncSession, bot: Bot, proposal_id: int, text: str) -> None:
+        proposal = await s.get(Proposal, proposal_id)
+        chat_id = (await tg.link(s))["chat_id"]
+        if proposal is None or proposal.status != ProposalStatus.OPEN:
+            await self._send(bot, chat_id, "That proposal is closed already. Say what you need in a new message.")
+            return
+        proposal, run, plain = await supervisor_service.decide(s, self._runs, proposal, "change", await self._user(s), text, channel="telegram")
+        await self._proposal_closed(s, bot, proposal)
+        if run is not None:
+            await self._expect(s, bot, run.id)
+        elif plain:
+            await self._send(bot, chat_id, "<i>The supervisor has no model right now: the proposal is closed, nothing was changed. Ask again later.</i>")
+
+    async def _proposal_closed(self, s: AsyncSession, bot: Bot, proposal: Proposal) -> None:
+        """A decided proposal loses its buttons and says what became of it."""
+        st = await tg.state(s)
+        message_id = st.get("props", {}).get(str(proposal.id))
+        if message_id is None:
+            return
+        body, _ = tg.proposal_message(proposal)
+        try:
+            await bot.call("editMessageText", chat_id=(await tg.link(s))["chat_id"], message_id=message_id, parse_mode="HTML", text=tg.cut(body, tg.TEXT_LIMIT),
+                           link_preview_options={"is_disabled": True})  # fmt: skip
+        except TelegramError as exc:
+            log.info("Telegram: proposal message not updated: %s", exc)
+        st = await tg.state(s)
+        st.get("props", {}).pop(str(proposal.id), None)
+        st["change"] = {k: v for k, v in st.get("change", {}).items() if v != proposal.id}
+        await tg.save_state(s, st)
+
+    async def _forget_proposals(self, s: AsyncSession, bot: Bot) -> None:
+        """Proposals decided elsewhere (the web UI, a new conversation): their messages say so."""
+        st = await tg.state(s)
+        for proposal_id in list(st.get("props", {})):
+            proposal = await s.get(Proposal, int(proposal_id))
+            if proposal is None:
+                st = await tg.state(s)
+                st.get("props", {}).pop(proposal_id, None)
+                await tg.save_state(s, st)
+            elif proposal.status != ProposalStatus.OPEN:
+                await self._proposal_closed(s, bot, proposal)
 
     # --- ticks --------------------------------------------------------------------------------
 
@@ -190,6 +353,8 @@ class TelegramWatcher:
             await self._status(s, bot)
             await self._requests(s, bot)
             await self._closed(s, bot)
+            await self._answers(s, bot)  # what a restart or a long turn left unsent
+            await self._forget_proposals(s, bot)
             await self._flow(s, bot)
             await self._failed_runs(s, bot)
             await self._alarms(s, bot)
