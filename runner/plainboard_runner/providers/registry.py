@@ -29,11 +29,13 @@ def _register_builtin() -> None:
     from .endpoints import providers as endpoint_providers
     from .gemini_cli import GeminiCliProvider
     from .mock import MockProvider
+    from .opencode_go import OpenCodeGoProvider
 
     register_provider(ClaudeCodeProvider())
     register_provider(CodexProvider())
     register_provider(AntigravityProvider())
     register_provider(GeminiCliProvider())
+    register_provider(OpenCodeGoProvider())
     for provider in endpoint_providers():
         register_provider(provider)
     register_provider(MockProvider())

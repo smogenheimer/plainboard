@@ -18,20 +18,33 @@ const MODES: Record<string, string[]> = {
   codex: ["chatgpt", "api_key"],
   antigravity: ["google", "api_key"],
   gemini_cli: ["google", "api_key"],
+  opencode_go: ["go_key"],
 };
 // The text of a sign-in kind. A sign-in in the browser is kept by PlainBoard and works on every runner.
 const modeText = (provider: string, mode: string) => `${MODE_TEXTS[provider]}.${mode}`;
 const SHARES = ["private", "people", "everyone"] as const;
 // i18n group of the sign-in kinds per provider
-const MODE_TEXTS: Record<string, string> = { claude_code: "settings.auth", codex: "settings.codexAuth", antigravity: "settings.antigravityAuth", gemini_cli: "settings.geminiAuth" };
+const MODE_TEXTS: Record<string, string> = {
+  claude_code: "settings.auth",
+  codex: "settings.codexAuth",
+  antigravity: "settings.antigravityAuth",
+  gemini_cli: "settings.geminiAuth",
+  opencode_go: "settings.opencodeGoAuth",
+};
 // The note under a sign-in with one's own account, per provider
-const OWN_LOGIN_NOTICES: Record<string, string> = { codex: "settings.codexOwnLoginNotice", antigravity: "settings.antigravityOwnLoginNotice", gemini_cli: "settings.geminiOwnLoginNotice" };
+const OWN_LOGIN_NOTICES: Record<string, string> = {
+  codex: "settings.codexOwnLoginNotice",
+  antigravity: "settings.antigravityOwnLoginNotice",
+  gemini_cli: "settings.geminiOwnLoginNotice",
+  opencode_go: "settings.opencodeGoNotice",
+};
 const SECRET_LABELS: Record<string, string> = {
   "claude_code:oauth_token": "settings.oauthToken",
   "claude_code:api_key": "settings.apiKey",
   "codex:api_key": "settings.openaiApiKey",
   "antigravity:api_key": "settings.geminiApiKey",
   "gemini_cli:api_key": "settings.geminiApiKey",
+  "opencode_go:go_key": "settings.opencodeApiKey",
 };
 
 /** The accounts of one provider: the installation's, or with ``own`` people's own ones (a non-admin:

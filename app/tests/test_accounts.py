@@ -428,7 +428,7 @@ def test_a_model_server_of_one_s_own_is_an_account_with_its_address_and_models(c
     that offers the agent's model."""
     pid = project["id"]
     meta = client.get("/api/meta").json()
-    assert [p["name"] for p in meta["providers"]] == ["claude_code", "codex", "antigravity", "gemini_cli"]
+    assert [p["name"] for p in meta["providers"]] == ["claude_code", "codex", "antigravity", "gemini_cli", "opencode_go"]
     assert [p["name"] for p in meta["endpoints"]] == ["ollama", "gemini"] and meta["endpoints"][0]["endpoint"]["key"] is False
     assert client.post("/api/accounts", json={"provider": "nowhere", "auth_mode": "api_key"}).status_code == 400
     assert client.post("/api/accounts", json={"provider": "ollama", "auth_mode": "chatgpt"}).status_code == 400
@@ -436,7 +436,7 @@ def test_a_model_server_of_one_s_own_is_an_account_with_its_address_and_models(c
     home = client.post("/api/accounts", json={"provider": "ollama", "auth_mode": "api_key"}).json()
     assert (home["label"], home["endpoint_url"], home["models"], home["context_tokens"]) == ("Ollama", "", [], 0)
     # No model named yet: nothing an agent could run on.
-    assert [p["name"] for p in client.get("/api/meta").json()["providers"]] == ["claude_code", "codex", "antigravity", "gemini_cli"]
+    assert [p["name"] for p in client.get("/api/meta").json()["providers"]] == ["claude_code", "codex", "antigravity", "gemini_cli", "opencode_go"]
     assert client.post(f"/api/accounts/{home['id']}/models").json() == {"models": ["a-model", "b-model"]}
     assert runner(client).models_asked[0] == "ollama"
 
@@ -671,6 +671,43 @@ def test_antigravity_accounts_signin_credentials_and_cleanup(client, project):
     # Its stored conversation files are gone (#34): the next turn starts a fresh session instead of failing for ever.
     assert _session_lost("RuntimeError: Failed to read session 7f3c; retry, or load it with session/load")
     assert _session_lost("Antigravity session not found: 7f3c")
+
+
+def test_opencode_go_accounts_limits_rotation_and_env_fallback(client, project, monkeypatch):
+    from plainboard.orchestration.run_manager import _session_lost
+
+    pid = project["id"]
+    # Installation account falls back to OPENCODE_API_KEY env var when no secret is stored in DB.
+    monkeypatch.setenv("OPENCODE_API_KEY", "oc-env-key")
+    first = client.post("/api/accounts", json={"provider": "opencode_go", "label": "Go Primary", "auth_mode": "go_key"}).json()
+    assert first["provider"] == "opencode_go" and first["auth_mode"] == "go_key" and first["secret_from_env"] is True
+    assert client.post("/api/accounts", json={"provider": "opencode_go", "auth_mode": "api_key"}).status_code == 400
+
+    # Agent on OpenCode Go picks equivalent medium / small models and receives opencode_api_key.
+    dev = make_dev(client, pid, provider="opencode_go")
+    assert (dev["provider"], dev["model"], dev["summary_model"]) == ("opencode_go", "minimax-m3", "deepseek-v4.1-flash")
+    creds = turn(client, pid, dev["id"])
+    assert creds.opencode_auth_mode == "go_key" and creds.opencode_api_key == "oc-env-key" and creds.login_files is None
+
+    # Stored secret overrides env var, and Go plan limits (5h / 7d / monthly) are tracked on the subscription.
+    runner(client).limit_windows = [
+        LimitWindow(name="opencode_go_five_hour", utilization=0.3, resets_at=1_900_000_000),
+        LimitWindow(name="opencode_go_seven_day", utilization=0.4, resets_at=1_900_500_000),
+        LimitWindow(name="opencode_go_monthly", utilization=0.5, resets_at=1_902_000_000),
+    ]
+    client.patch(f"/api/accounts/{first['id']}", json={"secret": "oc-key-1"})
+    creds_stored = turn(client, pid, dev["id"])
+    assert creds_stored.opencode_api_key == "oc-key-1"
+
+    runs = client.app_ref.state.runs
+    wait_for(lambda: not (runs._limits_task and not runs._limits_task.done()))
+    client.portal.call(runs._refresh_limits)
+    go_limits = limits_of(client, first["id"])
+    assert [w["name"] for w in go_limits["windows"]] == ["opencode_go_five_hour", "opencode_go_seven_day", "opencode_go_monthly"]
+    assert go_limits["available"] is True
+
+    # OpenCode session-not-found errors trigger a fresh session via _session_lost.
+    assert _session_lost("OpenCode session not found: ses_missing")
 
 
 def test_a_window_the_provider_no_longer_reports_is_gone_at_once(client):

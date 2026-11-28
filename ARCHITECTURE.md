@@ -11,7 +11,8 @@
 │        │ POST /runs  (RunSpec → NDJSON RunEvents)      ▲ tool calls       │
 │        ▼                                               │ (per-run token)  │
 │ runner  (internal only; user `agent` with sudo)                          │
-│  providers/      claude_code (Agent SDK) · codex · gemini_cli · mock     │
+│  providers/      claude_code (Agent SDK) · codex · antigravity ·         │
+│                  gemini_cli · opencode_go · mock                         │
 │                  endpoints: model servers and hosts, in claude_code's     │
 │                  harness (translate.py for Chat Completions)             │
 │  tool_bridge.py  proxies tool calls to the app; local tools (files)      │
@@ -387,6 +388,18 @@ the next prompt of the same session, an urgent one stops a long tool call first.
 the CLI's `oauth_creds.json`) or an API key. A Google account's quotas come from Gemini Code Assist
 (`retrieveUserQuota`): one window per model, read after each turn and by the limits watcher; they also list the
 models the account may use.
+
+**OpenCode Go.** `providers/opencode_go.py` drives the OpenCode CLI (`opencode acp`: ACP JSON-RPC 2.0 over stdio;
+`@opencode/cli` pinned in the runner's Dockerfile and kept current by `opencode_cli.py`), one process per run.
+Board tools reach it via `mcp_stdio` (stdio MCP server without a `type` field; OpenCode 2.x also accepts HTTP MCP
+servers and skips unsupported SSE servers), and project skills go to `<workspace>/.opencode/skills` (`toolset="full"`).
+System prompts are placed in a deterministic private `OPENCODE_CONFIG_DIR/AGENTS.md` keyed by the prompt hash (and
+also listed in `OPENCODE_CONFIG_CONTENT.instructions` for OpenCode 1.x compatibility) so prompt caching stays stable
+across turns. Sessions live in a shared `XDG_DATA_HOME` (`~/.plainboard/opencode/data`) so `session/resume` (or
+`session/load` on 1.x) works across account switches, while disposable completions use an isolated temporary store.
+Mid-turn messages steer via `_session/steering` when advertised (OpenCode 2.x) or follow up as the next prompt,
+urgent notices interrupt via `session/cancel`, non-zero shell exit codes in `rawOutput.metadata.exit` are surfaced as
+tool errors, and Go subscription limits (5-hour rolling, weekly, monthly) are read from `https://opencode.ai/zen/go/v1/usage`.
 
 The UI picks up models from `/api/meta`. If the provider has no server-side sessions, return no
 `session_id`: the context manager then rebuilds every turn from summary + recent messages.
