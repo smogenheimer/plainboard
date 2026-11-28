@@ -668,6 +668,9 @@ def test_antigravity_accounts_signin_credentials_and_cleanup(client, project):
 
     # Broken thinking signature error clears provider_session_id via _session_lost.
     assert _session_lost("Antigravity session can no longer be resumed (invalid thinking signature).")
+    # Its stored conversation files are gone (#34): the next turn starts a fresh session instead of failing for ever.
+    assert _session_lost("RuntimeError: Failed to read session 7f3c; retry, or load it with session/load")
+    assert _session_lost("Antigravity session not found: 7f3c")
 
 
 def test_a_window_the_provider_no_longer_reports_is_gone_at_once(client):
