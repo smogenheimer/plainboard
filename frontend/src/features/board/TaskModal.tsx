@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { Archive, ArchiveRestore, Bot, Check, ChevronDown, ChevronRight, CircleDashed, Lightbulb, Play, Send, Trash2, UserRound, X } from "lucide-react";
+import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, CircleDashed, Lightbulb, Play, Send, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { api, errorMessage } from "../../api/client";
@@ -8,7 +8,7 @@ import type { Assignment, Attachment, Comment, Priority, TaskDetail, TaskStatus 
 import { AttachmentGrid } from "../../components/AttachmentGrid";
 import { Lightbox } from "../../components/Lightbox";
 import { isVideoFile } from "../../lib/media";
-import { Markdown, TicketText } from "../../components/Markdown";
+import { Markdown } from "../../components/Markdown";
 import { useMentionPicker, useReadMentionsOf } from "../../components/Mentions";
 import { AgentSquare, AgentDot, Badge, Button, ErrorText, IconButton, Input, Modal, Segmented, Select, Spinner, Textarea } from "../../components/ui";
 import { formatDateTime, timeAgo } from "../../lib/format";
@@ -141,7 +141,6 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
           )}
         </div>
       )}
-      {data.user_action && canWrite && <UserAction taskId={taskId} action={data.user_action} />}
       <div className="mb-6 empty:hidden">
         <Decisions decisions={data.decisions} attachments={data.attachments} onView={setViewing} />
       </div>
@@ -237,50 +236,6 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
         />
       )}
     </Modal>
-  );
-}
-
-function UserAction({ taskId, action }: { taskId: number; action: string }) {
-  const { t } = useTranslation();
-  const { project } = useShell();
-  const qc = useQueryClient();
-  const [note, setNote, clearNote] = useDraft(`user-action:${taskId}`);
-  const [error, setError] = useState<unknown>(null);
-
-  const [busy, setBusy] = useState(false);
-
-  const done = async () => {
-    if (busy) return; // one click tells the manager; the button shows that it is on its way
-    setError(null);
-    setBusy(true);
-    try {
-      await api.post(`/tasks/${taskId}/user-action/done`, { note });
-      clearNote();
-      // The ticket no longer waits: shown at once, not after the ticket has been loaded again.
-      qc.setQueryData<TaskDetail>(qk.task(taskId), (old) => (old ? { ...old, user_action: "" } : old));
-      qc.invalidateQueries({ queryKey: qk.task(taskId) });
-      qc.invalidateQueries({ queryKey: qk.tasks(project.id) });
-    } catch (err) {
-      setError(err);
-      setBusy(false);
-    }
-  };
-
-  return (
-    <section className="mb-6 space-y-2 rounded-sm bg-you-bg p-3 ring-1 ring-you">
-      <h3 className="flex items-center gap-1.5 font-semibold text-you-fg">
-        <UserRound className="size-4" />
-        {t("ticket.userAction")}
-      </h3>
-      <p className="whitespace-pre-wrap">
-        <TicketText text={action} />
-      </p>
-      <Textarea rows={2} aria-label={t("ticket.userActionNote")} placeholder={t("ticket.userActionNote")} value={note} onChange={(e) => setNote(e.target.value)} />
-      <Button variant="primary" size="sm" icon={<Check className="size-3.5" />} loading={busy} onClick={done}>
-        {t("ticket.userActionDone")}
-      </Button>
-      <ErrorText error={error} />
-    </section>
   );
 }
 

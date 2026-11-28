@@ -772,7 +772,7 @@ class TaskOut(ORM):
     position: float
     priority: str
     labels: list[str]
-    user_action: str
+    user_action: str = ""  # what only the user can do: its open request of kind action (board.open_actions)
     archived_at: UTCDateTime | None = None
     created_by_agent_id: int | None
     created_at: UTCDateTime
@@ -1003,6 +1003,7 @@ class DecisionAnswer(BaseModel):
 class DecisionOut(ORM):
     id: int
     task_id: int
+    kind: str = "decision"  # decision | action | review (models.DecisionKind)
     requested_by_agent_id: int | None
     question: str
     details: str

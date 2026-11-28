@@ -421,13 +421,18 @@
     "toIdeaHint": "Turns the ticket back into an idea: the ideas it came from open again, its text and files go with it. The ticket is archived.",
     "effort": "effort {{effort}}",
     "forReview": "For your review",
-    "filePurged": "File deleted on {{date}} (retention {{days}} days)",
-    "userAction": "This needs you",
-    "userActionNote": "How did it go? (optional)",
-    "userActionDone": "Done, tell the manager"
+    "filePurged": "File deleted on {{date}} (retention {{days}} days)"
   },
   "decision": {
     "title": "Your decision",
+    "titles": {
+      "decision": "Your decision",
+      "review": "Your review",
+      "action": "For you to do"
+    },
+    "actionNote": "How did it go? (optional)",
+    "actionDone": "Done, tell the manager",
+    "done": "Done",
     "requestedBy": "asked by {{name}}",
     "choose": "Choose this",
     "notePlaceholder": "Add a note to your choice, or answer in your own words…",

@@ -1190,7 +1190,7 @@ def test_manager_marks_and_sorts_the_board(client, project):
     async def twice() -> list[str]:
         async with sessionmaker()() as a, sessionmaker()() as b:
             first, second = await a.get(Task, tickets[0]["id"]), await b.get(Task, tickets[0]["id"])
-            outcome = [await board.finish_user_action(a, first)]
+            outcome = [(await board.finish_user_action(a, first)).question]
             try:
                 outcome.append(await board.finish_user_action(b, second))
             except ServiceError as exc:
