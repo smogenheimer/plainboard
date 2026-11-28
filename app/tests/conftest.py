@@ -750,7 +750,8 @@ def client(tmp_path, monkeypatch):
         # A fresh installation has no users: its first admin is who the tests work as.
         assert test_client.post("/api/auth/setup", json={"username": "admin", "name": "Admin", "password": ADMIN_PASSWORD}).status_code == 201
         # Direct messages to members are off by default; most tests write to members, so they start with it on.
-        assert test_client.put("/api/settings", json={"values": {"member_chat": True}}).status_code == 200
+        # Wake-ups gather updates for a while (#32); tests that are not about that want them at once.
+        assert test_client.put("/api/settings", json={"values": {"member_chat": True, "wake_gather_seconds": 0}}).status_code == 200
         yield test_client
     left = open_transactions()
     config.get_config.cache_clear()

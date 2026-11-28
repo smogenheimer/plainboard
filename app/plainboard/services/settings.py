@@ -44,6 +44,8 @@ SETTINGS: dict[str, SettingDef] = {
     "default_keep_recent": SettingDef(6),
     # Members working at the same time in each project that has no number of its own (`projects.parallel_limit`).
     "max_parallel_runs": SettingDef(3),
+    # A manager's wake-up waits this long after the first update, so updates that follow share one turn (#32); 0: at once.
+    "wake_gather_seconds": SettingDef(90),
     # Up to how many parallel agents a manager may set for its project (0: managers can't change it).
     "manager_parallel_limit": SettingDef(6),
     "timezone": SettingDef("Europe/Berlin"),
