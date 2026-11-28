@@ -1940,6 +1940,10 @@ class RunManager:
             account = await account_service.pick(s, agent.provider, agent, conv, fresh=turn.resume_session_id is None, where=where)
             if account is None and (why := await account_service.shut_out(s, agent.provider, agent) or await account_service.not_signed_in(s, agent.provider, agent, where)):
                 raise RuntimeError(why)  # the turn fails with the reason, instead of at the provider for a missing key
+            # The rest of a subscription is the supervisor's (#27). Other turns are held in the queue before that
+            # (_held_by_limits); a chat starts at once, so it is refused here. What already began finishes.
+            if run.trigger == RunTrigger.CHAT and not run.stop_requested_at and account_service.kept_back(account, await limits_service.windows(s), agent):
+                raise RuntimeError(RESERVED)
             if account:
                 conv.account_key, run.account_key = account.key, account.key
                 await s.commit()
@@ -2444,6 +2448,12 @@ class RunManager:
                 return ToolCallResult(text="Agent no longer exists", is_error=True)
             tool_ctx = registry.ToolContext(session=s, project=project, agent=agent, run=ctx, runs=self)
             return await registry.execute(name, tool_ctx, args)
+
+
+RESERVED = (
+    "Every subscription this agent may use is at least 95 % used. The last 5 % is kept for the supervisor, so it can still "
+    "answer. Send it again when a subscription has room (its window resets), or add another subscription or an API key."
+)
 
 
 def _overloaded(error: str | None) -> bool:

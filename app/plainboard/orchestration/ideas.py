@@ -35,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..events import bus
 from ..models import Agent, Idea, IdeaChange, IdeaStatus, Project, Run, RunStatus, RunTrigger, utcnow
 from ..services import accounts as account_service
+from ..services import limits as limits_service
 from ..services import agents as agent_service
 from ..services import ideas as idea_service
 from ..services import settings as settings_service
@@ -325,6 +326,8 @@ class Ideas:
             if why:
                 self._shut.add(project.id)
             why = why or await account_service.not_signed_in(s, provider, manager, where)
+        elif account_service.kept_back(account, await limits_service.windows(s), manager):
+            why = "Every subscription is at least 95 % used; the rest is kept for the supervisor."
         if not why:
             self._shut.discard(project.id)
         values = await settings_service.get_all(s)

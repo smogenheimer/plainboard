@@ -56,14 +56,15 @@ def test_a_project_pauses_before_its_subscriptions_run_out_and_goes_on_when_one_
     (assignment,) = client.get(f"/api/projects/{pid}/assignments").json()
     assert assignment["status"] != "failed"
 
-    # No new turn of the project starts, but the user's chat is answered; the manager reads the note with it.
+    # No new turn of the project starts, not even the user's chat: the rest of the subscriptions is the supervisor's (#27).
     specs = len(fake.specs)
     chat(client, manager["id"], "SAY hello")
-    wait_for(lambda: len(fake.specs) == specs + 1 and not any(r["status"] == "running" for r in runs_of(client, pid)))
-    assert "PlainBoard paused this project by itself" in fake.specs[-1].prompt
+    wait_for(lambda: not any(r["status"] in ("queued", "running") and r["trigger"] == "chat" for r in runs_of(client, pid)))
+    (failed,) = [r for r in runs_of(client, pid) if r["trigger"] == "chat" and r["status"] == "failed"][:1]
+    assert "kept for the supervisor" in failed["error"]
     client.portal.call(client.app_ref.state.runs._wake.set)
     time.sleep(0.2)
-    assert len(fake.specs) == specs + 1
+    assert len(fake.specs) == specs
 
     # One has room again: the project goes on by itself, and the manager hears of it.
     record(client, Second=0.2)
@@ -71,12 +72,12 @@ def test_a_project_pauses_before_its_subscriptions_run_out_and_goes_on_when_one_
     body = client.get(f"/api/projects/{pid}").json()
     assert body["limit_paused_at"] is None and body["limit_resumes_at"] is None
     wait_for(lambda: idle(client, pid) and client.get(f"/api/projects/{pid}/assignments").json()[0]["status"] == "done")
-    assert any("has room again" in s.prompt for s in fake.specs[specs + 1 :])
+    assert any("has room again" in s.prompt for s in fake.specs[specs:])
     kinds = [e["kind"] for e in flow_events(client, pid) if e["kind"].startswith("project.")]
     assert kinds == ["project.limit_paused", "project.limit_resumed"]
 
 
-def test_the_limit_pause_stops_the_background_jobs_on_this_instance_but_not_those_of_a_chat_meanwhile(client, project):
+def test_the_limit_pause_stops_the_background_jobs_on_this_instance(client, project):
     """#187: an idle project paused for its limits kept its builds and servers running on this instance."""
     pid = project["id"]
     two_subscriptions(client)
@@ -91,15 +92,16 @@ def test_the_limit_pause_stops_the_background_jobs_on_this_instance_but_not_thos
     assert agents_by_slug(client, pid)["dev"]["running_jobs"] == 0
     assert "pause.jobs_stopped" in [e["kind"] for e in flow_events(client, pid)]
 
-    # The member reads it with its next turn; a job a chat starts during the pause is the user's wish and stays.
-    chat(client, dev["id"], 'TOOL start_job {"command": "npm run preview"}')
+    # Once a subscription has room again, the member reads it with its next turn, and the manager which ones.
+    record(client, Second=0.2)
+    assert tick(client) == (0, 1)
+    wait_for(lambda: idle(client, pid))
+    chat(client, dev["id"], "SAY ok")
     wait_for(lambda: idle(client, pid))
     assert "nearly used up; PlainBoard stopped what you still had running in the background" in fake.specs[-1].prompt and "npm run dev" in fake.specs[-1].prompt
-    assert agents_by_slug(client, pid)["dev"]["running_jobs"] == 1
-    # The manager's note says which, without a turn of its own.
     chat(client, manager["id"], "SAY ok")
     wait_for(lambda: idle(client, pid))
-    assert "It stopped what members still had running in the background: Dev 1." in fake.specs[-1].prompt
+    assert any("It stopped what members still had running in the background: Dev 1." in spec.prompt for spec in fake.specs), [x.prompt[:300] for x in fake.specs]
 
 
 def test_the_limit_pause_ends_with_the_reset_and_never_holds_with_an_api_key(client, project):

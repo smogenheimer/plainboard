@@ -58,6 +58,14 @@ ENV_SECRETS = {
 # The field of Credentials that says how an account of the provider signs in.
 MODE_FIELDS = {"claude_code": "claude_auth_mode", "codex": "codex_auth_mode", "antigravity": "antigravity_auth_mode", "gemini_cli": "gemini_auth_mode"}
 SWITCH_AT = 0.95  # an account this full hands new turns to one with more room; its rest is used last
+# From here a subscription runs only the supervisor (#27): the last share is kept for it, so it still answers
+# when the projects have used up the rest. Every other turn counts such a subscription as used up.
+RESERVE_AT = SWITCH_AT
+
+
+def full_at(agent: Agent | None) -> float:
+    """Where a subscription is used up for this agent: at its end for the supervisor, at the reserve for the rest."""
+    return 1.0 if agent is None or getattr(agent, "supervisor", False) else RESERVE_AT
 # The prompt cache lives an hour (Claude Code's ENABLE_PROMPT_CACHING_1H): a conversation that had no
 # turn for longer loses nothing by moving to the account with the most room.
 CACHE_SECONDS = 3600
@@ -459,7 +467,7 @@ def _hours_left(windows: list[LimitWindow], now: float) -> float:
     return max(1.0, (max(ends, default=now + WEEK_HOURS * HOUR) - now) / HOUR)
 
 
-def _rank(account: Account, windows: list[LimitWindow], size: float = 1.0, now: float | None = None, model: str | None = None) -> tuple[int, float]:
+def _rank(account: Account, windows: list[LimitWindow], size: float = 1.0, now: float | None = None, model: str | None = None, full: float = 1.0) -> tuple[int, float]:
     """Lower is better: subscriptions with room, the rest of nearly full ones, API keys, used-up
     subscriptions; within each, the most usage left in absolute terms per hour until it is lost.
     ``model``: what the turn runs on; a window for other models does not count."""
@@ -468,11 +476,19 @@ def _rank(account: Account, windows: list[LimitWindow], size: float = 1.0, now: 
     windows = [w for w in windows if limits_service.applies(w, model)]
     utilization = limits_service.fullest(windows)
     room = max(0.0, 1 - utilization) * size
-    return (0 if utilization < SWITCH_AT else 1 if utilization < 1 else USED_UP), -room / _hours_left(windows, time.time() if now is None else now)
+    return (0 if utilization < min(SWITCH_AT, full) else 1 if utilization < full else USED_UP), -room / _hours_left(windows, time.time() if now is None else now)
 
 
-def used_up_now(account: Account, windows: dict[str, list[LimitWindow]], model: str | None = None) -> bool:
-    return _rank(account, windows.get(account.key, []), model=model)[0] == USED_UP
+def used_up_now(account: Account, windows: dict[str, list[LimitWindow]], model: str | None = None, full: float = 1.0) -> bool:
+    return _rank(account, windows.get(account.key, []), model=model, full=full)[0] == USED_UP
+
+
+def kept_back(account: Account | None, windows: dict[str, list[LimitWindow]], agent: Agent | None) -> bool:
+    """The account has room only in the supervisor's reserve, and the turn is not the supervisor's."""
+    if account is None or full_at(agent) >= 1 or not has_plan(account):
+        return False
+    model = agent.model if agent else None
+    return used_up_now(account, windows, model, full_at(agent)) and not used_up_now(account, windows, model)
 
 
 def plan_sizes(accounts: list[Account], said: dict[str, float]) -> dict[int, float]:
@@ -523,9 +539,9 @@ async def used_up_until(session: AsyncSession, agent: Agent) -> int | None:
     found = await limits_service.windows(session)
     ends = []
     for account in accounts:
-        if not used_up_now(account, found, agent.model):
+        if not used_up_now(account, found, agent.model, full_at(agent)):
             return None
-        resets = [w.resets_at for w in found.get(account.key, []) if (w.status == "rejected" or w.utilization >= 1) and limits_service.applies(w, agent.model)]
+        resets = [w.resets_at for w in found.get(account.key, []) if (w.status == "rejected" or w.utilization >= full_at(agent)) and limits_service.applies(w, agent.model)]
         if not resets or not all(resets):
             return None
         ends.append(max(resets))  # type: ignore[type-var]
@@ -542,7 +558,7 @@ async def limit_wait(session: AsyncSession, agent: Agent) -> dict[str, Any] | No
     found = await limits_service.windows(session)
     for account in await _candidates(session, agent.provider, agent):
         for window in found.get(account.key, []):
-            if (window.status == "rejected" or window.utilization >= 1) and window.resets_at == until and limits_service.applies(window, agent.model):
+            if (window.status == "rejected" or window.utilization >= full_at(agent)) and window.resets_at == until and limits_service.applies(window, agent.model):
                 return {"account": account.label, "window": window.name, "until": until}
     return {"account": None, "window": None, "until": until}
 
@@ -569,7 +585,7 @@ async def pick(
     model = model or (agent.model if agent else None)
 
     def rank(account: Account) -> tuple[int, float]:
-        return _rank(account, found.get(account.key, []), sizes.get(account.id, 1.0), now, model)
+        return _rank(account, found.get(account.key, []), sizes.get(account.id, 1.0), now, model, full_at(agent))
 
     best = min(accounts, key=rank)
     last = next((a for a in accounts if conv and a.key == conv.account_key), None)
@@ -609,7 +625,7 @@ async def other_with_room(session: AsyncSession, provider: str, agent: Agent, co
     """Another account for a turn the account ``used_up`` (by key) was turned away on; None if
     there is none that is not used up as well."""
     account = await pick(session, provider, agent, conv, where=where)
-    if account is None or account.key == used_up or used_up_now(account, await limits_service.windows(session), agent.model):
+    if account is None or account.key == used_up or used_up_now(account, await limits_service.windows(session), agent.model, full_at(agent)):
         return None
     return account
 

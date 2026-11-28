@@ -145,3 +145,21 @@ def test_only_admins(client, project):
 
     (rule,) = [r for r in RULES if r.path == "/api/supervisor"]
     assert rule.read == "admin"
+
+
+def test_the_last_five_percent_is_kept_for_the_supervisor(client, project):
+    from test_accounts import accounts
+    from test_limit_pause import record
+    from test_orchestration import chat
+
+    client.patch(f"/api/accounts/{accounts(client)['Claude']['id']}", json={"auth_mode": "oauth_token", "secret": "tok-a"})
+    record(client, Claude=0.97)
+    manager = agents_by_slug(client, project["id"])["manager"]
+    chat(client, manager["id"], "SAY hello")
+    wait_for(lambda: idle(client, project["id"]))
+    (refused,) = [r for r in runs_of(client, project["id"]) if r["trigger"] == "chat"]
+    assert refused["status"] == "failed" and "kept for the supervisor" in refused["error"]
+
+    run = _say(client, "SAY still here")
+    assert run["status"] == "succeeded"
+    assert runner(client).specs[-1].credentials.claude_oauth_token == "tok-a"

@@ -157,6 +157,8 @@ class Questions:
         account = await account_service.pick(s, thread.provider, manager, None, model=thread.model, fresh=thread.session_id is None, where=where)
         if account is None and (why := await account_service.shut_out(s, thread.provider, manager) or await account_service.not_signed_in(s, thread.provider, manager, where)):
             raise ServiceError(why)
+        if account_service.kept_back(account, await limits_service.windows(s), manager):
+            raise ServiceError("Every subscription is at least 95 % used; the rest is kept for the supervisor.", 429)
         values = await settings_service.get_all(s)
         credentials = await permissions.credentials(s, project, values, account_service.fields(account))
         redact = secret_service.redactor(credentials.secrets)
