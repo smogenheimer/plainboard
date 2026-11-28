@@ -27,6 +27,7 @@ CHECK_SECONDS = 6 * 3600
 FIRST_CHECK_SECONDS = 120
 COMMAND_TIMEOUT = 600
 VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+NPM_VERSION = re.compile(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 
 
 def own_bin() -> str | None:
@@ -65,21 +66,37 @@ def binary(root: Path = ROOT) -> str:
     return str(_bin(root, version)) if version else IMAGE_BIN
 
 
-async def _run(*args: str, timeout: float = COMMAND_TIMEOUT, env: dict[str, str] | None = None) -> str:
-    proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env={**os.environ, **(env or {})})
+async def _run(*args: str, timeout: float = COMMAND_TIMEOUT, env: dict[str, str] | None = None, stdout_only: bool = False) -> str:
+    """The command's output; with ``stdout_only`` stderr (notices, warnings) stays out of it and only shows in an error."""
+    stderr = asyncio.subprocess.PIPE if stdout_only else asyncio.subprocess.STDOUT
+    proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=stderr, env={**os.environ, **(env or {})})
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
     except TimeoutError:
         proc.kill()
         raise RuntimeError(f"{args[0]} took longer than {timeout:.0f} s") from None
     text = out.decode(errors="replace").strip()
     if proc.returncode:
-        raise RuntimeError(f"{' '.join(args[:3])} failed: {text[-500:]}")
+        detail = "\n".join(t for t in (text, (err or b"").decode(errors="replace").strip()) if t)
+        raise RuntimeError(f"{' '.join(args[:3])} failed: {detail[-500:]}")
     return text
 
 
+def npm_version(text: str) -> str:
+    """The version in what ``npm view <package> version`` printed: the line that is one, whatever notices are around it."""
+    for line in reversed((text or "").splitlines()):
+        if NPM_VERSION.fullmatch(line := line.strip().strip("'\"")):
+            return line
+    raise RuntimeError(f"npm gave no version: {(text or '').strip()[:300]!r}")
+
+
+async def npm_latest(package: str) -> str:
+    """The newest version of ``package`` on npm, read from stdout only and without npm's update notice."""
+    return npm_version(await _run("npm", "view", package, "version", "--no-update-notifier", timeout=60, stdout_only=True))
+
+
 async def latest() -> str:
-    return (await _run("npm", "view", PACKAGE, "version", timeout=60)).strip()
+    return await npm_latest(PACKAGE)
 
 
 async def installed(bin_: str) -> str:
@@ -95,7 +112,7 @@ async def install(version: str, root: Path = ROOT) -> Path:
     work = Path(tempfile.mkdtemp(prefix=f".{version}-", dir=root))
     try:
         await _run(
-            "npm", "install", "--prefix", str(work / "pkg"), "--no-audit", "--no-fund", "--no-save", "--cache", str(work / "cache"), f"{PACKAGE}@{version}"
+            "npm", "install", "--prefix", str(work / "pkg"), "--no-audit", "--no-fund", "--no-update-notifier", "--no-save", "--cache", str(work / "cache"), f"{PACKAGE}@{version}"
         )  # fmt: skip
         shutil.rmtree(target, ignore_errors=True)
         (work / "pkg").rename(target)

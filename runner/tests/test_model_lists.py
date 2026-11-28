@@ -1,6 +1,9 @@
 """Lists of models and effort levels that come from the CLIs themselves (#92), and the Codex CLI keeping itself current."""
 
-from plainboard_runner import codex_cli
+import os
+
+import pytest
+from plainboard_runner import codex_cli, gemini_cli
 from plainboard_runner.providers.base import merge_efforts
 from plainboard_runner.providers.claude_code import ClaudeCodeProvider, cli_models
 
@@ -101,3 +104,25 @@ async def test_no_update_with_a_cli_of_one_s_own(tmp_path, monkeypatch):
     monkeypatch.setenv("PLAINBOARD_CODEX_BIN", "/opt/my-codex")
     assert await codex_cli.update(tmp_path, check=passes) is None and codex_cli.binary(tmp_path) == "/opt/my-codex"
 
+
+
+NPM_NOTICE = """npm notice
+npm notice New major version of npm available! 10.9.2 -> 11.6.4
+npm notice Changelog: https://github.com/npm/cli/releases/tag/v11.6.4
+npm notice To update run: npm install -g npm@11.6.4
+npm notice"""
+
+
+async def test_npm_s_update_notice_is_not_read_as_the_cli_version(tmp_path, monkeypatch):
+    """#4: the notice landed in the version and in the install path."""
+    assert codex_cli.npm_version(f"0.172.0\n{NPM_NOTICE}") == "0.172.0"
+    assert codex_cli.npm_version(f"{NPM_NOTICE}\n0.40.0-preview.1\n") == "0.40.0-preview.1"
+    npm = tmp_path / "npm"
+    npm.write_text(f"#!/bin/sh\necho \"$@\" > {tmp_path / 'args'}\necho 0.172.0\ncat >&2 <<'X'\n{NPM_NOTICE}\nX\n")
+    npm.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    assert await codex_cli.latest() == "0.172.0" and await gemini_cli.latest() == "0.172.0"
+    assert "--no-update-notifier" in (tmp_path / "args").read_text()
+    npm.write_text(f"#!/bin/sh\ncat <<'X'\n{NPM_NOTICE}\nX\n")
+    with pytest.raises(RuntimeError, match="no version"):
+        await codex_cli.latest()

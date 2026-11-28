@@ -16,7 +16,7 @@ import tempfile
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
-from .codex_cli import COMMAND_TIMEOUT, _run, version_of
+from .codex_cli import COMMAND_TIMEOUT, _run, npm_latest, version_of
 
 log = logging.getLogger(__name__)
 
@@ -57,7 +57,7 @@ def binary(root: Path = ROOT) -> str:
 
 
 async def latest() -> str:
-    return (await _run("npm", "view", PACKAGE, "version", timeout=60)).strip()
+    return await npm_latest(PACKAGE)
 
 
 async def installed(bin_: str) -> str:
@@ -72,7 +72,7 @@ async def install(version: str, root: Path = ROOT) -> Path:
     work = Path(tempfile.mkdtemp(prefix=f".{version}-", dir=root))
     try:
         await _run(
-            "npm", "install", "--prefix", str(work / "pkg"), "--no-audit", "--no-fund", "--no-save", "--cache", str(work / "cache"), f"{PACKAGE}@{version}",
+            "npm", "install", "--prefix", str(work / "pkg"), "--no-audit", "--no-fund", "--no-update-notifier", "--no-save", "--cache", str(work / "cache"), f"{PACKAGE}@{version}",
             timeout=COMMAND_TIMEOUT,
         )  # fmt: skip
         shutil.rmtree(root / version, ignore_errors=True)
