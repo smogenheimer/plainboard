@@ -316,7 +316,7 @@ async def user_action_done(project: ProjectRef, number: Number, note: Annotated[
 # --- decisions ------------------------------------------------------------------------------
 
 
-@tool("Open decisions the team waits for: id, ticket, question, numbered options.")
+@tool("Open requests the team waits for (decisions, reviews, actions): id, ticket, question, numbered options.")
 async def list_decisions(project: ProjectRef) -> str:
     async with sessionmaker()() as session:
         p = await project_of(session, project)
@@ -327,19 +327,19 @@ async def list_decisions(project: ProjectRef) -> str:
     lines = []
     for d, number in rows:
         options = "".join(f"\n  {i}. {o['label']}" + (f": {truncate(o.get('description') or '', 200)}" if o.get("description") else "") for i, o in enumerate(d.options, 1))
-        lines.append(f"Decision {d.id} on #{number}: {d.question}" + (f"\n  {truncate(d.details, 600)}" if d.details else "") + options)
+        lines.append(f"{d.kind.capitalize()} {d.id} on #{number}: {d.question}" + (f"\n  {truncate(d.details, 600)}" if d.details else "") + options)
     return "\n".join(lines) or "No open decisions."
 
 
-@tool("Answer a decision: an option's number, and/or your own words.", read=False)
+@tool("Answer a request: an option's number and/or your own words; an action: done, with an optional note.", read=False)
 async def answer_decision(decision_id: int, option: Annotated[int | None, Field(ge=1, description="Number of the chosen option")] = None, text: str = "") -> str:
-    if option is None and not text.strip():
-        raise ToolError("Give an option or a text.")
     async with sessionmaker()() as session:
         decision = await session.get(Decision, decision_id)
         _project_of_call.set(decision.project_id if decision else None)
+    if option is None and not text.strip() and (decision is None or decision.kind != "action"):
+        raise ToolError("Give an option or a text.")
     await api("POST", f"/api/decisions/{decision_id}/answer", json={"option_index": option - 1 if option else None, "text": text})
-    return f"Decision {decision_id} answered."
+    return f"{decision.kind.capitalize() if decision else 'Request'} {decision_id} answered."
 
 
 # --- the team -------------------------------------------------------------------------------

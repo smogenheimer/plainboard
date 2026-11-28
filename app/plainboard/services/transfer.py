@@ -271,6 +271,7 @@ async def import_project(session: AsyncSession, source: IO[bytes], *, passphrase
     missing: list[str] = [] if unsealed or not document.get("sealed") else ["everything with a credential: no passphrase was given for this file"]
     missing += [str(item) for item in document.get("left_out") or []]
     later: list[tuple[Table, int, dict[str, Any]]] = []
+    actions: list[dict[str, Any]] = []  # a file from before #17: a ticket's user action becomes an open request of kind action
     uploads = get_config().uploads_dir
     now = utcnow()
     try:
@@ -316,6 +317,8 @@ async def import_project(session: AsyncSession, source: IO[bytes], *, passphrase
                     ids[old] = result.inserted_primary_key[0]
                 elif spec.key:
                     ids[old] = values[spec.key]
+                if spec.name == "tasks" and row.get("user_action") and "user_action" not in table.c:
+                    actions.append({"project_id": values["project_id"], "task_id": ids[old], "kind": "action", "question": str(row["user_action"]), "options": [], "attachment_ids": [], "created_at": now, "updated_at": now})
                 if spec.late and spec.key:
                     later.append((spec, ids[old], row))
                 counts[spec.name] = counts.get(spec.name, 0) + 1
@@ -326,6 +329,8 @@ async def import_project(session: AsyncSession, source: IO[bytes], *, passphrase
             found = {column: new.get(target, {}).get(row.get(column)) for column, target in spec.late.items()}
             if values := {column: value for column, value in found.items() if value is not None}:
                 await session.execute(update(table).where(table.c[spec.key] == row_id).values(**values))
+        if actions:
+            await session.execute(insert(_table("decisions")), actions)
         await docs_service.after_import(session, new)
         # A schedule fires at its next time from now, not for every time it missed on the way.
         for schedule in list(await session.scalars(select(Schedule).where(Schedule.id.in_(list(new["schedules"].values()))))):

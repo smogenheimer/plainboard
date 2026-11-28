@@ -73,6 +73,14 @@ class DecisionStatus(StrEnum):
     WITHDRAWN = "withdrawn"
 
 
+class DecisionKind(StrEnum):
+    """What a request to the user asks for (#17): one kind of "your turn" for the board, Telegram and agents."""
+
+    DECISION = "decision"  # choose an option or answer
+    ACTION = "action"  # do something only the user can (e.g. test on a phone), then say done
+    REVIEW = "review"  # look at a result and approve it or ask for changes
+
+
 class LandingStatus(StrEnum):
     WAITING = "open"  # handed over: goes on the next train
     TRAIN = "train"  # on a train whose checks are running
@@ -466,7 +474,6 @@ class Task(Timestamps, Base):
     priority: Mapped[str] = mapped_column(String(10), default="medium")
     labels: Mapped[list[str]] = mapped_column(JSON, default=list)
     # What only the user can do for this ticket (e.g. test on a phone). Highlights it until done.
-    user_action: Mapped[str] = mapped_column(String(500), default="")
     # Archived tickets are off the board but keep their history and links.
     archived_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)
     # When it last went to the manager for lying in review unchanged (projects.review_days).
@@ -910,6 +917,7 @@ class Decision(Timestamps, Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(20), default=DecisionKind.DECISION, server_default=DecisionKind.DECISION)
     requested_by_agent_id: Mapped[int | None] = mapped_column(ForeignKey("agents.id", ondelete="SET NULL"))
     question: Mapped[str] = mapped_column(Text)
     details: Mapped[str] = mapped_column(Text, default="")
