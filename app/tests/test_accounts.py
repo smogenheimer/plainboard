@@ -797,3 +797,32 @@ def test_only_an_overloaded_provider_counts_as_overload():
     assert _overloaded('API Error: 529 {"type":"error","error":{"type":"overloaded_error"}}')
     assert _overloaded("503 Service Unavailable") and _overloaded("The model is overloaded, try again later")
     assert not _overloaded("Traceback, line 5291: KeyError") and not _overloaded("You've hit your limit") and not _overloaded(None)
+
+
+async def test_limit_wait_uses_one_snapshot_and_ignores_a_reset_that_has_passed(monkeypatch):
+    import time
+
+    from plainboard.models import Account, Agent
+    from plainboard.services import accounts as service
+
+    account = Account(key="subscription", label="Test plan", auth_mode="runner_login")
+    agent = Agent(provider="claude_code", model="claude-sonnet")
+    reset = int(time.time()) + 120
+    snapshots = []
+
+    async def candidates(*args):
+        return [account]
+
+    async def windows(_session):
+        return {account.key: snapshots.pop(0)}
+
+    monkeypatch.setattr(service, "_candidates", candidates)
+    monkeypatch.setattr(service.limits_service, "windows", windows)
+    full = LimitWindow(name="five_hour", utilization=0.97, resets_at=reset)
+    room = full.model_copy(update={"utilization": 0.5})
+    expired = full.model_copy(update={"resets_at": reset - 240})
+    snapshots.extend([[full], [room], [expired]])
+
+    assert await service.limit_wait(None, agent) == {"account": "Test plan", "window": "five_hour", "until": reset}
+    assert await service.limit_wait(None, agent) is None
+    assert await service.limit_wait(None, agent) is None

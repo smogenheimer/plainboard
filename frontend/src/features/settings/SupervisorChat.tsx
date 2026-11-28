@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUp } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
@@ -10,6 +10,7 @@ import { Button, ErrorText, Field, Input, Spinner, Textarea } from "../../compon
 type Supervisor = { agent_id: number; project_id: number; provider: string; model: string; effort: string | null; account_id: number | null; instructions: string };
 type Proposal = { id: number; kind: string; project_id: number | null; run_id: number | null; summary: string; status: "open" | "working" | "done" | "declined" | "failed"; result: string };
 type Sent = { run_id: number | null; plain: string };
+const PROPOSAL_PAGE = 50;
 
 /** One proposal of the supervisor: nothing happens until a button is pressed (#28). */
 function ProposalCard({ proposal, onDone }: { proposal: Proposal; onDone: (sent?: Sent | null) => void }) {
@@ -79,14 +80,16 @@ export function SupervisorChat() {
     refetchInterval: waiting !== null ? 1500 : 8000,
   });
   // What waits for a press, however many were decided since; and the last few decided ones, apart.
-  const pending = useQuery({
+  const pending = useInfiniteQuery({
     queryKey: ["supervisor", "proposals", "open"],
-    queryFn: () => api.get<Proposal[]>("/supervisor/proposals?open=true&limit=200"),
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => api.get<Proposal[]>(`/supervisor/proposals?open=true&limit=${PROPOSAL_PAGE}${pageParam ? `&before_id=${pageParam}` : ""}`),
+    getNextPageParam: (page) => page.length === PROPOSAL_PAGE ? page[page.length - 1]?.id : undefined,
     refetchInterval: waiting !== null ? 1500 : 8000,
   });
   const recent = useQuery({
     queryKey: ["supervisor", "proposals", "recent"],
-    queryFn: () => api.get<Proposal[]>("/supervisor/proposals?limit=10"),
+    queryFn: () => api.get<Proposal[]>("/supervisor/proposals?decided=true&limit=3"),
     refetchInterval: waiting !== null ? 1500 : 8000,
   });
   const [text, setText] = useState("");
@@ -96,8 +99,9 @@ export function SupervisorChat() {
 
   const messages = (conversation.data?.messages ?? []).filter((m) => (m.kind === "text" && m.content.trim()) || m.kind === "error" || m.kind === "summary");
   const last = messages[messages.length - 1];
-  const open = [...(pending.data ?? [])].reverse();
-  const decided = (recent.data ?? []).filter((p) => p.status !== "open").slice(0, 3).reverse();
+  const newestOpenId = pending.data?.pages[0]?.[0]?.id;
+  const open = pending.data?.pages.flat().reverse() ?? [];
+  const decided = [...(recent.data ?? [])].reverse();
 
   useEffect(() => {
     // The answer is there once the newest message is the supervisor's and newer than what we sent after.
@@ -105,7 +109,7 @@ export function SupervisorChat() {
   }, [waiting, last]);
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: "end" });
-  }, [messages.length, open.length]);
+  }, [messages.length, newestOpenId]);
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["supervisor"] });
   const sent = async (out?: Sent | null) => {
@@ -149,10 +153,16 @@ export function SupervisorChat() {
           ),
         )}
         {decided.map((p) => (
-          <div key={p.id} className="text-sm text-fg-3">
+          <div key={`decided-${p.id}`} className="text-sm text-fg-3">
             {p.summary.split("\n")[0]} · {p.result || t(`supervisor.status.${p.status}`)}
           </div>
         ))}
+        {pending.hasNextPage && (
+          <Button className="self-start" variant="ghost" size="sm" disabled={pending.isFetching} onClick={() => void pending.fetchNextPage()}>
+            {t("supervisor.loadOlderProposals")}
+          </Button>
+        )}
+        <ErrorText error={pending.error} />
         {open.map((p) => (
           <ProposalCard key={p.id} proposal={p} onDone={sent} />
         ))}

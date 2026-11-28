@@ -538,7 +538,10 @@ async def used_up_until(session: AsyncSession, agent: Agent) -> int | None:
     """When the first of the subscriptions the agent's turns may run on is free again (unix
     seconds), if every one of them is used up; None if one has room, or a reset time is unknown."""
     accounts = await _candidates(session, agent.provider, agent)
-    found = await limits_service.windows(session)
+    return _used_up_until(accounts, await limits_service.windows(session), agent)
+
+
+def _used_up_until(accounts: list[Account], found: dict[str, list[LimitWindow]], agent: Agent) -> int | None:
     ends = []
     for account in accounts:
         if not used_up_now(account, found, agent.model, full_at(agent)):
@@ -563,11 +566,12 @@ async def limit_wait(session: AsyncSession, agent: Agent) -> dict[str, Any] | No
     """Why the agent's queued turns wait, if every subscription it may run on is used up: the one that is
     free first (its label), the window that holds it and when it resets (unix seconds). None if one has room,
     or the reset time is unknown. What the chat shows instead of a turn that seems stuck (#5)."""
-    until = await used_up_until(session, agent)
+    accounts = await _candidates(session, agent.provider, agent)
+    found = await limits_service.windows(session)
+    until = _used_up_until(accounts, found, agent)
     if until is None or until <= time.time():
         return None
-    found = await limits_service.windows(session)
-    for account in await _candidates(session, agent.provider, agent):
+    for account in accounts:
         for window in found.get(account.key, []):
             if (window.status == "rejected" or window.utilization >= full_at(agent)) and window.resets_at == until and limits_service.applies(window, agent.model):
                 return {"account": account.label, "window": window.name, "until": until}

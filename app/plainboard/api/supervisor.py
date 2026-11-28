@@ -66,10 +66,14 @@ async def start_fresh(session: Session, runs: Runs) -> None:
 
 
 @router.get("/proposals", response_model=list[ProposalOut])
-async def list_proposals(session: Session, open: bool = False, limit: int = 50) -> list[ProposalOut]:
+async def list_proposals(session: Session, open: bool = False, limit: int = 50, before_id: int | None = None, decided: bool = False) -> list[ProposalOut]:
     q = select(Proposal).order_by(Proposal.id.desc()).limit(max(1, min(limit, 200)))
     if open:
         q = q.where(Proposal.status == ProposalStatus.OPEN)
+    elif decided:
+        q = q.where(Proposal.status.in_((ProposalStatus.DONE, ProposalStatus.DECLINED, ProposalStatus.FAILED)))
+    if before_id is not None:
+        q = q.where(Proposal.id < before_id)
     return [ProposalOut.model_validate(p) for p in await session.scalars(q)]
 
 

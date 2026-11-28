@@ -56,13 +56,14 @@ async def project(session: AsyncSession) -> Project:
 
 async def agent(session: AsyncSession) -> Agent:
     """The supervisor, made with the system project. Its model is the installation's summary model: small and cheap."""
-    home = await project(session)
-    found = await session.scalar(select(Agent).where(Agent.project_id == home.id, Agent.supervisor.is_(True)))
+    project_id = (await project(session)).id
+    supervisors = select(Agent).where(Agent.project_id == project_id, Agent.supervisor.is_(True)).order_by(Agent.id)
+    found = await session.scalar(supervisors)
     if found is not None:
         return found
     values = await settings_service.get_all(session)
     found = Agent(
-        project_id=home.id,
+        project_id=project_id,
         name=AGENT_NAME,
         slug="supervisor",
         role="Supervisor",
@@ -81,8 +82,8 @@ async def agent(session: AsyncSession) -> Agent:
         await session.commit()
     except IntegrityError:  # made by another request at the same moment (the slug is unique per project)
         await session.rollback()
-        return await session.scalar(select(Agent).where(Agent.project_id == home.id, Agent.supervisor.is_(True)).order_by(Agent.id))
-    first = await session.scalar(select(Agent).where(Agent.project_id == home.id, Agent.supervisor.is_(True)).order_by(Agent.id))
+        return await session.scalar(supervisors)
+    first = await session.scalar(supervisors)
     if first is not None and first.id != found.id:  # two first uses at the same moment: the older one stays
         await session.delete(found)
         await session.commit()

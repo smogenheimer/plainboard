@@ -241,3 +241,91 @@ def test_read_keys_do_not_reach_the_supervisor():
     from plainboard.services.access import READ_KEY_HIDDEN
 
     assert "/api/supervisor" in READ_KEY_HIDDEN
+
+
+def test_reserve_refusal_leaves_the_members_updates_for_the_next_turn(client, project):
+    from plainboard.db import sessionmaker
+    from plainboard.orchestration import inbox
+    from test_accounts import accounts
+    from test_limit_pause import record
+    from test_orchestration import chat, make_dev
+
+    member = make_dev(client, project["id"])["id"]
+    client.patch(f"/api/accounts/{accounts(client)['Claude']['id']}", json={"auth_mode": "oauth_token", "secret": "tok-a"})
+
+    async def pending() -> int:
+        async with sessionmaker()() as s:
+            return await inbox.pending_count(s, member)
+
+    async def send_update() -> None:
+        async with sessionmaker()() as s:
+            await inbox.push(s, member, "Please keep this inbox update")
+
+    client.portal.call(send_update)
+    record(client, Claude=0.97)
+    chat(client, member, "SAY hello")
+    wait_for(lambda: idle(client, project["id"]))
+    (refused,) = [r for r in runs_of(client, project["id"]) if r["trigger"] == "chat"]
+    assert refused["status"] == "failed" and "kept for the supervisor" in refused["error"]
+    assert client.portal.call(pending) == 1
+
+    record(client, Claude=0.50)
+    chat(client, member, "SAY try again")
+    wait_for(lambda: idle(client, project["id"]))
+    assert "Please keep this inbox update" in runner(client).specs[-1].prompt
+    assert client.portal.call(pending) == 0
+
+
+def test_supervisor_creation_reloads_the_winner_after_a_rollback(client, monkeypatch):
+    from plainboard.db import sessionmaker
+    from plainboard.services import supervisor
+
+    async def race() -> tuple[int, int]:
+        async with sessionmaker()() as s:
+            await supervisor.project(s)
+
+        get_settings = supervisor.settings_service.get_all
+        winner_id = None
+
+        async def get_settings_during_race(session):
+            nonlocal winner_id
+            monkeypatch.setattr(supervisor.settings_service, "get_all", get_settings)
+            async with sessionmaker()() as winner:
+                winner_id = (await supervisor.agent(winner)).id
+            return await get_settings(session)
+
+        monkeypatch.setattr(supervisor.settings_service, "get_all", get_settings_during_race)
+        async with sessionmaker()() as loser:
+            found = await supervisor.agent(loser)
+            assert winner_id is not None
+            return found.id, winner_id
+
+    found, winner = client.portal.call(race)
+    assert found == winner
+
+
+def test_pending_proposals_page_past_the_limit_separately_from_decisions(client):
+    from plainboard.db import sessionmaker
+    from plainboard.models import Proposal
+
+    async def seed() -> None:
+        async with sessionmaker()() as s:
+            s.add(Proposal(kind="ticket", summary="Decided", status="done"))
+            s.add_all(Proposal(kind="ticket", summary=f"Pending {i}") for i in range(201))
+            s.add(Proposal(kind="ticket", summary="In progress", status="working"))
+            await s.commit()
+
+    client.portal.call(seed)
+
+    def page(**params):
+        response = client.get("/api/supervisor/proposals", params=params)
+        assert response.status_code == 200
+        return response.json()
+
+    first = page(open=True, limit=200)
+    assert len(first) == 200 and first[0]["summary"] == "Pending 200"
+    (oldest,) = page(open=True, limit=200, before_id=first[-1]["id"])
+    assert oldest["summary"] == "Pending 0"
+    assert page(open=True, before_id=oldest["id"]) == []
+    (decision,) = page(decided=True, limit=3)
+    assert decision["summary"] == "Decided"

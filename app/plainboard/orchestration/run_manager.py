@@ -1845,7 +1845,8 @@ class RunManager:
             await s.commit()
             await s.refresh(run)  # a chat message may have joined until now
 
-            updates = await inbox.consume(s, agent.id)
+            consumed = await inbox.consume_items(s, agent.id)
+            updates = [item.text for item in consumed]
             self._job_news.discard(agent.id)
             self._comment_news.pop(agent.id, None)
             files = await board_service.chat_attachments(s, project.id, run.attachment_ids) if run.attachment_ids else []
@@ -1946,8 +1947,12 @@ class RunManager:
             if account is None and (why := await account_service.shut_out(s, agent.provider, agent) or await account_service.not_signed_in(s, agent.provider, agent, where)):
                 raise RuntimeError(why)  # the turn fails with the reason, instead of at the provider for a missing key
             # The rest of a subscription is the supervisor's (#27). Other turns are held in the queue before that
-            # (_held_by_limits); a chat starts at once, so it is refused here. What already began finishes.
+            # (_held_by_limits); chats and nested turns need an answer now, so they are refused here.
             if (run.trigger == RunTrigger.CHAT or run.parent_run_id is not None) and not run.stop_requested_at and account_service.kept_back(account, await limits_service.windows(s), agent):
+                if consumed and not agent.is_manager:  # _give_back_updates already handles managers
+                    for item in consumed:
+                        item.consumed_at = None
+                    await s.commit()
                 raise RuntimeError(RESERVED)
             if account:
                 conv.account_key, run.account_key = account.key, account.key
