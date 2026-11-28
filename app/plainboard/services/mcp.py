@@ -4,6 +4,7 @@ projects that may use what the installation holds for itself (``permissions.shar
 from __future__ import annotations
 
 import json
+from urllib.parse import urlsplit
 
 from plainboard_protocol import McpServerSpec
 from sqlalchemy import or_, select
@@ -38,8 +39,11 @@ def _validate(server: McpServer) -> None:
         raise ServiceError(f"'{server.name}' is reserved")
     if server.transport == "stdio" and not server.command:
         raise ServiceError("stdio servers need a command")
-    if server.transport in ("http", "sse") and not server.url:
-        raise ServiceError(f"{server.transport} servers need a url")
+    if server.transport in ("http", "sse"):
+        if not server.url:
+            raise ServiceError(f"{server.transport} servers need a url")
+        if _load(server.headers_enc) and urlsplit(server.url.strip()).scheme.lower() != "https":
+            raise ServiceError(f"{server.transport} servers with headers must use an https:// url")
 
 
 async def _check_unique(session: AsyncSession, project_id: int | None, name: str, exclude_id: int | None = None) -> None:

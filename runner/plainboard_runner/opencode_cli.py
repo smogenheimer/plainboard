@@ -127,10 +127,13 @@ async def update(root: Path = ROOT, check: Callable[[Path], Awaitable[None]] = t
     if not enabled():
         return None
     newest = await latest()
+    current = _current(root)
     try:
         have = version_of(await installed(binary(root)))
     except (OSError, RuntimeError):
-        have = None  # no CLI in the image (a runner of an older image): the newest is installed
+        # Preserve an already-selected managed release on transient --version failures, while still
+        # installing when no managed CLI exists and the image CLI is missing or unusable.
+        have = version_of(current) if current else None
     if version_of(newest) is None or (have and version_of(newest) <= have):
         return None
     if (root / "failed").is_file() and (root / "failed").read_text().strip() == newest:
@@ -140,8 +143,9 @@ async def update(root: Path = ROOT, check: Callable[[Path], Awaitable[None]] = t
         await check(bin_)
     except Exception as exc:
         log.warning("OpenCode CLI %s failed its try, staying with the one in use: %s", newest, str(exc)[:300])
-        (root / "failed").write_text(newest)
-        shutil.rmtree(root / newest, ignore_errors=True)
+        if newest != current:
+            (root / "failed").write_text(newest)
+            shutil.rmtree(root / newest, ignore_errors=True)
         return None
     (root / "current").write_text(newest)
     prune(root)

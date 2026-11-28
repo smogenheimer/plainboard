@@ -12,6 +12,7 @@ from plainboard_protocol import CompletionSpec, Credentials, LimitWindow, McpSer
 from plainboard_runner import notices, opencode_cli
 from plainboard_runner.providers import opencode_go
 from plainboard_runner.providers.opencode_go import (
+    ALL_USAGE_WINDOWS,
     EventMapper,
     OpenCodeError,
     OpenCodeGoProvider,
@@ -32,6 +33,7 @@ from plainboard_runner.providers.opencode_go import (
     normalize_mcp_tool_name,
     parse_go_models_payload,
     parse_timestamp,
+    parse_usage_report,
     parse_usage_windows,
     prepare_config_dir,
     read_sqlite_prompt_failure,
@@ -199,7 +201,7 @@ def test_models_catalog_tiers_and_efforts():
 
 
 def test_usage_windows_and_http_probe(monkeypatch):
-    windows = parse_usage_windows(
+    windows, complete = parse_usage_report(
         {
             "usage": {
                 "rolling": {"percent": 24.5, "resetsAt": "2026-11-28T23:00:00Z"},
@@ -208,23 +210,40 @@ def test_usage_windows_and_http_probe(monkeypatch):
             }
         }
     )
+    assert complete is True
     assert [w.name for w in windows] == ["opencode_go_five_hour", "opencode_go_seven_day", "opencode_go_monthly"]
     assert windows[0].utilization == 0.245 and windows[0].status is None and windows[0].resets_at == parse_timestamp("2026-11-28T23:00:00Z")
     assert windows[1].utilization == 1.0 and windows[1].status == "rejected"
     assert windows[2].utilization == 1.0 and windows[2].resets_at == 1_900_000_000  # ms -> s, clamped to 1.0
 
-    # Micro-cents fallback shape
-    micro = parse_usage_windows(
+    # Below-limit values (99.996%, 24999/25000) must never round up to 1.0 or be marked rejected.
+    near_full, near_complete = parse_usage_report(
+        {
+            "usage": {
+                "rolling": {"percent": 99.996, "resetsAt": "2026-11-28T23:00:00Z"},
+                "weekly": {"percent": 50.0, "resetsAt": "2026-12-03T00:00:00Z"},
+            }
+        }
+    )
+    assert near_complete is False  # monthly window omitted -> partial report
+    assert near_full[0].utilization == 0.9999 and near_full[0].status is None
+
+    # Micro-cents fallback shape (partial + near-full boundary)
+    micro, micro_complete = parse_usage_report(
         {
             "access": {
                 "meters": {
-                    "fiveHour": {"usedMicroCents": "500", "limitMicroCents": "1000", "resetsAt": "2026-11-28T23:00:00Z"},
-                    "week": {"usedMicroCents": 250, "limitMicroCents": 1000},
+                    "fiveHour": {"usedMicroCents": "24999", "limitMicroCents": "25000", "resetsAt": "2026-11-28T23:00:00Z"},
+                    "week": {"usedMicroCents": 25000, "limitMicroCents": 25000},
                 }
             }
         }
     )
-    assert [(w.name, w.utilization) for w in micro] == [("opencode_go_five_hour", 0.5), ("opencode_go_seven_day", 0.25)]
+    assert micro_complete is False
+    assert [(w.name, w.utilization, w.status) for w in micro] == [
+        ("opencode_go_five_hour", 0.9999, None),
+        ("opencode_go_seven_day", 1.0, "rejected"),
+    ]
     assert parse_usage_windows({"usage": {"rolling": {"percent": True}}}) == []
 
 
@@ -282,6 +301,8 @@ def test_mcp_servers_config_formats_stdio_http_and_skips_sse(tmp_path):
     run = spec(
         mcp_servers=[
             McpServerSpec(name="docs", transport="http", url="https://docs.example/mcp", headers={"X-Key": "1"}),
+            McpServerSpec(name="cleartext", transport="http", url="http://docs.example/mcp", headers={"Authorization": "Bearer secret"}),
+            McpServerSpec(name="local_open", transport="http", url="http://localhost:9000/mcp"),
             McpServerSpec(name="events", transport="sse", url="https://events.example/sse", headers={"Auth": "b"}),
             McpServerSpec(name="fs", transport="stdio", command="npx", args=["fs"], env={"FOO": "bar"}),
         ]
@@ -291,6 +312,8 @@ def test_mcp_servers_config_formats_stdio_http_and_skips_sse(tmp_path):
     assert "type" not in by_name["plainboard"]
     assert by_name["plainboard"]["args"] == ["-m", "plainboard_runner.mcp_stdio"]
     assert by_name["docs"] == {"type": "http", "name": "docs", "url": "https://docs.example/mcp", "headers": [{"name": "X-Key", "value": "1"}]}
+    assert by_name["local_open"] == {"type": "http", "name": "local_open", "url": "http://localhost:9000/mcp", "headers": []}
+    assert "cleartext" not in by_name  # headers over http:// refused
     assert by_name["fs"] == {"name": "fs", "command": "npx", "args": ["fs"], "env": [{"name": "FOO", "value": "bar"}]}
     assert "events" not in by_name  # SSE skipped when server does not advertise sse: true
 
@@ -532,9 +555,9 @@ async def test_permissions_steering_urgent_interrupt_and_quota(monkeypatch):
 
     # 4. Rate-limit error emits LimitsEvent and error ResultEvent
     async def fake_usage(_key, **_kw):
-        return "failed", []
+        return "failed", [], False
 
-    monkeypatch.setattr(opencode_go, "fetch_go_usage", fake_usage)
+    monkeypatch.setattr(opencode_go, "fetch_go_usage_report", fake_usage)
     quota_srv = FakeAcpServer(
         script=["finish_prompt"],
         prompt_results=[OpenCodeError("Go limit reached", rpc_code=-32603, rpc_data={"errorName": "provider.go-limit", "status": 429, "retryAfterMs": 300_000})],
@@ -542,6 +565,130 @@ async def test_permissions_steering_urgent_interrupt_and_quota(monkeypatch):
     events3 = [e async for e in TurnRunner(quota_srv, EventMapper("s1"), spec(), "Go").run()]
     assert any(e.type == "limits" and e.windows[0].name == "opencode_go_five_hour" and e.windows[0].status == "rejected" for e in events3)
     assert events3[-1].type == "result" and events3[-1].is_error and "Go limit" in (events3[-1].error or "")
+
+
+async def test_review_edge_cases_permissions_race_interrupted_max_turns_and_refusal(tmp_path, monkeypatch):
+    notices.drain("oc1")
+    monkeypatch.setattr(opencode_go, "NOTICE_CHECK_SECONDS", 0.01)
+    monkeypatch.setattr(opencode_go, "NOTICE_GRACE_SECONDS", 0)
+
+    # 1. Read/none modes must NEVER select allow_always when allow_once is absent.
+    srv_perm = FakeAcpServer([], [])
+    always_only = [{"optionId": "always", "kind": "allow_always"}, {"optionId": "reject", "kind": "reject_once"}]
+    await answer_server_request(srv_perm, {"id": 1, "method": "session/request_permission", "params": {"toolCall": {"name": "read", "kind": "read"}, "options": always_only}}, toolset="read")
+    await answer_server_request(srv_perm, {"id": 2, "method": "session/request_permission", "params": {"toolCall": {"name": "plainboard_create_ticket", "kind": "other"}, "options": always_only}}, toolset="none")
+    assert srv_perm.responses == [
+        (1, {"outcome": {"outcome": "selected", "optionId": "reject"}}, None),
+        (2, {"outcome": {"outcome": "selected", "optionId": "reject"}}, None),
+    ]
+
+    # 2. Message consumed by next_task while awaiting steering is not dropped when prompt completes.
+    class SteeringRaceServer(FakeAcpServer):
+        async def request(self, method: str, params=None, timeout: float = 30):
+            self.requests.append((method, params or {}))
+            if method == "_session/steering":
+                await asyncio.sleep(0.03)  # let next_task consume the final chunk and finish prompt_fut
+                self._finish_active()
+                return {"outcome": "injected"}
+            return {}
+
+        async def next(self, timeout=None):
+            if self.script:
+                step = self.script.pop(0)
+                if step == "delayed_chunk":
+                    await asyncio.sleep(0.015)
+                    return {"method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Final answer."}}}}
+            await asyncio.sleep(10)
+            return None
+
+    notices.push("oc1", "Heads up")
+    race_srv = SteeringRaceServer(script=["delayed_chunk"], prompt_results=[{"stopReason": "end_turn"}])
+    race_events = [e async for e in TurnRunner(race_srv, EventMapper("s1"), spec(), "Start").run()]
+    assert race_events[-1].type == "result" and race_events[-1].text == "Final answer."
+
+    # 3. Urgent session/cancel racing with end_turn clears self.interrupted before the follow-up prompt.
+    class RaceEndTurnServer(FakeAcpServer):
+        async def notify(self, method: str, params=None):
+            self.notifications.append((method, params or {}))
+            if method == "session/cancel":
+                # Simulate prompt finishing with end_turn before cancel took effect.
+                self._finish_active()
+
+    race_cancel_srv = RaceEndTurnServer(
+        script=[
+            {"method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "tool_call", "toolCallId": "c1", "name": "shell", "kind": "execute", "status": "in_progress", "rawInput": {"command": "sleep 1"}}}},
+            lambda: notices.push("oc1", "Urgent 1", urgent=True) or "wait",
+            {"method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed"}}},
+            lambda: notices.push("oc1", "Steer 2") or "wait",
+            {"method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done 2"}}}},
+            "finish_prompt",
+        ],
+        prompt_results=[{"stopReason": "end_turn"}, {"stopReason": "end_turn"}],
+        supports_steering=True,
+    )
+    runner_inst = TurnRunner(race_cancel_srv, EventMapper("s1"), spec(), "Go")
+    ev_cancel = [e async for e in runner_inst.run()]
+    assert runner_inst.interrupted is False
+    assert any(m == "_session/steering" for m, _ in race_cancel_srv.requests)  # second prompt still steered!
+    assert ev_cancel[-1].type == "result" and ev_cancel[-1].text == "Done 2"
+
+    # 4. max_turns enforcement: stops tool loop before exceeding budget and blocks follow-up prompts.
+    max_srv = FakeAcpServer(
+        script=[
+            {"method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "name": "read", "kind": "read", "status": "in_progress", "rawInput": {"filePath": "/ws/a.py"}}}},
+            {"method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "x"}}]}}},
+            "wait",
+        ],
+        prompt_results=[{"stopReason": "cancelled"}],
+    )
+    max_events = [e async for e in TurnRunner(max_srv, EventMapper("s1"), spec(max_turns=1), "Read").run()]
+    assert any(m == "session/cancel" for m, _ in max_srv.notifications)
+    assert max_events[-1].type == "result" and max_events[-1].is_error and "maximum turns (1)" in (max_events[-1].error or "")
+
+    # max_turns=1 allows a single text-only turn, without starting a follow-up notice prompt.
+    notices.push("oc1", "Extra after limit")
+    one_srv = FakeAcpServer(
+        script=[
+            {"method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Single step"}}}},
+            "finish_prompt",
+        ],
+        prompt_results=[{"stopReason": "end_turn"}],
+    )
+    one_events = [e async for e in TurnRunner(one_srv, EventMapper("s1"), spec(max_turns=1), "Hi").run()]
+    assert len([m for m, _ in one_srv.requests if m == "session/prompt"]) == 1
+    assert one_events[-1].type == "result" and not one_events[-1].is_error and one_events[-1].text == "Single step"
+    notices.drain("oc1")
+
+    # 5. stopReason="refusal" fails TurnRunner cleanly.
+    refuse_srv = FakeAcpServer(script=["finish_prompt"], prompt_results=[{"stopReason": "refusal"}])
+    refuse_events = [e async for e in TurnRunner(refuse_srv, EventMapper("s1"), spec(), "Hi").run()]
+    assert refuse_events[-1].type == "result" and refuse_events[-1].is_error and "refused" in (refuse_events[-1].error or "").lower()
+
+    # 6. Legacy session/set_model: skipped when current_model matches; propagates OpenCodeError when rejected.
+    provider = OpenCodeGoProvider()
+    legacy_srv = FakeAcpServer([], [])
+    await provider._apply_session_options(legacy_srv, "s1", [], "glm-5.3", None, "full", current_model="opencode-go/glm-5.3")
+    assert legacy_srv.requests == []
+
+    class RejectModelServer(FakeAcpServer):
+        async def request(self, method: str, params=None, timeout: float = 30):
+            self.requests.append((method, params or {}))
+            if method == "session/set_model":
+                raise OpenCodeError("model not found", rpc_code=-32602)
+            return {}
+
+    with pytest.raises(OpenCodeError, match="model not found"):
+        await provider._apply_session_options(RejectModelServer([], []), "s1", [], "bad-model", None, "full")
+
+    # 7. Bridge file is cleaned up even if prepare_config_dir raises before AcpServer starts.
+    monkeypatch.setattr(opencode_go, "BRIDGE_DIR", tmp_path / "bridge_fail")
+    monkeypatch.setattr(opencode_go.signins, "ROOT", tmp_path / "priv_fail")
+    monkeypatch.setattr(opencode_go, "prepare_config_dir", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
+    ws = tmp_path / "ws_fail"
+    ws.mkdir()
+    with pytest.raises(OSError, match="disk full"):
+        _ = [e async for e in provider.run(spec(), ToolBridge(spec().bridge, ws))]
+    assert list((tmp_path / "bridge_fail").glob("*.json")) == []
 
 
 async def test_end_to_end_fake_acp_subprocess_run_resume_complete_and_check(tmp_path, monkeypatch):
@@ -609,9 +756,15 @@ async def test_end_to_end_fake_acp_subprocess_run_resume_complete_and_check(tmp_
                     send({"jsonrpc": "2.0", "id": mid, "result": {}})
                 elif method == "session/prompt":
                     sid = params["sessionId"]
-                    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "OK"}}}})
-                    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "usage_update", "used": 100, "size": 200000}}})
-                    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 40, "outputTokens": 5, "thoughtTokens": 3, "cachedReadTokens": 10}}})
+                    prompt_txt = params["prompt"][0]["text"]
+                    if "TRIGGER_REFUSAL" in prompt_txt:
+                        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "refusal"}})
+                    elif "TRIGGER_CANCEL" in prompt_txt:
+                        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}})
+                    else:
+                        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "OK"}}}})
+                        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "usage_update", "used": 100, "size": 200000}}})
+                        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 40, "outputTokens": 5, "thoughtTokens": 3, "cachedReadTokens": 10}}})
             """
         ).strip()
         + "\n",
@@ -632,25 +785,37 @@ async def test_end_to_end_fake_acp_subprocess_run_resume_complete_and_check(tmp_
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
 
-    async def fake_usage(_key, **_kw):
-        return "ok", [
+    usage_mode = {"complete": False}
+
+    async def fake_usage_report(_key, **_kw):
+        windows = [
             LimitWindow(name="opencode_go_five_hour", utilization=0.15, resets_at=1_900_000_000),
             LimitWindow(name="opencode_go_seven_day", utilization=0.25, resets_at=1_900_500_000),
         ]
+        if usage_mode["complete"]:
+            windows.append(LimitWindow(name="opencode_go_monthly", utilization=0.35, resets_at=1_902_000_000))
+        return "ok", windows, usage_mode["complete"]
 
-    monkeypatch.setattr(opencode_go, "fetch_go_usage", fake_usage)
+    monkeypatch.setattr(opencode_go, "fetch_go_usage_report", fake_usage_report)
 
     provider = OpenCodeGoProvider()
     ws = tmp_path / "ws"
     ws.mkdir()
     bridge = ToolBridge(spec().bridge, ws)
 
-    # 1. Fresh run
+    # 1. Fresh run with partial 2-window report -> complete=False, covers=[]
     run_spec = spec(effort="high")
     events = [e async for e in provider.run(run_spec, bridge)]
     assert events[0].type == "session" and events[0].session_id == "ses_new_1"
-    assert any(e.type == "limits" and e.complete and len(e.windows) == 2 for e in events)
+    assert any(e.type == "limits" and not e.complete and e.covers == [] and len(e.windows) == 2 for e in events)
     assert events[-1].type == "result" and not events[-1].is_error and events[-1].text == "OK" and events[-1].output_tokens == 8
+
+    # Complete 3-window report -> complete=True and covers=ALL_USAGE_WINDOWS
+    usage_mode["complete"] = True
+    wins, covers = await provider.limits_report(Credentials(opencode_auth_mode="go_key", opencode_api_key="oc-test-key"))
+    assert len(wins) == 3 and covers == list(ALL_USAGE_WINDOWS)
+    events_full = [e async for e in provider.run(run_spec, bridge)]
+    assert any(e.type == "limits" and e.complete and e.covers == list(ALL_USAGE_WINDOWS) and len(e.windows) == 3 for e in events_full)
 
     # Check logged RPC sequence: effort set to "high", AGENTS.md received system prompt
     entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
@@ -674,6 +839,28 @@ async def test_end_to_end_fake_acp_subprocess_run_resume_complete_and_check(tmp_
     assert comp.text == "OK" and comp.input_tokens == 50 and comp.output_tokens == 8
     all_entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
     assert any(e.get("method") == "session/delete" and e["params"]["sessionId"] == "ses_new_1" for e in all_entries)
+
+    # Refusal / cancellation in complete() must fail (never ok=True in check()).
+    with pytest.raises(RuntimeError, match="refused"):
+        await provider.complete(
+            CompletionSpec(
+                provider="opencode_go",
+                model="deepseek-v4.1-flash",
+                system_prompt="",
+                prompt="TRIGGER_REFUSAL",
+                credentials=Credentials(opencode_auth_mode="go_key", opencode_api_key="oc-test-key"),
+            )
+        )
+    with pytest.raises(RuntimeError, match="cancelled"):
+        await provider.complete(
+            CompletionSpec(
+                provider="opencode_go",
+                model="deepseek-v4.1-flash",
+                system_prompt="",
+                prompt="TRIGGER_CANCEL",
+                credentials=Credentials(opencode_auth_mode="go_key", opencode_api_key="oc-test-key"),
+            )
+        )
 
     check = await provider.check(
         CompletionSpec(
@@ -722,11 +909,27 @@ async def test_opencode_cli_updater(tmp_path, monkeypatch):
     assert await opencode_cli.update(tmp_path, check=passes) == "2.5.0"
     assert opencode_cli.binary(tmp_path) == str(tmp_path / "2.5.0" / "node_modules" / ".bin" / "opencode")
 
+    # Transient --version failure when 2.5.0 is already current must preserve 2.5.0 (never delete it).
+    async def broken_installed(_bin):
+        raise RuntimeError("transient --version timeout")
+
+    setup_fake("2.5.0")
+    monkeypatch.setattr(opencode_cli, "installed", broken_installed)
+    assert await opencode_cli.update(tmp_path, check=fails) is None
+    assert (tmp_path / "2.5.0").is_dir() and opencode_cli.binary(tmp_path) == str(tmp_path / "2.5.0" / "node_modules" / ".bin" / "opencode")
+
+    # Recovery path: when no managed CLI exists and image CLI fails --version, newest is still installed.
+    fresh_root = tmp_path / "fresh"
+    setup_fake("2.5.1")
+    monkeypatch.setattr(opencode_cli, "installed", broken_installed)
+    assert await opencode_cli.update(fresh_root, check=passes) == "2.5.1"
+    assert opencode_cli.binary(fresh_root) == str(fresh_root / "2.5.1" / "node_modules" / ".bin" / "opencode")
+
     # Failed version is recorded and not retried
     setup_fake("2.6.0", have="2.5.0")
     assert await opencode_cli.update(tmp_path, check=fails) is None
     assert not (tmp_path / "2.6.0").exists()
-    assert await opencode_cli.update(tmp_path, check=passes) is None and installs == ["2.5.0", "2.6.0"]
+    assert await opencode_cli.update(tmp_path, check=passes) is None and installs == ["2.5.0", "2.5.1", "2.6.0"]
 
     # Prerelease ignored
     setup_fake("2.7.0-beta.1", have="2.5.0")

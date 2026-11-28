@@ -289,19 +289,29 @@ async def fetch_go_models(timeout: float = HTTP_TIMEOUT) -> list[ModelInfo]:
 # ---------------------------------------------------------------------------
 
 
+ALL_USAGE_WINDOWS = ("opencode_go_five_hour", "opencode_go_seven_day", "opencode_go_monthly")
+
+
+def _usage_window(raw_ratio: float, name: str, resets_at: Any) -> LimitWindow:
+    clamped = max(0.0, min(1.0, raw_ratio))
+    exhausted = clamped >= 1.0
+    # Never round a strictly below-limit value up to 1.0 so consumers checking utilization >= 1 agree with status.
+    used = 1.0 if exhausted else min(0.9999, round(clamped, 4))
+    return LimitWindow(
+        name=name,
+        utilization=used,
+        resets_at=parse_timestamp(resets_at),
+        status="rejected" if exhausted else None,
+    )
+
+
 def _percent_meter_window(meter: Any, name: str) -> LimitWindow | None:
     if not isinstance(meter, dict):
         return None
     raw_pct = meter.get("percent")
     if isinstance(raw_pct, bool) or not isinstance(raw_pct, (int, float)) or not math.isfinite(raw_pct):
         return None
-    used = round(max(0.0, min(100.0, float(raw_pct))) / 100.0, 4)
-    return LimitWindow(
-        name=name,
-        utilization=used,
-        resets_at=parse_timestamp(meter.get("resetsAt")),
-        status="rejected" if used >= 1.0 else None,
-    )
+    return _usage_window(float(raw_pct) / 100.0, name, meter.get("resetsAt"))
 
 
 def _micro_cents_window(meter: Any, name: str) -> LimitWindow | None:
@@ -314,19 +324,16 @@ def _micro_cents_window(meter: Any, name: str) -> LimitWindow | None:
         return None
     if not (math.isfinite(used_raw) and math.isfinite(limit_raw)) or limit_raw <= 0:
         return None
-    used = round(max(0.0, min(1.0, used_raw / limit_raw)), 4)
-    return LimitWindow(
-        name=name,
-        utilization=used,
-        resets_at=parse_timestamp(meter.get("resetsAt")),
-        status="rejected" if used >= 1.0 else None,
-    )
+    return _usage_window(used_raw / limit_raw, name, meter.get("resetsAt"))
 
 
-def parse_usage_windows(payload: Any) -> list[LimitWindow]:
-    """Parse ``GET https://opencode.ai/zen/go/v1/usage`` into PlainBoard ``LimitWindow`` objects."""
+def parse_usage_report(payload: Any) -> tuple[list[LimitWindow], bool]:
+    """Parse ``GET https://opencode.ai/zen/go/v1/usage`` into ``(windows, complete)``.
+
+    ``complete`` is True only when all three Go plan windows (rolling 5h, weekly, monthly) were parsed.
+    """
     if not isinstance(payload, dict):
-        return []
+        return [], False
     usage = payload.get("usage")
     if isinstance(usage, dict):
         windows = [
@@ -339,11 +346,11 @@ def parse_usage_windows(payload: Any) -> list[LimitWindow]:
             if w is not None
         ]
         if windows:
-            return windows
+            return windows, len(windows) == len(ALL_USAGE_WINDOWS)
     access = payload.get("access")
     meters = access.get("meters") if isinstance(access, dict) else None
     if isinstance(meters, dict):
-        return [
+        windows = [
             w
             for w in (
                 _micro_cents_window(meters.get("fiveHour"), "opencode_go_five_hour"),
@@ -352,7 +359,14 @@ def parse_usage_windows(payload: Any) -> list[LimitWindow]:
             )
             if w is not None
         ]
-    return []
+        if windows:
+            return windows, len(windows) == len(ALL_USAGE_WINDOWS)
+    return [], False
+
+
+def parse_usage_windows(payload: Any) -> list[LimitWindow]:
+    """Parse ``GET https://opencode.ai/zen/go/v1/usage`` into PlainBoard ``LimitWindow`` objects."""
+    return parse_usage_report(payload)[0]
 
 
 def _read_error_type(body: str) -> str | None:
@@ -368,12 +382,12 @@ def _read_error_type(body: str) -> str | None:
     return None
 
 
-async def fetch_go_usage(api_key: str, *, timeout: float = HTTP_TIMEOUT) -> tuple[str, list[LimitWindow]]:
-    """Probe OpenCode Go usage limits. Returns ``(status, windows)`` where status is
+async def fetch_go_usage_report(api_key: str, *, timeout: float = HTTP_TIMEOUT) -> tuple[str, list[LimitWindow], bool]:
+    """Probe OpenCode Go usage limits. Returns ``(status, windows, complete)`` where status is
     ``"ok"``, ``"unauthorized"``, ``"no_subscription"``, or ``"failed"``. Never logs the key."""
     key = (api_key or "").strip()
     if not key:
-        return "unauthorized", []
+        return "unauthorized", [], False
     headers = {
         "Authorization": f"Bearer {key}",
         "Accept": "application/json",
@@ -389,35 +403,40 @@ async def fetch_go_usage(api_key: str, *, timeout: float = HTTP_TIMEOUT) -> tupl
                 if attempt == 0:
                     await asyncio.sleep(USAGE_RETRY_DELAY_SECONDS)
                     continue
-                return "failed", []
+                return "failed", [], False
             except Exception:
-                return "failed", []
+                return "failed", [], False
     if resp is None:
-        return "failed", []
+        return "failed", [], False
 
     body = resp.text[: MAX_USAGE_PAYLOAD_CHARS + 1]
     if resp.status_code >= 400 or resp.status_code < 200:
         err_type = _read_error_type(body)
         if err_type == "EntitlementError":
-            return "no_subscription", []
+            return "no_subscription", [], False
         if err_type == "AuthError" or resp.status_code == 401:
-            return "unauthorized", []
-        return "failed", []
+            return "unauthorized", [], False
+        return "failed", [], False
 
     if len(body) > MAX_USAGE_PAYLOAD_CHARS:
-        return "failed", []
+        return "failed", [], False
     try:
         data = json.loads(body)
     except ValueError:
         if "text/html" in (resp.headers.get("content-type") or "").lower():
-            return "unauthorized", []
-        return "failed", []
-    windows = parse_usage_windows(data)
+            return "unauthorized", [], False
+        return "failed", [], False
+    windows, complete = parse_usage_report(data)
     if not windows:
         if "text/html" in (resp.headers.get("content-type") or "").lower():
-            return "unauthorized", []
-        return "failed", []
-    return "ok", windows
+            return "unauthorized", [], False
+        return "failed", [], False
+    return "ok", windows, complete
+
+
+async def fetch_go_usage(api_key: str, *, timeout: float = HTTP_TIMEOUT) -> tuple[str, list[LimitWindow]]:
+    status, windows, _complete = await fetch_go_usage_report(api_key, timeout=timeout)
+    return status, windows
 
 
 def _key_digest(api_key: str) -> str:
@@ -534,6 +553,7 @@ def external_mcp_config(server: McpServerSpec, *, allow_sse: bool = False) -> di
 
     OpenCode 2.x accepts stdio (without a ``type`` field) and ``http`` servers and rejects ``sse``
     with ``InvalidRequestError``, so SSE servers are skipped unless the server advertises ``sse: true``.
+    Remote servers carrying headers must use ``https://`` so credentials are never sent in cleartext.
     """
     if server.transport == "stdio":
         return {
@@ -542,6 +562,10 @@ def external_mcp_config(server: McpServerSpec, *, allow_sse: bool = False) -> di
             "args": list(server.args),
             "env": [{"name": k, "value": v} for k, v in server.env.items()],
         }
+    url = (server.url or "").strip()
+    if server.headers and urllib.parse.urlsplit(url).scheme.lower() != "https":
+        log.warning("Skipping remote MCP server '%s': refusing to send headers over non-HTTPS URL", server.name)
+        return None
     if server.transport == "sse":
         if not allow_sse:
             log.warning("Skipping SSE MCP server '%s': OpenCode ACP does not advertise SSE MCP support", server.name)
@@ -549,13 +573,13 @@ def external_mcp_config(server: McpServerSpec, *, allow_sse: bool = False) -> di
         return {
             "type": "sse",
             "name": server.name,
-            "url": server.url or "",
+            "url": url,
             "headers": [{"name": k, "value": v} for k, v in server.headers.items()],
         }
     return {
         "type": "http",
         "name": server.name,
-        "url": server.url or "",
+        "url": url,
         "headers": [{"name": k, "value": v} for k, v in server.headers.items()],
     }
 
@@ -1001,8 +1025,8 @@ async def answer_server_request(
             allowed = True
 
         if allowed:
-            # In read-only mode, approve once so an allow_always rule doesn't bypass command checks later.
-            order = ("allow_once", "allow_always") if toolset in ("read", "none") else ("allow_always", "allow_once")
+            # In read/none modes, never select allow_always so a remembered rule cannot bypass later checks.
+            order = ("allow_once",) if toolset in ("read", "none") else ("allow_always", "allow_once")
             opt_id = _pick_option(options, *order)
             if opt_id:
                 await server.respond(req_id, {"outcome": {"outcome": "selected", "optionId": opt_id}})
@@ -1426,13 +1450,21 @@ class TurnRunner:
         self.spec = spec
         self.initial_prompt = initial_prompt
         self.data_home = data_home
+        self.max_turns = spec.max_turns
         self.interrupted = False
         self._steering_in_flight = False
         self._steering_closed = False
+        self._turns_used = 0
+        self._max_turns_hit = False
+
+    def _budget_exhausted(self) -> bool:
+        return self.max_turns is not None and self._turns_used >= self.max_turns
 
     async def _deliver_notices(self) -> None:
         run_id = self.spec.run_id
-        if not notices.pending(run_id) or self.interrupted or self._steering_in_flight:
+        if not notices.pending(run_id) or self.interrupted or self._max_turns_hit or self._steering_in_flight:
+            return
+        if self._budget_exhausted():
             return
         if self.mapper.open_tools:
             if notices.urgent_waiting(run_id) >= NOTICE_GRACE_SECONDS:
@@ -1470,8 +1502,17 @@ class TurnRunner:
         self.mapper.open_tools.clear()
         return "\n\n".join([INTERRUPTED, *notices.drain(self.spec.run_id)])
 
+    async def _cancel_for_max_turns(self) -> None:
+        if self._max_turns_hit:
+            return
+        self._max_turns_hit = True
+        with contextlib.suppress(Exception):
+            await self.server.notify("session/cancel", {"sessionId": self.mapper.session_id})
+
     async def _run_prompt(self, prompt_text: str) -> AsyncIterator[RunEvent | tuple[str, dict[str, Any]]]:
         self._steering_closed = False
+        self._turns_used += 1
+        tool_wave_done = False
         prompt_fut = self.server.start_request(
             "session/prompt",
             {"sessionId": self.mapper.session_id, "prompt": [{"type": "text", "text": prompt_text}]},
@@ -1497,11 +1538,23 @@ class TurnRunner:
                         await answer_server_request(self.server, msg, toolset=self.spec.toolset)
                     else:
                         method, payload = msg.get("method", ""), msg.get("params") or {}
+                        upd = payload.get("update") if method == "session/update" and isinstance(payload, dict) else None
+                        upd_kind = upd.get("sessionUpdate") if isinstance(upd, dict) else None
+                        if tool_wave_done and upd_kind in ("agent_message_chunk", "agent_thought_chunk", "tool_call"):
+                            tool_wave_done = False
+                            self._turns_used += 1
+                            if self.max_turns is not None and self._turns_used > self.max_turns:
+                                await self._cancel_for_max_turns()
+                        finished_before = len(self.mapper._finished_tools)
                         for event in self.mapper.map(method, payload):
                             yield event
-                        if method == "session/update" and (payload.get("update") or {}).get("sessionUpdate") == "tool_call_update":
+                        if len(self.mapper._finished_tools) > finished_before and not self.mapper.open_tools:
+                            tool_wave_done = True
+                            if self.max_turns is not None and self._turns_used >= self.max_turns:
+                                await self._cancel_for_max_turns()
+                        if upd_kind == "tool_call_update":
                             await self._deliver_notices()
-                else:
+                elif not prompt_fut.done():
                     await self._deliver_notices()
                     if not self.mapper.open_tools and time.monotonic() - last_activity > PROMPT_INACTIVITY_TIMEOUT:
                         raise OpenCodeError("OpenCode turn timed out waiting for a response.")
@@ -1511,7 +1564,11 @@ class TurnRunner:
                 with contextlib.suppress(BaseException):
                     await next_task
 
-        for msg in self.server.drain_nowait():
+        drained: list[dict[str, Any] | None] = []
+        if next_task is not None and next_task.done() and not next_task.cancelled() and next_task.exception() is None:
+            drained.append(next_task.result())
+        drained.extend(self.server.drain_nowait())
+        for msg in drained:
             if msg is None:
                 continue
             if "id" in msg:
@@ -1545,14 +1602,16 @@ class TurnRunner:
                 self.mapper._text_buf.clear()
                 if failure.is_quota:
                     windows: list[LimitWindow] = []
+                    complete = False
                     api_key = (self.spec.credentials.opencode_api_key or "").strip()
                     if api_key:
                         with contextlib.suppress(Exception):
-                            status, fetched = await asyncio.wait_for(fetch_go_usage(api_key, timeout=5), timeout=6)
+                            status, fetched, is_complete = await asyncio.wait_for(fetch_go_usage_report(api_key, timeout=5), timeout=6)
                             if status == "ok" and any(w.status == "rejected" or w.utilization >= 1.0 for w in fetched):
                                 windows = fetched
+                                complete = is_complete
                     if windows:
-                        yield LimitsEvent(windows=windows, complete=True)
+                        yield LimitsEvent(windows=windows, complete=complete, covers=list(ALL_USAGE_WINDOWS) if complete else [])
                     else:
                         yield LimitsEvent(
                             windows=[
@@ -1570,24 +1629,47 @@ class TurnRunner:
             self.mapper.add_prompt_usage(resp.get("usage"))
             stop_reason = str(resp.get("stopReason") or "end_turn")
 
+            if self._max_turns_hit:
+                for event in self.mapper.flush_text():
+                    yield event
+                res = self.mapper.result(is_error=True, error=f"Reached maximum turns ({self.max_turns})")
+                yield res.model_copy(update={"num_turns": max(res.num_turns, self._turns_used)})
+                return
+
             if stop_reason == "cancelled" and self.interrupted:
                 for event in self.mapper.flush_text():
                     yield event
+                if self._budget_exhausted():
+                    self.interrupted = False
+                    res = self.mapper.result(is_error=True, error=f"Reached maximum turns ({self.max_turns})")
+                    yield res.model_copy(update={"num_turns": max(res.num_turns, self._turns_used)})
+                    return
                 prompt = self._resume_prompt()
                 continue
+
+            # Clear any stale urgent-cancel flag if the prompt ended before cancellation took effect.
+            self.interrupted = False
+
+            if stop_reason == "refusal":
+                self.mapper._text_buf.clear()
+                res = self.mapper.result(is_error=True, error="OpenCode Go refused this turn.")
+                yield res.model_copy(update={"num_turns": max(res.num_turns, self._turns_used)})
+                return
 
             for event in self.mapper.flush_text():
                 yield event
 
             if stop_reason == "cancelled":
-                yield self.mapper.result(is_error=True, error="Turn cancelled")
+                res = self.mapper.result(is_error=True, error="Turn cancelled")
+                yield res.model_copy(update={"num_turns": max(res.num_turns, self._turns_used)})
                 return
 
-            if notices.pending(self.spec.run_id):
+            if notices.pending(self.spec.run_id) and not self._budget_exhausted():
                 prompt = "\n\n".join(notices.drain(self.spec.run_id))
                 continue
 
-            yield self.mapper.result()
+            res = self.mapper.result()
+            yield res.model_copy(update={"num_turns": max(res.num_turns, self._turns_used)})
             return
 
 
@@ -1607,7 +1689,7 @@ def _is_session_not_found(exc: OpenCodeError) -> bool:
 
 class OpenCodeGoProvider(Provider):
     name = NAME
-    limits_complete = True
+    limits_complete = False  # limits_report() declares coverage only when all Go windows are present
 
     def __init__(self) -> None:
         self._models: tuple[float, list[ModelInfo]] | None = None
@@ -1644,6 +1726,8 @@ class OpenCodeGoProvider(Provider):
         model: str,
         effort: str | None,
         toolset: str,
+        *,
+        current_model: str | None = None,
     ) -> list[dict[str, Any]]:
         # 1. Mode: "plan" for read-only turns if available, else "build".
         mode_opt = find_config_option(config_options, option_id="mode", category="mode")
@@ -1664,9 +1748,8 @@ class OpenCodeGoProvider(Provider):
                 res = await server.set_config_option(session_id, str(model_opt["id"]), want_model)
                 if isinstance(res.get("configOptions"), list):
                     config_options = res["configOptions"]
-            else:
-                with contextlib.suppress(OpenCodeError):
-                    await server.request("session/set_model", {"sessionId": session_id, "modelId": want_model})
+            elif (current_model or "").strip() != want_model:
+                await server.request("session/set_model", {"sessionId": session_id, "modelId": want_model})
 
         # 3. Effort (re-read after model switch because effort variants depend on the selected model).
         if discovered := efforts_from_options(config_options):
@@ -1721,25 +1804,26 @@ class OpenCodeGoProvider(Provider):
 
     async def run(self, spec: RunSpec, bridge: ToolBridge) -> AsyncIterator[RunEvent]:
         bridge_file = BRIDGE_DIR / f"{uuid.uuid4().hex}.json"
-        write_bridge_file(bridge_file, spec.bridge, bridge.workspace)
         env = {**tool_env(spec.credentials), **spec.env}
         data_home = SHARED_HOME / "data"
         state_home = SHARED_HOME / "state"
         ask_all = spec.toolset in ("read", "none")
+        server: AcpServer | None = None
 
-        with CONFIG_DIRS.take(config_key(spec.system_prompt, spec.toolset)) as config_dir:
-            instructions_file = prepare_config_dir(config_dir, spec.system_prompt)
-            server = AcpServer(
-                spec.credentials,
-                config_dir=config_dir,
-                data_home=data_home,
-                state_home=state_home,
-                instructions_file=instructions_file,
-                ask_all_permissions=ask_all,
-                env=env,
-                cwd=bridge.workspace,
-            )
-            try:
+        try:
+            write_bridge_file(bridge_file, spec.bridge, bridge.workspace)
+            with CONFIG_DIRS.take(config_key(spec.system_prompt, spec.toolset)) as config_dir:
+                instructions_file = prepare_config_dir(config_dir, spec.system_prompt)
+                server = AcpServer(
+                    spec.credentials,
+                    config_dir=config_dir,
+                    data_home=data_home,
+                    state_home=state_home,
+                    instructions_file=instructions_file,
+                    ask_all_permissions=ask_all,
+                    env=env,
+                    cwd=bridge.workspace,
+                )
                 async with server:
                     mcp_servers = mcp_servers_config(spec, bridge_file, allow_sse=server.supports_sse_mcp)
                     session_id, opened = await self._open_or_resume(server, spec, bridge.workspace, mcp_servers)
@@ -1747,7 +1831,16 @@ class OpenCodeGoProvider(Provider):
                     if not self._models and (discovered_models := models_from_setup(opened)):
                         self._models = (time.monotonic(), discovered_models)
                     config_options = list(opened.get("configOptions") or [])
-                    await self._apply_session_options(server, session_id, config_options, spec.model, spec.effort, spec.toolset)
+                    current_model = (opened.get("models") or {}).get("currentModelId") if isinstance(opened.get("models"), dict) else None
+                    await self._apply_session_options(
+                        server,
+                        session_id,
+                        config_options,
+                        spec.model,
+                        spec.effort,
+                        spec.toolset,
+                        current_model=current_model,
+                    )
 
                     servers = [MCP_SERVER_NAME, *[s.name for s in spec.mcp_servers if s.name != MCP_SERVER_NAME]]
                     mapper = EventMapper(session_id, servers=servers)
@@ -1762,20 +1855,22 @@ class OpenCodeGoProvider(Provider):
 
                     if result_event and not result_event.is_error:
                         with contextlib.suppress(Exception):
-                            if windows := await asyncio.wait_for(self.limits(spec.credentials), timeout=8):
-                                yield LimitsEvent(windows=windows, complete=True)
+                            windows, covers = await asyncio.wait_for(self.limits_report(spec.credentials), timeout=8)
+                            if windows:
+                                is_complete = len(covers) == len(ALL_USAGE_WINDOWS)
+                                yield LimitsEvent(windows=windows, complete=is_complete, covers=covers)
                     if result_event is not None:
                         yield result_event
-            except (OpenCodeError, TimeoutError) as exc:
-                raise RuntimeError(f"{exc}\n{server.stderr()}".strip()) from exc
-            finally:
-                bridge_file.unlink(missing_ok=True)
+        except (OpenCodeError, TimeoutError) as exc:
+            stderr = server.stderr() if server is not None else ""
+            raise RuntimeError(f"{exc}\n{stderr}".strip()) from exc
+        finally:
+            bridge_file.unlink(missing_ok=True)
 
     async def complete(self, spec: CompletionSpec) -> CompletionResult:
         return await self._complete(spec)
 
     async def check(self, spec: CompletionSpec) -> CheckResult:
-        # First verify key/subscription via the lightweight usage endpoint when available, then run a tiny completion.
         fast = spec.model_copy(update={"system_prompt": "", "prompt": "Reply with OK.", "effort": spec.effort or "minimal"})
         try:
             result = await self._complete(fast, timeout=45)
@@ -1810,7 +1905,16 @@ class OpenCodeGoProvider(Provider):
                     if not session_id:
                         raise OpenCodeError("OpenCode did not return a session ID.")
                     config_options = list(opened_dict.get("configOptions") or [])
-                    await self._apply_session_options(server, session_id, config_options, spec.model, spec.effort, "none")
+                    current_model = (opened_dict.get("models") or {}).get("currentModelId") if isinstance(opened_dict.get("models"), dict) else None
+                    await self._apply_session_options(
+                        server,
+                        session_id,
+                        config_options,
+                        spec.model,
+                        spec.effort,
+                        "none",
+                        current_model=current_model,
+                    )
 
                     prompt_text = (
                         "Use only the input below. Do not use tools, read or write files, run commands, or ask questions.\n\n"
@@ -1854,7 +1958,11 @@ class OpenCodeGoProvider(Provider):
                             with contextlib.suppress(BaseException):
                                 await next_task
 
-                    for msg in server.drain_nowait():
+                    drained: list[dict[str, Any] | None] = []
+                    if next_task is not None and next_task.done() and not next_task.cancelled() and next_task.exception() is None:
+                        drained.append(next_task.result())
+                    drained.extend(server.drain_nowait())
+                    for msg in drained:
                         if msg and "id" not in msg:
                             mapper.map(msg.get("method", ""), msg.get("params") or {})
                     try:
@@ -1863,6 +1971,11 @@ class OpenCodeGoProvider(Provider):
                         failure = classify_prompt_error(exc, time.time(), data_home=data_home, session_id=session_id, started_ms=started_ms)
                         raise OpenCodeError(failure.message) from exc
                     resp_dict = resp if isinstance(resp, dict) else {}
+                    stop_reason = str(resp_dict.get("stopReason") or "end_turn")
+                    if stop_reason == "refusal":
+                        raise OpenCodeError("OpenCode Go refused the completion request.")
+                    if stop_reason == "cancelled":
+                        raise OpenCodeError("OpenCode Go completion was cancelled.")
                     mapper.add_prompt_usage(resp_dict.get("usage"))
                     mapper.flush_text()
                     if server.supports_delete and session_id:
@@ -1877,14 +1990,17 @@ class OpenCodeGoProvider(Provider):
         )
 
     async def limits(self, credentials: Credentials) -> list[LimitWindow]:
+        return (await self.limits_report(credentials))[0]
+
+    async def limits_report(self, credentials: Credentials) -> tuple[list[LimitWindow], list[str]]:
         api_key = (credentials.opencode_api_key or "").strip()
         if not api_key:
-            return []
-        status, windows = await fetch_go_usage(api_key)
+            return [], []
+        status, windows, complete = await fetch_go_usage_report(api_key)
         if status == "ok" and windows:
             self._plans[_key_digest(api_key)] = (time.time(), "OpenCode Go", 1.0)
-            return windows
-        return []
+            return windows, list(ALL_USAGE_WINDOWS) if complete else []
+        return [], []
 
     async def plan(self, credentials: Credentials) -> tuple[str | None, float | None]:
         api_key = (credentials.opencode_api_key or "").strip()
@@ -1894,8 +2010,9 @@ class OpenCodeGoProvider(Provider):
         cached = self._plans.get(cache_key)
         if cached and time.time() - cached[0] < PLAN_KEEP_SECONDS:
             return cached[1], cached[2]
-        status, windows = await fetch_go_usage(api_key)
+        status, windows, _complete = await fetch_go_usage_report(api_key)
         if status == "ok" and windows:
             self._plans[cache_key] = (time.time(), "OpenCode Go", 1.0)
             return "OpenCode Go", 1.0
+        return (cached[1], cached[2]) if cached else (None, None)
         return (cached[1], cached[2]) if cached else (None, None)

@@ -244,7 +244,8 @@ class FakeRunner:
         else:
             windows = [w for w in self.limit_windows if not w.name.startswith(("codex_", "antigravity_", "opencode_go_"))]
         models = self.limit_models.get(credentials.codex_auth_mode) if provider == "codex" else None
-        return LimitsEvent(windows=windows, complete=provider in ("codex", "antigravity", "opencode_go"), plan=plan, plan_size=size, models=models)
+        complete = provider in ("codex", "antigravity") or (provider == "opencode_go" and len(windows) == 3)
+        return LimitsEvent(windows=windows, complete=complete, plan=plan, plan_size=size, models=models)
 
     async def notify_run(self, run_id: int, text: str, urgent: bool = False) -> bool:
         self.notices.append((run_id, text))

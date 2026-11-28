@@ -186,6 +186,12 @@ def test_notes_and_mcp_servers(client, project):
     assert patched["env"] == {"TOKEN": "***", "MORE": "***"}
     assert client.post(f"/api/projects/{pid}/mcp-servers", json={"name": "plainboard", "transport": "http", "url": "http://x"}).status_code == 400
     assert client.post(f"/api/projects/{pid}/mcp-servers", json={"name": "bad", "transport": "stdio"}).status_code == 400
+    # Remote MCP servers carrying headers must use https:// so credentials are not sent in cleartext.
+    assert client.post(f"/api/projects/{pid}/mcp-servers", json={"name": "cleartext", "transport": "http", "url": "http://mcp.example", "headers": {"Authorization": "Bearer x"}}).status_code == 400
+    assert client.post(f"/api/projects/{pid}/mcp-servers", json={"name": "cleartext-sse", "transport": "sse", "url": "http://mcp.example/sse", "headers": {"X-Key": "k"}}).status_code == 400
+    plain_http = client.post(f"/api/projects/{pid}/mcp-servers", json={"name": "local-open", "transport": "http", "url": "http://localhost:9000/mcp"}).json()
+    assert client.patch(f"/api/projects/{pid}/mcp-servers/{plain_http['id']}", json={"headers": {"Authorization": "Bearer y"}}).status_code == 400
+    assert client.patch(f"/api/projects/{pid}/mcp-servers/{plain_http['id']}", json={"url": "https://mcp.example/mcp", "headers": {"Authorization": "Bearer y"}}).status_code == 200
 
 
 def test_a_read_key_reads_everything_and_changes_nothing(client, project):
