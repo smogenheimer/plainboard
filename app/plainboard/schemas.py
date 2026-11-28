@@ -784,6 +784,9 @@ class TaskOut(ORM):
     open_decisions: int = 0
     # Work is finished and only waits to land (no open assignment): its branch waits for a train, is checked, or is repaired.
     landing: Literal["waiting", "checking", "repairing", "held"] | None = None
+    # Who it waits on (#19, board.waiting_on): with the pause (paused_everything, project_paused, limit_paused) or the landing phase.
+    waiting_on: Literal["you", "agent", "check", "landing", "paused"] | None = None
+    waiting_reason: str = ""
 
 
 class StatsDay(BaseModel):

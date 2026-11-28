@@ -308,6 +308,12 @@
       "held": "Finished, but the branch is held: it does not land until its author hands it over again or the manager releases it"
     },
     "userAction": "For you",
+    "paused": "Paused",
+    "waitingPaused": {
+      "paused_everything": "Waits: everything is paused",
+      "project_paused": "Waits: the project is paused",
+      "limit_paused": "Waits: the project is paused until its usage limits reset"
+    },
     "request": {
       "title": "Add ticket",
       "intro": "Describe what you have in mind: what should change or be added, and why. {{name}} turns it into a ticket.",

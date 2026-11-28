@@ -639,6 +639,7 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
         phase = "held" if hold in ("message", "manager") else LANDING_PHASE[status]
         landing[task_id] = max(landing.get(task_id, "waiting"), phase, key=LANDING_ORDER.index)
     actions = await open_actions(session, ids)
+    pauses = await _pauses(session, {t.project_id for t in tasks})
     out = []
     for task in tasks:
         item = TaskOut.model_validate(task)
@@ -649,8 +650,44 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
         item.active_agent_ids = sorted(active.get(task.id, set()))
         item.manager_active = task.id in manager_busy
         item.open_decisions = decisions.get(task.id, 0)
+        item.waiting_on, item.waiting_reason = waiting_on(item, pauses.get(task.project_id))
         out.append(item)
     return out
+
+
+WAITING_STATUSES = (TaskStatus.TODO, TaskStatus.IN_PROGRESS, TaskStatus.REVIEW)
+
+
+async def _pauses(session: AsyncSession, project_ids: set[int]) -> dict[int, str]:
+    """Per project the pause that holds its work, if any: everything, a person's pause, its limits."""
+    from . import pause as pause_service  # pause -> landings -> board
+
+    everything = await pause_service.state(session) is not None
+    out: dict[int, str] = {}
+    for pid, paused_at, limit_at in (await session.execute(select(Project.id, Project.paused_at, Project.limit_paused_at).where(Project.id.in_(project_ids)))).all():
+        reason = "paused_everything" if everything else "project_paused" if paused_at else "limit_paused" if limit_at else ""
+        if reason:
+            out[pid] = reason
+    return out
+
+
+def waiting_on(task: TaskOut, pause: str | None) -> tuple[str | None, str]:
+    """Who the ticket waits on (#19), derived and never stored: you (an open request), an agent (one works on
+    it), check (its branch is checked), landing (its branch waits, is repaired or held), paused (which pause), or
+    nothing. A request comes first: it waits on the user whatever else happens."""
+    if task.archived_at is not None or task.status not in WAITING_STATUSES:
+        return None, ""
+    if task.open_decisions or task.user_action:
+        return "you", ""
+    if task.active_agent_ids or task.manager_active:
+        return "agent", ""
+    if pause:
+        return "paused", pause
+    if task.landing == "checking":
+        return "check", ""
+    if task.landing:
+        return "landing", task.landing
+    return None, ""
 
 
 async def task_detail(session: AsyncSession, task: Task) -> TaskDetail:
