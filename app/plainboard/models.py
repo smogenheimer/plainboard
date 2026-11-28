@@ -71,6 +71,7 @@ class DecisionStatus(StrEnum):
     OPEN = "open"
     ANSWERED = "answered"
     WITHDRAWN = "withdrawn"
+    ANNOUNCED = "announced"  # said ahead of time (#18): not the user's turn yet; open once the agent asks
 
 
 class DecisionKind(StrEnum):

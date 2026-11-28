@@ -109,6 +109,8 @@ class RequestDecisionArgs(BaseModel):
     options: list[DecisionOption] = Field(default_factory=list, max_length=8, description="Choices to click; empty = free answer only")
     attachment_ids: list[int] = Field(default_factory=list, description="Files for the question as a whole")
     no_evidence_reason: str = Field(default="", max_length=300, description="Only if no screenshot, file or link can show it: why (the user sees this)")
+    announce: bool = Field(default=False, description="Only announce what you will need later; not the user's turn yet")
+    announced_id: int | None = Field(default=None, description="Ask this announced request now")
 
 
 class ResolveDecisionArgs(BaseModel):
@@ -272,8 +274,10 @@ async def request_decision(ctx: ToolContext, args: RequestDecisionArgs) -> str:
     task = await board_service.get_task_by_number(ctx.session, ctx.project.id, args.task_number)
     decision = await decision_service.create(
         ctx.session, task, args.question, kind=args.kind, details=args.details, options=args.options, attachment_ids=args.attachment_ids, agent_id=ctx.agent.id,
-        evidence=True, no_evidence_reason=args.no_evidence_reason,
+        evidence=True, no_evidence_reason=args.no_evidence_reason, announce=args.announce, announced_id=args.announced_id,
     )
+    if args.announce:
+        return f"Announced {args.kind} {decision.id} on ticket #{task.number}; ask it with announced_id={decision.id} when it is due."
     return f"{args.kind.capitalize()} {decision.id} is waiting for the user on ticket #{task.number}."
 
 

@@ -614,9 +614,16 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
     ids = [t.id for t in tasks]
     comments = dict((await session.execute(select(Comment.task_id, func.count()).where(Comment.task_id.in_(ids)).group_by(Comment.task_id))).all())
     files = dict((await session.execute(select(Attachment.task_id, func.count()).where(Attachment.task_id.in_(ids)).group_by(Attachment.task_id))).all())
-    decisions = dict(
-        (await session.execute(select(Decision.task_id, func.count()).where(Decision.task_id.in_(ids), Decision.status == DecisionStatus.OPEN).group_by(Decision.task_id))).all()
-    )
+    decisions: dict[int, int] = {}
+    announced: dict[int, int] = {}
+    for task_id, status, count in (
+        await session.execute(
+            select(Decision.task_id, Decision.status, func.count())
+            .where(Decision.task_id.in_(ids), Decision.status.in_((DecisionStatus.OPEN, DecisionStatus.ANNOUNCED)))
+            .group_by(Decision.task_id, Decision.status)
+        )
+    ).all():
+        (decisions if status == DecisionStatus.OPEN else announced)[task_id] = count
     active: dict[int, set[int]] = {}
     for task_id, agent_id in (
         await session.execute(
@@ -650,6 +657,7 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
         item.active_agent_ids = sorted(active.get(task.id, set()))
         item.manager_active = task.id in manager_busy
         item.open_decisions = decisions.get(task.id, 0)
+        item.announced_requests = announced.get(task.id, 0)
         item.waiting_on, item.waiting_reason = waiting_on(item, pauses.get(task.project_id))
         out.append(item)
     return out

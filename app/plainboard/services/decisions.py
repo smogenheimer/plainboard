@@ -48,9 +48,20 @@ async def create(
     agent_id: int | None = None,
     evidence: bool = False,
     no_evidence_reason: str = "",
+    announce: bool = False,
+    announced_id: int | None = None,
 ) -> Decision:
     """``evidence``: a decision or review must show what it is about (#20): an attachment or a link, else
-    ``no_evidence_reason`` says why there is none (shown to the user). An action asks the user for it instead."""
+    ``no_evidence_reason`` says why there is none (shown to the user). An action asks the user for it instead.
+    ``announce`` (#18): only say now what will be asked later; not the user's turn, no evidence yet. ``announced_id``:
+    ask such an announced request now, with this question."""
+    earlier = None
+    if announced_id is not None:
+        earlier = await session.get(Decision, announced_id)
+        if earlier is None or earlier.task_id != task.id or earlier.status != DecisionStatus.ANNOUNCED:
+            raise ServiceError(f"No announced request {announced_id} on ticket #{task.number}")
+    if announce:
+        evidence = False
     options = options or []
     if kind == DecisionKind.REVIEW and not options:  # a review is approved or sent back
         options = [DecisionOption(label="Approve"), DecisionOption(label="Request changes")]
@@ -73,17 +84,18 @@ async def create(
             raise ServiceError(f"Attachments not on ticket #{task.number}: {', '.join(map(str, missing))}")
         if old := await board_service.replaced_among(session, sorted(wanted)):  # the user decides on what is current (#21)
             raise ServiceError("Replaced by a newer version: " + ", ".join(f"{i} (current: {new})" for i, new in old.items()))
-    decision = Decision(
-        project_id=task.project_id,
-        task_id=task.id,
-        kind=kind,
-        requested_by_agent_id=agent_id,
-        question=question,
-        details=details,
-        options=[option.model_dump() for option in options],
-        attachment_ids=attachment_ids,
+    values = dict(
+        kind=kind, question=question, details=details, options=[option.model_dump() for option in options], attachment_ids=attachment_ids,
+        status=DecisionStatus.ANNOUNCED if announce else DecisionStatus.OPEN,
     )
-    session.add(decision)
+    if earlier is not None:  # the announced one becomes the request: one entry, from "later" to "now"
+        decision = earlier
+        for key, value in values.items():
+            setattr(decision, key, value)
+        decision.created_at = utcnow()
+    else:
+        decision = Decision(project_id=task.project_id, task_id=task.id, requested_by_agent_id=agent_id, **values)
+        session.add(decision)
     await session.commit()
     await _publish(session, decision, task)
     text = "\n\n".join([question, details, *(f"{o.label}: {o.description}" for o in options)])
@@ -127,7 +139,7 @@ async def answer(
 
 
 async def withdraw(session: AsyncSession, decision: Decision) -> Decision:
-    if decision.status != DecisionStatus.OPEN:
+    if decision.status not in (DecisionStatus.OPEN, DecisionStatus.ANNOUNCED):
         raise ServiceError("This decision is already closed", 409)
     decision.status = DecisionStatus.WITHDRAWN
     await session.commit()
