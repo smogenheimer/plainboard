@@ -115,7 +115,7 @@ async def project_of(session, ref: str | int) -> Project:  # noqa: ANN001
     assert user is not None
     mine = None if user.is_admin else set(await user_service.roles(session, user))
     text = str(ref).strip().lower()
-    for project in await session.scalars(select(Project).order_by(Project.id)):
+    for project in await session.scalars(select(Project).where(Project.system.is_(False)).order_by(Project.id)):
         if (mine is None or project.id in mine) and text in (str(project.id), project.slug.lower(), project.name.lower()):
             _project_of_call.set(project.id)
             await check(session, "GET", "/api/projects/{project_id}", project_id=project.id)

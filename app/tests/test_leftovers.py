@@ -44,9 +44,12 @@ def test_the_limit_pause_stops_leftovers_and_the_manager_reads_how_many(client, 
     record(client, Claude=0.99, Second=0.96)
     assert tick(client) == (1, 0)
     assert fake.strays == []
+    record(client, Second=0.2)  # a chat waits for room: the rest of the subscriptions is the supervisor's (#27)
+    assert tick(client) == (0, 1)
+    wait_for(lambda: idle(client, pid))
     chat(client, manager["id"], "SAY ok")
     wait_for(lambda: idle(client, pid))
-    assert "It stopped what members still had running in the background: Dev 2." in fake.specs[-1].prompt
+    assert any("It stopped what members still had running in the background: Dev 2." in spec.prompt for spec in fake.specs)
 
 
 def test_pausing_or_stopping_one_agent_stops_only_its_leftovers(client, project):

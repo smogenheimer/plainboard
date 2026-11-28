@@ -109,6 +109,7 @@ whole installation. Everyone finds their own account here; the rest is for admin
 | Secrets | Keys and tokens for the agents of all projects |
 | General | Time zone, the notice about newer versions |
 | Telegram | A bot for your phone: live status, your requests with buttons, alarms ([Connect Telegram](#connect-telegram)) |
+| Supervisor | PlainBoard's own assistant: answers about every project, proposes changes with buttons ([The supervisor](#the-supervisor)) |
 | Read access | Keys that can read everything and change nothing |
 
 **Project settings** (in the navigation; on a phone under *More*). For one project, for its owners.
@@ -588,8 +589,8 @@ it (see [On a server](#on-a-server)).
 A Telegram bot puts PlainBoard on your phone. One pinned message shows the status and is edited, not resent
 (edits do not ring): what keeps work from running, how full each subscription is, and per project what runs,
 what waits for you and what will be asked later. Its *Refresh* button updates it at once. Every request for you
-comes as a message of its own, with its current pictures and its options as buttons; reply to the message to
-answer in your own words. Alarms (a pause, a runner gone, a subscription signed out or used up, a switched-off
+comes as a message of its own, with its current pictures and its options as buttons. Anything you write to
+the bot goes to the [supervisor](#the-supervisor); a reply to a request goes to it together with that request. Alarms (a pause, a runner gone, a subscription signed out or used up, a switched-off
 manager with open tickets), landed tickets, red check runs, failed turns and standstills come as messages too.
 An answer in Telegram is the same as one in the browser, and a request answered in the browser says so in
 Telegram.
@@ -603,6 +604,30 @@ Telegram.
 
 PlainBoard asks Telegram for new messages itself (long polling), so nothing has to be reachable from outside.
 `/status` sends the status anew. Removing the token removes the link as well.
+
+### The supervisor
+
+The supervisor is PlainBoard's own assistant for the admin, in Telegram and under **PlainBoard settings →
+Supervisor** (one conversation for both). Ask it anything about the installation: "why is nothing running?",
+"what is waiting for me?", "what happened in Taxi Sim today?". It reads every project and answers from what is
+there.
+
+It never changes anything on its own. A change comes as a proposal with buttons, and only a press carries it
+out, the same way the browser would: a new ticket, a comment, an answer to a request, a message to a manager,
+pausing or resuming a project or everything. A plain question gets only an answer; something that sounds like
+work ("the login is broken on phones") gets a ticket proposal with the project, a title and a short
+description. **Change** asks what should be different and the supervisor proposes again; **No** drops it.
+
+A reply to a request message is about that request. "2" or "Neon Harbor" becomes a proposed answer you send
+with one press; "what's the difference?" gets an explanation and sends nothing.
+
+It works when nothing else does: "pause everything", a project's pause and the limit pause never hold it, it
+takes none of the projects' slots, and the last 5 % of every subscription is kept for it (from 95 % used, a
+subscription runs only the supervisor; a chat with a manager then says so). When no subscription has any room
+at all, it answers without a model with the plain status and what waits for you, and a reply to a request is
+then sent as the answer, as it always was. `/neu` (or *Start a new conversation* in the browser) starts
+afresh; a long conversation is summarized by itself. Its model is the installation's summary model unless
+you set another one there.
 
 ### The Mini App
 

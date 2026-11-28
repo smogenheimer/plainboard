@@ -622,7 +622,7 @@ function Notice({ error, onDismissError, byId }: { error: string; onDismissError
   }, [note]);
   const shownNote = note?.project_id === project.id ? note : null;
   if (error || shownNote) {
-    const failed = error || (shownNote?.error ? t("ideas.sortFailed", { error: shownNote.error }) : "");
+    const failed = error || shownNote?.text || (shownNote?.error ? t("ideas.sortFailed", { error: shownNote.error }) : "");
     return (
       <div role={failed ? "alert" : "status"} className="pointer-events-auto flex max-w-full items-center gap-2 rounded-sm bg-bg py-1 pr-1 pl-3 shadow-lg ring-1 ring-line-2">
         <span className={clsx("min-w-0", failed ? "text-you-fg" : "font-medium")}>{failed || t("ideas.notice.unchanged")}</span>

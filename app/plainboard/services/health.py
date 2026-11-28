@@ -105,7 +105,7 @@ async def check(session: AsyncSession, runners, user: User | None, project_ids: 
     if found := await everything(session):
         issues.append(found)
     seen = None if user is None else set(await user_service.roles(session, user))
-    query = select(Project).order_by(Project.name)
+    query = select(Project).where(Project.system.is_(False)).order_by(Project.name)
     if project_ids is not None:
         query = query.where(Project.id.in_(project_ids))
     for project in await session.scalars(query):

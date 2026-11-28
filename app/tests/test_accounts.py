@@ -89,10 +89,9 @@ def test_turns_go_to_the_subscription_with_room(client, project):
     paid = client.post("/api/accounts", json={"provider": "claude_code", "label": "Paid", "auth_mode": "api_key", "secret": "sk-paid"}).json()
     assert turn(client, pid, dev["id"]).claude_oauth_token == "tok-b"  # subscriptions come before API keys
     assert turn(client, pid, dev["id"], "LIMITS seven_day 1.0 3600").claude_oauth_token == "tok-b"
-    assert turn(client, pid, dev["id"]).claude_oauth_token == "tok-a"  # the rest of the first one comes before API keys
-    assert turn(client, pid, dev["id"], "LIMITS seven_day 1.0 3600").claude_oauth_token == "tok-a"  # and stays
+    # The first one has 3 % left: that rest is the supervisor's (#27), so the project goes on with the API key.
     creds = turn(client, pid, dev["id"])
-    assert (creds.claude_auth_mode, creds.anthropic_api_key) == ("api_key", "sk-paid")  # every subscription is used up
+    assert (creds.claude_auth_mode, creds.anthropic_api_key) == ("api_key", "sk-paid")
 
     client.patch(f"/api/accounts/{second['id']}", json={"enabled": True})
     client.patch(f"/api/agents/{dev['id']}", json={"account_id": paid["id"]})
@@ -798,3 +797,32 @@ def test_only_an_overloaded_provider_counts_as_overload():
     assert _overloaded('API Error: 529 {"type":"error","error":{"type":"overloaded_error"}}')
     assert _overloaded("503 Service Unavailable") and _overloaded("The model is overloaded, try again later")
     assert not _overloaded("Traceback, line 5291: KeyError") and not _overloaded("You've hit your limit") and not _overloaded(None)
+
+
+async def test_limit_wait_uses_one_snapshot_and_ignores_a_reset_that_has_passed(monkeypatch):
+    import time
+
+    from plainboard.models import Account, Agent
+    from plainboard.services import accounts as service
+
+    account = Account(key="subscription", label="Test plan", auth_mode="runner_login")
+    agent = Agent(provider="claude_code", model="claude-sonnet")
+    reset = int(time.time()) + 120
+    snapshots = []
+
+    async def candidates(*args):
+        return [account]
+
+    async def windows(_session):
+        return {account.key: snapshots.pop(0)}
+
+    monkeypatch.setattr(service, "_candidates", candidates)
+    monkeypatch.setattr(service.limits_service, "windows", windows)
+    full = LimitWindow(name="five_hour", utilization=0.97, resets_at=reset)
+    room = full.model_copy(update={"utilization": 0.5})
+    expired = full.model_copy(update={"resets_at": reset - 240})
+    snapshots.extend([[full], [room], [expired]])
+
+    assert await service.limit_wait(None, agent) == {"account": "Test plan", "window": "five_hour", "until": reset}
+    assert await service.limit_wait(None, agent) is None
+    assert await service.limit_wait(None, agent) is None

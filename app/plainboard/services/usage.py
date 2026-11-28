@@ -231,7 +231,7 @@ async def _ask(client, measure: bool) -> MachineUsage | None:
 async def overview(session: AsyncSession, runs, measure: bool = False) -> UsageOut:
     """``runs``: the app's ``RunManager``; every runner a project uses is asked, at once."""
     hub = runs.runners
-    projects = list((await session.scalars(select(Project).order_by(Project.name))).all())
+    projects = list((await session.scalars(select(Project).where(Project.system.is_(False)).order_by(Project.name))).all())
     agents = list((await session.scalars(select(Agent).order_by(Agent.is_manager.desc(), Agent.name))).all())
     settings = await settings_service.get_all(session)
     uploads = {pid: int(size or 0) for pid, size in (await session.execute(select(Attachment.project_id, func.sum(Attachment.size)).group_by(Attachment.project_id))).all()}

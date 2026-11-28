@@ -1743,6 +1743,7 @@ class IdeaChangeOut(ORM):
     created_at: UTCDateTime
     undone_at: UTCDateTime | None
     ideas: list[IdeaOut] = Field(default_factory=list)  # the ideas it touched, as they are now (with an answer only)
+    error: str = ""  # an answer the model could not work in (added as written): why (with an answer only)
 
 
 class IdeaModelBlocked(BaseModel):
@@ -2218,3 +2219,56 @@ class DocApiKeyOut(BaseModel):
 
 class DocApiKeyCreated(DocApiKeyOut):
     key: str  # shown this once
+
+
+# --- the supervisor (#27-#29) ---------------------------------------------------------------------
+
+
+class ProposalOut(ORM):
+    id: int
+    kind: str  # ticket | comment | answer | message | pause | resume
+    project_id: int | None
+    run_id: int | None
+    summary: str
+    status: str  # open | done | declined | failed
+    result: str
+    created_at: UTCDateTime
+    decided_at: UTCDateTime | None
+
+
+class SupervisorOut(BaseModel):
+    agent_id: int
+    project_id: int
+    provider: str
+    model: str
+    effort: str | None
+    account_id: int | None
+    instructions: str
+
+
+class SupervisorUpdate(BaseModel):
+    provider: str | None = None
+    model: str | None = Field(default=None, min_length=1, max_length=100)
+    effort: str | None = None  # "" clears it
+    account_id: int | None = None
+    clear_account: bool = False
+    instructions: str | None = Field(default=None, max_length=4000)
+
+
+class SupervisorMessageIn(BaseModel):
+    text: str = Field(min_length=1, max_length=8000)
+
+
+class SupervisorSent(BaseModel):
+    run_id: int | None = None  # the queued turn; None: answered at once without a model
+    plain: str = ""
+
+
+class ProposalDecision(BaseModel):
+    action: Literal["yes", "no", "change"]
+    text: str = Field(default="", max_length=4000)
+
+
+class ProposalDecided(BaseModel):
+    proposal: ProposalOut
+    sent: SupervisorSent | None = None

@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import html
 import json
+import re
 import secrets
 from urllib.parse import parse_qsl
 from datetime import UTC, datetime, timedelta
@@ -188,7 +189,7 @@ async def app_user(session: AsyncSession, init_data: str) -> User:
     if datetime.now(UTC) - signed > timedelta(hours=INIT_DATA_HOURS) or tg_user.get("id") != linked["tg_user_id"]:
         raise ServiceError("Not signed in", 401)
     user = await session.get(User, linked["user_id"])
-    if user is None or not user.is_admin:
+    if user is None or not user.is_admin or not user.enabled:
         raise ServiceError("Not signed in", 401)
     return user
 
@@ -275,7 +276,7 @@ async def status_body(session: AsyncSession, runners) -> str:
 
 
 async def per_project(session: AsyncSession) -> list[tuple[str, int, int, int]]:
-    projects = list(await session.scalars(select(Project).order_by(Project.name)))
+    projects = list(await session.scalars(select(Project).where(Project.system.is_(False)).order_by(Project.name)))
     running = dict((await session.execute(select(Run.project_id, func.count()).where(Run.status == RunStatus.RUNNING).group_by(Run.project_id))).all())
     asked: dict[int, int] = {}
     later: dict[int, int] = {}
@@ -304,7 +305,7 @@ async def request_message(session: AsyncSession, decision: Decision) -> tuple[st
             lines.append(f"{i}. <b>{esc(option['label'])}</b>: {esc(cut(option['description'], 300))}")
     if link_ := await web_link(session, decision.project_id, decision.task_id):
         lines += ["", link_]
-    lines += ["", "<i>Reply to this message to answer in your own words.</i>" if decision.kind != DecisionKind.ACTION else "<i>Press Done when it is done; a reply adds a note.</i>"]
+    lines += ["", "<i>Reply to this message to answer or to ask about it.</i>" if decision.kind != DecisionKind.ACTION else "<i>Press Done when it is done; a reply adds a note.</i>"]
     if decision.kind == DecisionKind.ACTION:
         keyboard = {"inline_keyboard": [[{"text": "Done", "callback_data": f"a:{decision.id}:-1"}]]}
     elif decision.options:
@@ -335,3 +336,62 @@ def photo_file(attachment: Attachment) -> tuple[str, bytes, str] | None:
         return attachment.filename, path.read_bytes(), attachment.content_type
     except OSError:
         return None
+
+
+# --- the supervisor's chat (#29) ------------------------------------------------------------------
+
+_CODE = re.compile(r"```[^\n]*\n(.*?)```", re.S)
+_INLINE = re.compile(r"`([^`\n]+)`")
+_BOLD = re.compile(r"\*\*(.+?)\*\*", re.S)
+_HEADING = re.compile(r"^#{1,6} +(.+)$", re.M)
+_LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)")
+PROPOSAL_YES = {"ticket": "Create", "comment": "Comment", "answer": "Send", "message": "Send", "pause": "Pause", "resume": "Resume"}
+
+
+def md(text: str) -> str:
+    """The supervisor's Markdown as the little HTML Telegram shows: bold, code, links. The rest stays text."""
+    blocks: list[str] = []
+
+    def keep(html_: str) -> str:
+        blocks.append(html_)
+        return f"\x00{len(blocks) - 1}\x00"
+
+    text = _CODE.sub(lambda m: keep(f"<pre>{esc(m.group(1).rstrip())}</pre>"), text or "")
+    text = _INLINE.sub(lambda m: keep(f"<code>{esc(m.group(1))}</code>"), text)
+    text = esc(text)
+    text = _LINK.sub(lambda m: f'<a href="{m.group(2)}">{m.group(1)}</a>', text)
+    text = _HEADING.sub(r"<b>\1</b>", text)
+    text = _BOLD.sub(r"<b>\1</b>", text)
+    return re.sub(r"\x00(\d+)\x00", lambda m: blocks[int(m.group(1))], text)
+
+
+def pieces(text: str, limit: int = TEXT_LIMIT - 200) -> list[str]:
+    """A long answer as several messages, cut between paragraphs where it can."""
+    out: list[str] = []
+    while len(text) > limit:
+        at = text.rfind("\n\n", 0, limit)
+        at = at if at > limit // 2 else text.rfind("\n", 0, limit)
+        at = at if at > 0 else limit
+        out.append(text[:at])
+        text = text[at:].lstrip("\n")
+    return [*out, text] if text.strip() else out
+
+
+def proposal_message(proposal) -> tuple[str, dict | None]:
+    """A proposal of the supervisor with its buttons; a decided one says what became of it, without buttons."""
+    head, _, rest = (proposal.summary or "").partition("\n")
+    room = 2500
+    while True:  # cut the source, never the HTML: escaping can make it longer
+        text = f"💡 <b>{esc(cut(head, 300))}</b>" + (f"\n{esc(cut(rest, room))}" if rest else "")
+        if len(text) <= TEXT_LIMIT - 300 or room < 100:
+            break
+        room //= 2
+    if proposal.status == "open":
+        row = [
+            {"text": PROPOSAL_YES.get(proposal.kind, "Yes"), "callback_data": f"p:{proposal.id}:y"},
+            {"text": "Change", "callback_data": f"p:{proposal.id}:c"},
+            {"text": "No", "callback_data": f"p:{proposal.id}:n"},
+        ]
+        return text, {"inline_keyboard": [row]}
+    mark = {"done": "✅", "failed": "❌"}.get(proposal.status, "✖️")
+    return f"{text}\n\n{mark} <i>{esc(proposal.result or proposal.status)}</i>", None

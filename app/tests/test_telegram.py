@@ -121,7 +121,8 @@ def test_a_request_is_pushed_once_with_buttons_and_answered_from_telegram(client
     assert "✅ <b>Blue</b>" in fake.sent("editMessageText")[-1]["text"]
 
 
-def test_a_reply_answers_in_words_and_an_answer_in_the_web_closes_the_message(client, project):
+def test_a_reply_goes_to_the_supervisor_which_proposes_the_answer(client, project):
+    """A reply to a request is about that request (#29): the supervisor proposes the answer, a press sends it."""
     fake, watcher = link(client)
     pid = project["id"]
     first = ask(client, pid, question="Name for the city?")
@@ -130,13 +131,100 @@ def test_a_reply_answers_in_words_and_an_answer_in_the_web_closes_the_message(cl
     by_question = {p["text"].split("<b>")[2].split("</b>")[0]: i for i, p in enumerate(fake.sent()) if "Reply to this message" in p["text"]}
     assert set(by_question) == {"Name for the city?", "Launch date?"}
     state = client.portal.call(_state)
-    client.portal.call(watcher.handle, message("Neon Harbor", reply_to=state["open"][str(first)]))
+    reply = "Neon Harbor\nSAY I propose that as your answer.\nTOOL propose_answer " + json.dumps({"id": first, "text": "Neon Harbor"})
+    client.portal.call(watcher.handle, message(reply, reply_to=state["open"][str(first)]))
+    proposal = _proposal_sent(client, fake)
+    assert f"About request R{first}" in client.app_ref.state.runner.specs[-1].prompt
+    assert _decision(client, first)["status"] == "open"  # nothing sent yet
+    assert [b["text"] for b in proposal["reply_markup"]["inline_keyboard"][0]] == ["Send", "Change", "No"]
+    assert any("I propose that as your answer" in p["text"] for p in fake.sent())
+
+    data = proposal["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    client.portal.call(watcher.handle, {"update_id": 3, "callback_query": {"id": "q1", "from": ADMIN_TG, "data": data}})
+    assert (_decision(client, first)["status"], _decision(client, first)["answer_text"]) == ("answered", "Neon Harbor")
     assert client.post(f"/api/decisions/{second}/answer", json={"text": "Friday"}).status_code == 200
     client.portal.call(watcher.tick)
     edits = [p["text"] for p in fake.sent("editMessageText")]
-    assert any("✅ <b>Neon Harbor</b>" in t for t in edits)
+    assert any("✅ <i>Answered" in t for t in edits)  # the proposal lost its buttons
+    assert any("Neon Harbor" in t and "answered in PlainBoard" in t for t in edits)
     assert any("Friday" in t and "answered in PlainBoard" in t for t in edits)
-    assert client.portal.call(_state)["open"] == {}
+    assert client.portal.call(_state)["open"] == {} and client.portal.call(_state)["props"] == {}
+
+
+def test_a_message_asks_the_supervisor_and_a_proposal_can_be_changed_or_dropped(client, project):
+    fake, watcher = link(client)
+    client.portal.call(watcher.handle, message("why is nothing running?\nSAY **Nothing** is paused, see `overview`."))
+    _wait(client, lambda: any("<b>Nothing</b> is paused, see <code>overview</code>." in p["text"] for p in fake.sent()))
+    assert fake.sent("sendChatAction")
+
+    client.portal.call(watcher.handle, message("we need dark mode\nTOOL propose_ticket " + json.dumps({"project": "Demo Project", "title": "Dark mode"})))
+    proposal = _proposal_sent(client, fake)
+    change = proposal["reply_markup"]["inline_keyboard"][0][1]["callback_data"]
+    client.portal.call(watcher.handle, {"update_id": 4, "callback_query": {"id": "q2", "from": ADMIN_TG, "data": change}})
+    prompt = fake.sent()[-1]
+    assert prompt["reply_markup"]["force_reply"] and "What should change" in prompt["text"]
+    prompt_id = fake.next_id
+    before = len(client.app_ref.state.runner.specs)
+    client.portal.call(watcher.handle, message("priority high\nTOOL propose_ticket " + json.dumps({"project": "Demo Project", "title": "Dark mode", "priority": "high"}), reply_to=prompt_id))
+    _wait(client, lambda: len(client.app_ref.state.runner.specs) == before + 1)
+    assert "Change P" in client.app_ref.state.runner.specs[-1].prompt and "priority high" in client.app_ref.state.runner.specs[-1].prompt
+    assert any("Replaced by a changed proposal" in p["text"] for p in fake.sent("editMessageText"))
+    second = _proposal_sent(client, fake, nth=2)
+    no = second["reply_markup"]["inline_keyboard"][0][2]["callback_data"]
+    client.portal.call(watcher.handle, {"update_id": 5, "callback_query": {"id": "q3", "from": ADMIN_TG, "data": no}})
+    assert client.get(f"/api/projects/{project['id']}/tasks").json() == []  # never created
+    assert [p["status"] for p in client.get("/api/supervisor/proposals").json()] == ["declined", "declined"]
+
+    client.portal.call(watcher.handle, message("/neu"))
+    assert "New conversation" in fake.sent()[-1]["text"]
+
+
+def test_without_a_model_a_reply_answers_the_request_directly(client, project, monkeypatch):
+    import time
+
+    from plainboard.services import accounts
+
+    fake, watcher = link(client)
+    first = ask(client, project["id"], question="Name for the city?")
+    client.portal.call(watcher.tick)
+    state = client.portal.call(_state)
+
+    async def used_up(session, agent, where=None):
+        return int(time.time()) + 3600
+
+    monkeypatch.setattr(accounts, "used_up_until", used_up)
+    client.portal.call(watcher.handle, message("Neon Harbor", reply_to=state["open"][str(first)]))
+    assert _decision(client, first)["answer_text"] == "Neon Harbor"
+    assert "no model right now" in fake.sent()[-1]["text"]
+    client.portal.call(watcher.handle, message("what is going on?"))
+    assert "plain status" in fake.sent()[-1]["text"]
+
+
+def _wait(client, predicate, timeout: float = 10.0):
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.05)
+    raise AssertionError("condition not met in time")
+
+
+def _proposal_sent(client, fake, nth: int = 1) -> dict:
+    def found() -> list[dict]:
+        return [p for p in fake.sent() if p.get("reply_markup") and str(p["reply_markup"].get("inline_keyboard", [[{}]])[0][0].get("callback_data", "")).startswith("p:")]
+
+    _wait(client, lambda: len(found()) >= nth)
+    return found()[nth - 1]
+
+
+def _decision(client, decision_id: int) -> dict:
+    for task in client.get("/api/projects").json() and [t for p in client.get("/api/projects").json() for t in client.get(f"/api/projects/{p['id']}/tasks").json()]:
+        for decision in client.get(f"/api/tasks/{task['id']}").json()["decisions"]:
+            if decision["id"] == decision_id:
+                return decision
+    raise AssertionError("no such decision")
 
 
 async def _state():
