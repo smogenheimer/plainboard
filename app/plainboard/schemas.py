@@ -824,6 +824,7 @@ class StatsPeriod(BaseModel):
     assignments_done: int = 0
     repairs: int = 0
     cost_usd: float = 0.0
+    manager_turns: int = 0  # divided by branches_landed: how many manager turns one landed branch took (#32)
 
 
 class FlowFinding(BaseModel):
