@@ -51,7 +51,7 @@ from plainboard_protocol import Credentials, PromotePushSpec, PullRequestCheck, 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ..models import ACTIVE_RUN_STATUSES, Agent, agent_repositories, Assignment, AssignmentStatus, Landing, LandingStatus, Project, Promotion, PromotionStatus, Repository, Run, Task, Train, TrainStatus, utcnow
+from ..models import ACTIVE_RUN_STATUSES, Agent, agent_repositories, Assignment, AssignmentStatus, Attachment, Decision, DecisionKind, DecisionStatus, Landing, LandingStatus, Project, Promotion, PromotionStatus, Repository, Run, Task, Train, TrainStatus, utcnow
 from ..services import agents as agent_service
 from ..services import board as board_service
 from ..services import flow_check as flow_check_service
@@ -303,13 +303,16 @@ class LandingWatcher:
             return True
         if state.running:
             return False
-        self._finished(train, now)
+        if train.finished_at is None:  # a train that waits for its review is looked at again (#31)
+            self._finished(train, now)
         if state.exit_code != 0:
             evidence = f"Check command: {r.repo.check_command.strip()}\nIt ended with exit code {state.exit_code}. Last output:\n{r.redact(state.tail)}\nFull log: {state.log_path}"  # type: ignore[operator]
             await self._failed(s, r, train, members, f"the check command ended with exit code {state.exit_code}", evidence, ["check command"])
             return True
         if await self._held_back(s, r, train, members):
             return True
+        if (review := await self._review(s, r, train, members)) != "land":
+            return review == "over"
         spec = TrainLandSpec(credentials=r.credentials, key=r.key, remote=r.remote, base=train.base, head_sha=train.head_sha, delete_branches={m.branch: m.head_sha for m in members})
         landed = await self._runs.runners.of(r.repo.project_id).land_train(spec)
         if landed.ok:
@@ -339,7 +342,8 @@ class LandingWatcher:
         result = checks_result(state, (now - train.created_at).total_seconds())
         if result == "pending" or (result == "passed" and state.mergeable == "unknown"):
             return False  # checks still running, or GitHub has not worked out yet whether it can be merged
-        self._finished(train, now)
+        if train.finished_at is None:  # a train that waits for its review is looked at again (#31)
+            self._finished(train, now)
         if result == "failed":
             await self._runs.runners.of(r.repo.project_id).close_pull_request(r.credentials, r.slug, train.number)
             failed = [c for c in state.checks if c.state == "fail"]
@@ -351,6 +355,10 @@ class LandingWatcher:
             await self._runs.runners.of(r.repo.project_id).close_pull_request(r.credentials, r.slug, train.number)
             await self._held_back(s, r, train, members)
             return True
+        if (review := await self._review(s, r, train, members)) != "land":
+            if review == "over":
+                await self._runs.runners.of(r.repo.project_id).close_pull_request(r.credentials, r.slug, train.number)
+            return review == "over"
         # Branches handed over that are not on this train may build on one of its branches: after a squash they are moved onto it.
         others = select(Landing.branch).where(Landing.repository_id == r.repo.id, Landing.status.in_([LandingStatus.WAITING, LandingStatus.BACK]), Landing.branch != "")
         restack = list(await s.scalars(others))
@@ -375,6 +383,65 @@ class LandingWatcher:
         )
         return False
 
+    async def _review(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing]) -> str:
+        """The review gate (#31, ``Repository.review_gate``): a train that passed asks the user before it lands.
+        "land": no gate, or approved. "wait": the review is open (the train keeps its place; what gets ready
+        meanwhile goes on the next one). "over": sent back (the branches go to their authors) or withdrawn."""
+        if not r.repo.review_gate or r.repo.land_first or train.direct:
+            return "land"
+        decision = await s.get(Decision, train.review_decision_id) if train.review_decision_id else None
+        if decision is None:
+            tickets = [t for m in members if (t := await self._ticket(s, m)) is not None]
+            if not tickets:
+                return "land"  # nothing to ask on: a request belongs to a ticket
+            first = tickets[0]
+            took = timing_service.duration(train.check_seconds)
+            lines = [f"Passed its checks ({took}){': ' + train.url if train.url else ''}. Branches:"]
+            lines += [f"- {m.branch}" + (f" (#{t.number} {t.title})" if (t := await self._ticket(s, m)) else "") for m in members]
+            replaced = set(await s.scalars(select(Attachment.replaces_id).where(Attachment.task_id == first.id, Attachment.replaces_id.is_not(None))))
+            current = [a.id for a in await s.scalars(select(Attachment).where(Attachment.task_id == first.id, Attachment.purged_at.is_(None)).order_by(Attachment.id))
+                       if a.id not in replaced and a.content_type.startswith("image/")][-6:]  # fmt: skip
+            from ..schemas import DecisionOption
+            from ..services import decisions as decision_service
+
+            asked = await decision_service.create(
+                s, first, f"Land {len(members)} branch{'es' if len(members) != 1 else ''} on {train.base} in {r.repo.name}?", kind=DecisionKind.REVIEW,
+                details="\n".join(lines), options=[DecisionOption(label="Land it"), DecisionOption(label="Send back", description="Its authors get your note and work on it again")],
+                attachment_ids=current,
+            )  # fmt: skip
+            train.review_decision_id = asked.id
+            await s.commit()
+            await flow_log.record(s, r.project.id, "train.review_asked", train_id=train.id, task_id=first.id, branches=[m.branch for m in members])
+            return "wait"
+        if decision.status == DecisionStatus.OPEN:
+            return "wait"
+        if decision.status == DecisionStatus.ANSWERED and decision.answer_option == 0:
+            return "land"
+        note = decision.answer_text.strip() or "no note"
+        train.status = TrainStatus.ABORTED
+        await s.commit()
+        await flow_log.record(s, r.project.id, "train.sent_back", train_id=train.id, branches=[m.branch for m in members], note=truncate(note, 500))
+        for member in members:
+            if decision.status == DecisionStatus.WITHDRAWN:
+                member.status, member.train_id = LandingStatus.WAITING, None
+                await s.commit()
+                continue
+            await self._back(
+                s, r, member, f"was sent back by the user in review ({truncate(note, 200)})", f"Rework branch {member.branch}",
+                f"The user reviewed branch {member.branch} before it landed and sent it back: {note}\nChange it accordingly, then hand it over again with merge_when_green.",
+                counts=False,
+            )  # fmt: skip
+        return "over"
+
+    @staticmethod
+    async def _drop_review(s: AsyncSession, train: Train) -> None:
+        """A train given up while its review is open: the request goes, the next train asks anew."""
+        decision = await s.get(Decision, train.review_decision_id) if train.review_decision_id else None
+        if decision is not None and decision.status == DecisionStatus.OPEN:
+            from ..services import decisions as decision_service
+
+            await decision_service.withdraw(s, decision)
+
     @staticmethod
     def _finished(train: Train, now: datetime) -> None:
         train.finished_at = now
@@ -383,6 +450,7 @@ class LandingWatcher:
 
     async def _abort(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing], now: datetime) -> None:
         """Give a train up without a result: its branches go on the next one."""
+        await self._drop_review(s, train)
         train.status, train.finished_at = TrainStatus.ABORTED, train.finished_at or now
         for member in members:
             member.status, member.train_id = LandingStatus.WAITING, None
@@ -492,6 +560,7 @@ class LandingWatcher:
         held = [m for m in members if m.hold]
         if not held:
             return False
+        await self._drop_review(s, train)
         train.status = TrainStatus.ABORTED
         for member in members:
             member.status, member.train_id = LandingStatus.WAITING, None
