@@ -616,6 +616,13 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
     files = dict((await session.execute(select(Attachment.task_id, func.count()).where(Attachment.task_id.in_(ids)).group_by(Attachment.task_id))).all())
     decisions: dict[int, int] = {}
     announced: dict[int, int] = {}
+    kinds: dict[int, list[str]] = {}
+    for task_id, kind in (
+        await session.execute(
+            select(Decision.task_id, Decision.kind).where(Decision.task_id.in_(ids), Decision.status == DecisionStatus.OPEN).group_by(Decision.task_id, Decision.kind).order_by(Decision.kind)
+        )
+    ).all():
+        kinds.setdefault(task_id, []).append(str(kind))
     for task_id, status, count in (
         await session.execute(
             select(Decision.task_id, Decision.status, func.count())
@@ -657,6 +664,7 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
         item.active_agent_ids = sorted(active.get(task.id, set()))
         item.manager_active = task.id in manager_busy
         item.open_decisions = decisions.get(task.id, 0)
+        item.open_kinds = kinds.get(task.id, [])
         item.announced_requests = announced.get(task.id, 0)
         item.waiting_on, item.waiting_reason = waiting_on(item, pauses.get(task.project_id))
         out.append(item)
@@ -682,11 +690,13 @@ async def _pauses(session: AsyncSession, project_ids: set[int]) -> dict[int, str
 def waiting_on(task: TaskOut, pause: str | None) -> tuple[str | None, str]:
     """Who the ticket waits on (#19), derived and never stored: you (an open request), an agent (one works on
     it), check (its branch is checked), landing (its branch waits, is repaired or held), paused (which pause), or
-    nothing. A request comes first: it waits on the user whatever else happens."""
-    if task.archived_at is not None or task.status not in WAITING_STATUSES:
+    nothing. A request comes first: it waits on the user whatever else happens, in every status but done."""
+    if task.archived_at is not None:
         return None, ""
-    if task.open_decisions or task.user_action:
+    if (task.open_decisions or task.user_action) and task.status != TaskStatus.DONE:
         return "you", ""
+    if task.status not in WAITING_STATUSES:
+        return None, ""
     if task.active_agent_ids or task.manager_active:
         return "agent", ""
     if pause:

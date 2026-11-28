@@ -20,6 +20,8 @@ def test_a_request_comes_first_then_work_then_a_pause_then_the_landing():
     assert waiting_on(ticket(), None) == (None, "")
     assert waiting_on(ticket(status="done", open_decisions=1), None) == (None, "")
     assert waiting_on(ticket(status="backlog"), "project_paused") == (None, "")
+    assert waiting_on(ticket(status="backlog", open_decisions=1), None) == ("you", "")
+    assert waiting_on(ticket(status="backlog", user_action="Test on a phone"), None) == ("you", "")
 
 
 def test_the_board_says_a_ticket_waits_on_a_pause_and_on_the_user(client, project):

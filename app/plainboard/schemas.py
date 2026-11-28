@@ -785,6 +785,7 @@ class TaskOut(ORM):
     active_agent_ids: list[int] = Field(default_factory=list)  # agents with open assignments
     manager_active: bool = False
     open_decisions: int = 0
+    open_kinds: list[str] = Field(default_factory=list)  # kinds of its open requests (decision, review, action), each once
     announced_requests: int = 0  # said ahead of time, not the user's turn yet (#18)
     # Work is finished and only waits to land (no open assignment): its branch waits for a train, is checked, or is repaired.
     landing: Literal["waiting", "checking", "repairing", "held"] | None = None

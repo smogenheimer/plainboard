@@ -213,6 +213,8 @@ export interface Task {
   active_agent_ids: number[];
   manager_active: boolean;
   open_decisions: number;
+  /** Kinds of its open requests, each once (the action among them is user_action). */
+  open_kinds?: ("decision" | "review" | "action")[];
   /** Work is finished and only waits to land: its branch waits for a train, is checked, or is repaired. */
   landing: "waiting" | "checking" | "repairing" | "held" | null;
   /** Who it waits on (#19), derived on the server; with the pause or the landing phase as reason. */
