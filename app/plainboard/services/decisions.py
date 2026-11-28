@@ -54,6 +54,8 @@ async def create(
         known = set((await session.scalars(select(Attachment.id).where(Attachment.task_id == task.id, Attachment.id.in_(wanted)))).all())
         if missing := sorted(wanted - known):
             raise ServiceError(f"Attachments not on ticket #{task.number}: {', '.join(map(str, missing))}")
+        if old := await board_service.replaced_among(session, sorted(wanted)):  # the user decides on what is current (#21)
+            raise ServiceError("Replaced by a newer version: " + ", ".join(f"{i} (current: {new})" for i, new in old.items()))
     decision = Decision(
         project_id=task.project_id,
         task_id=task.id,

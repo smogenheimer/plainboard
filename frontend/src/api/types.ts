@@ -267,6 +267,10 @@ export interface Attachment {
   created_at: string;
   purged_at?: string | null;
   purged_after_days?: number | null;
+  /** Versions on a ticket (#21): the earlier one it replaces, its number in the chain, the one that replaced it. */
+  replaces_id?: number | null;
+  version?: number;
+  replaced_by?: number | null;
 }
 
 export interface RetentionPreview {
