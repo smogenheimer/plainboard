@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { Lightbulb } from "lucide-react";
 import { useIdeaQuestions, useTasks } from "../../api/queries";
 import { useDismiss, useInView } from "../../lib/hooks";
-import { requestLine } from "../../lib/requests";
+import { RequestLine } from "./TaskCard";
 import { useShell } from "../layout/shell-context";
 
 /** The one vermilion element of a screen: how many tickets and questions about ideas wait for the user,
@@ -56,7 +56,7 @@ export function ForYou({ variant = "plate" }: { variant?: "plate" | "side" | "ra
               <span className="text-fg-3">#{task.number}</span>
               <span className="min-w-0 flex-1">
                 <span className="block truncate font-medium">{task.title}</span>
-                <span className="line-clamp-2 text-fg-2">{requestLine(task, t)}</span>
+                <RequestLine task={task} className="line-clamp-2 text-fg-2" />
               </span>
             </button>
           ))}

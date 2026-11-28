@@ -7,7 +7,7 @@ import { AgentSquare } from "../../components/ui";
 import { timeAgo } from "../../lib/format";
 import { useSince } from "../../lib/time";
 import { limitWaitText, waitOf } from "../../lib/limitWait";
-import { requestLine } from "../../lib/requests";
+import { RequestLine } from "../board/TaskCard";
 import { useShell } from "../layout/shell-context";
 import { LimitsList } from "./LimitsRing";
 
@@ -45,7 +45,7 @@ export function ChatAside({ agent }: { agent: Agent }) {
                 <span className="mr-1.5 font-normal text-fg-3">#{task.number}</span>
                 {task.title}
               </span>
-              <span className="line-clamp-3 text-fg-2">{requestLine(task, t)}</span>
+              <RequestLine task={task} className="line-clamp-3 text-fg-2" />
             </span>
           </button>
         ))}

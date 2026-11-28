@@ -6,7 +6,7 @@ import { memo, type CSSProperties, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { Priority, Task } from "../../api/types";
 import { AgentSquare } from "../../components/ui";
-import { questionKinds } from "../../lib/requests";
+import { questionKinds, requestLine } from "../../lib/requests";
 import { useSince } from "../../lib/time";
 import { useRunningRuns } from "../layout/RunningNow";
 import { useShell } from "../layout/shell-context";
@@ -153,4 +153,16 @@ export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: 
 /** Reversed vermilion plate that names what waits for the user. */
 export function ForYouPlate({ children }: { children: ReactNode }) {
   return <b data-part="you-plate" className="caps mr-1.5 inline-block rounded-sm bg-you px-1.5 font-extrabold whitespace-nowrap text-on-you">{children}</b>;
+}
+
+/** A ticket's waiting request in a "for you" list: the kind as a plate (as on the card) and, for an action, its text. */
+export function RequestLine({ task, className }: { task: Task; className?: string }) {
+  const { t } = useTranslation();
+  const { label, text } = requestLine(task, t);
+  return (
+    <span className={className}>
+      <ForYouPlate>{label}</ForYouPlate>
+      {text}
+    </span>
+  );
 }
