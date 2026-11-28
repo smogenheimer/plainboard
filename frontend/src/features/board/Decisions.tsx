@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
-import { Check, CircleCheck, CircleSlash, Eye, FileText, Hand, MessageCircle, UserRound } from "lucide-react";
+import { Check, CircleCheck, CircleSlash, Clock, Eye, FileText, Hand, MessageCircle, UserRound } from "lucide-react";
 import { memo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../../api/client";
@@ -144,6 +144,24 @@ function OpenDecision({ decision, attachments, onView }: { decision: Decision; a
   );
 }
 
+/** Said ahead of time (#18): what the agent will need later. Nothing to do yet, so no answer here. */
+function AnnouncedDecision({ decision }: { decision: Decision }) {
+  const { t } = useTranslation();
+  const { agentById } = useShell();
+  const by = agentById(decision.requested_by_agent_id);
+  return (
+    <div className="flex items-start gap-2 rounded-sm border border-dashed border-line px-3 py-2 text-fg-2">
+      <Clock className="mt-px size-3.5 shrink-0 text-fg-3" />
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="caps text-fg-3">{t("decision.announced")}</div>
+        <TicketText text={decision.question} />
+        {decision.details && <Markdown>{decision.details}</Markdown>}
+        <div className="text-fg-3">{by ? t("decision.announcedBy", { name: by.name }) : t("decision.announcedNote")}</div>
+      </div>
+    </div>
+  );
+}
+
 function ClosedDecision({ decision, attachments, onView }: { decision: Decision; attachments: Attachment[]; onView: (id: number) => void }) {
   const { t } = useTranslation();
   const { agentById } = useShell();
@@ -174,11 +192,15 @@ function ClosedDecision({ decision, attachments, onView }: { decision: Decision;
 export const Decisions = memo(function Decisions({ decisions, attachments, onView }: { decisions: Decision[]; attachments: Attachment[]; onView: (id: number) => void }) {
   if (!decisions.length) return null;
   const open = decisions.filter((d) => d.status === "open");
-  const closed = decisions.filter((d) => d.status !== "open");
+  const announced = decisions.filter((d) => d.status === "announced");
+  const closed = decisions.filter((d) => d.status === "answered" || d.status === "withdrawn");
   return (
     <section className="space-y-2">
       {open.map((d) => (
         <OpenDecision key={d.id} decision={d} attachments={attachments} onView={onView} />
+      ))}
+      {announced.map((d) => (
+        <AnnouncedDecision key={d.id} decision={d} />
       ))}
       {closed.map((d) => (
         <ClosedDecision key={d.id} decision={d} attachments={attachments} onView={onView} />

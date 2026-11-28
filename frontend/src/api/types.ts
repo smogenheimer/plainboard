@@ -217,6 +217,8 @@ export interface Task {
   /** Who it waits on (#19), derived on the server; with the pause or the landing phase as reason. */
   waiting_on?: "you" | "agent" | "check" | "landing" | "paused" | null;
   waiting_reason?: string;
+  /** Requests said ahead of time (#18): needed from the user later, not yet. */
+  announced_requests?: number;
 }
 
 export interface Comment {
@@ -317,7 +319,7 @@ export interface Decision {
   details: string;
   options: DecisionOption[];
   attachment_ids: number[];
-  status: "open" | "answered" | "withdrawn";
+  status: "open" | "answered" | "withdrawn" | "announced";
   answer_option: number | null;
   answer_text: string;
   answered_by: "user" | "agent" | null;

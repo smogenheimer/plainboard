@@ -620,7 +620,7 @@ def ticket_brief(
     for d in decisions:
         if d.status == DecisionStatus.OPEN and d.kind == "action":
             lines += ["", f"Waiting for the user to do: {d.question}"]
-    for_user ={i for d in decisions for i in [*d.attachment_ids, *(a for o in d.options for a in o["attachment_ids"])]}
+    for_user = {i for d in decisions if d.status == DecisionStatus.OPEN for i in [*d.attachment_ids, *(a for o in d.options for a in o["attachment_ids"])]}
     if attachments:
         newer = {a.replaces_id: a.id for a in attachments if a.replaces_id}  # versions (#21): an old one says what replaced it
 
@@ -635,6 +635,8 @@ def ticket_brief(
         for d in open_decisions:
             options = "; ".join(f"{i}. {o['label']}" for i, o in enumerate(d.options, 1))
             lines.append(f"- {'Review' if d.kind == 'review' else 'Decision'} {d.id}: {d.question}" + (f" ({options})" if options else ""))
+    if announced := [d for d in decisions if d.status == DecisionStatus.ANNOUNCED]:
+        lines += ["", "Announced to the user, not asked yet (request_decision announced_id):"] + [f"- {d.kind.capitalize()} {d.id}: {d.question}" for d in announced]
     if comments:
         older = (comment_total or 0) - len(comments)
         more = f" (last {len(comments)} of {comment_total}; {older} older: get_comments)" if older > 0 else ""

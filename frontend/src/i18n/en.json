@@ -309,6 +309,8 @@
     },
     "userAction": "For you",
     "paused": "Paused",
+    "announced_one": "{{count}} request for you later, nothing to do yet",
+    "announced_other": "{{count}} requests for you later, nothing to do yet",
     "waitingPaused": {
       "paused_everything": "Waits: everything is paused",
       "project_paused": "Waits: the project is paused",
@@ -456,7 +458,10 @@
     "sendAnswer": "Send answer",
     "askInChat": "Discuss with {{name}}",
     "recordedBy": "(recorded by {{name}})",
-    "withdrawn": "Withdrawn"
+    "withdrawn": "Withdrawn",
+    "announced": "Needed later",
+    "announcedBy": "{{name}} will ask this when it is due. Nothing to do yet.",
+    "announcedNote": "This will be asked when it is due. Nothing to do yet."
   },
   "lightbox": {
     "position": "{{current}} of {{total}}",
