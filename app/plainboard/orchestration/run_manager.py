@@ -267,6 +267,8 @@ class RunManager:
         self._chat_locks: dict[int, asyncio.Lock] = {}
         self._wake = asyncio.Event()
         self._limit_timer: asyncio.TimerHandle | None = None  # wakes the dispatcher when a used-up subscription is free again
+        self._gather_timer: asyncio.TimerHandle | None = None  # ... when a manager's gathered wake-up may start (#32)
+        self._urgent: set[int] = set()  # managers whose queued wake-up starts at once: a person answered or wrote
         self._dispatcher: asyncio.Task[None] | None = None
         self.paused = False  # everything is paused (services/pause.py): nothing new starts
 
@@ -1033,8 +1035,13 @@ class RunManager:
         finally:
             self._remove_wait(caller.id, target.id)
 
-    async def request_wake(self, s: AsyncSession, agent_id: int) -> None:
-        """Queue one turn to process inbox updates, unless a queued run will consume them anyway."""
+    async def request_wake(self, s: AsyncSession, agent_id: int, *, urgent: bool = False) -> None:
+        """Queue one turn to process inbox updates, unless a queued run will consume them anyway. A manager's
+        wake-up gathers updates for ``wake_gather_seconds`` first (#32), so reports that come one after the
+        other share one turn; ``urgent`` (a person answered or wrote) starts it at once."""
+        if urgent:
+            self._urgent.add(agent_id)
+            self._wake.set()
         if await s.scalar(select(Run.id).where(Run.agent_id == agent_id, Run.status == RunStatus.QUEUED)):
             return
         agent = await s.get(Agent, agent_id)
@@ -1610,6 +1617,17 @@ class RunManager:
             occupied = set(await s.scalars(select(Assignment.agent_id).where(Assignment.status == AssignmentStatus.RUNNING))) if queued else set()
             repairs = Assignment.landing_id.is_not(None) | Assignment.train_id.is_not(None)
             fixes = set(await s.scalars(select(Assignment.id).where(Assignment.status == AssignmentStatus.QUEUED, repairs))) if queued else set()
+            # A manager's wake-up waits a moment for the updates that follow the first one (#32).
+            gather = float(await settings_service.get(s, "wake_gather_seconds") or 0) if any(r.trigger == RunTrigger.WAKE for r in queued) else 0.0
+            now = utcnow()
+
+            def gathering(run: Run) -> bool:
+                if not gather or run.trigger != RunTrigger.WAKE or run.agent_id not in managers or run.agent_id in self._urgent:
+                    return False
+                left = gather - (now - run.created_at).total_seconds()
+                if left > 0:
+                    self._wake_in(left)
+                return left > 0
 
             def order(run: Run) -> tuple[int, int]:
                 """Someone waiting for an answer goes first, then what the user wrote, then work that
@@ -1628,6 +1646,7 @@ class RunManager:
                 # A repair for landing does not wait for the agent's open assignment: that one may wait for
                 # exactly this landing, and the two would wait for each other for good.
                 if not (r.trigger == RunTrigger.ASSIGNMENT and r.agent_id in occupied and r.assignment_id not in fixes) and not (r.agent_id in paused and r.assignment_id and not r.stop_requested_at)
+                and not gathering(r)
                 # Everything is paused: only what wraps up still starts, and the answer a turn that wraps up waits for.
                 and not ((self.paused or r.project_id in resting) and not r.stop_requested_at and r.parent_run_id is None)
                 and not (r.project_id in limited and r.trigger != RunTrigger.CHAT and not r.stop_requested_at and r.parent_run_id is None)
@@ -1655,6 +1674,7 @@ class RunManager:
             if not unlimited and (in_use.get(project_id, 0) >= limits.get(project_id, 0) or (owner is not None and owner_use.get(owner, 0) >= owner_limits[owner])):
                 continue
             self._busy_agents.add(agent_id)
+            self._urgent.discard(agent_id)
             if unlimited:
                 self._unlimited.add(run_id)
             else:
@@ -1682,6 +1702,16 @@ class RunManager:
                 held.add(run.id)
                 self._wake_at(until)
         return held
+
+    def _wake_in(self, seconds: float) -> None:
+        """Look at the queue again in ``seconds`` (the earliest one asked for wins)."""
+        loop = asyncio.get_running_loop()
+        at = loop.time() + seconds + 0.05
+        if self._gather_timer and not self._gather_timer.cancelled() and loop.time() < self._gather_timer.when() <= at:
+            return
+        if self._gather_timer:
+            self._gather_timer.cancel()
+        self._gather_timer = loop.call_at(at, self._wake.set)
 
     def _wake_at(self, when: float) -> None:
         loop = asyncio.get_running_loop()
@@ -2257,7 +2287,7 @@ class RunManager:
             return
         recipient = decision.requested_by_agent_id or (await agent_service.get_manager(s, project.id)).id
         await inbox.push(s, recipient, f'{prompts.person(author)} decided on ticket #{task.number} ("{decision.question}"): {decision_service.answer_summary(decision)}')
-        await self._maybe_wake(s, project, recipient)
+        await self._maybe_wake(s, project, recipient, urgent=True)
 
     async def _restructure(self, s: AsyncSession, proposal: DocProposal, decision: Decision, task: Task) -> None:
         """A doc agent's proposal answered (#156): approved, it gets the restructuring as an assignment on its ticket;
@@ -2292,14 +2322,14 @@ class RunManager:
                 recipients.append(manager.id)
         for agent_id in recipients:
             await inbox.push(s, agent_id, text)
-            await self._maybe_wake(s, project, agent_id)
+            await self._maybe_wake(s, project, agent_id, urgent=comment.author_kind == "user")
 
     async def user_action_done(self, s: AsyncSession, task: Task, action: str, note: str, author: str | None = None) -> None:
         """Tell the manager that the user did what the ticket was waiting for."""
         project = await s.get(Project, task.project_id)
         manager = await agent_service.get_manager(s, task.project_id)
         await inbox.push(s, manager.id, f'{prompts.person(author)} finished "{action}" on ticket #{task.number}' + (f": {note.strip()}" if note.strip() else "."))
-        await self._maybe_wake(s, project, manager.id)
+        await self._maybe_wake(s, project, manager.id, urgent=True)
 
     # ------------------------------------------------------------------ background jobs
 
@@ -2389,9 +2419,9 @@ class RunManager:
             if project.auto_wake_manager and job.agent_id not in self._busy_agents:
                 await self._settle(s, job.agent_id)  # a turn already waiting may not be the one that continues the assignment
 
-    async def _maybe_wake(self, s: AsyncSession, project: Project, agent_id: int) -> None:
+    async def _maybe_wake(self, s: AsyncSession, project: Project, agent_id: int, *, urgent: bool = False) -> None:
         if project.auto_wake_manager:
-            await self.request_wake(s, agent_id)
+            await self.request_wake(s, agent_id, urgent=urgent)
 
     # ------------------------------------------------------------------ tools
 
