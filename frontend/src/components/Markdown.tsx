@@ -1,11 +1,11 @@
 import clsx from "clsx";
-import { memo, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { memo, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { useArchivedTasks, useTasks } from "../api/queries";
 import { AppWindow, Check, Copy } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { useShell } from "../features/layout/shell-context";
+import { ShellContext, type ShellApi } from "../features/layout/shell-context";
 import { browserAddress } from "../lib/preview";
 import { isVideoName, previewSrc } from "../lib/media";
 import { Lightbox } from "./Lightbox";
@@ -92,8 +92,16 @@ function markOpenMermaid() {
   };
 }
 
-function TicketLink({ number, children, className }: { number: number; children: ReactNode; className?: string }) {
-  const { project, openTask } = useShell();
+type TicketLinkProps = { number: number; children: ReactNode; className?: string };
+
+/** Outside a project (e.g. the Supervisor in PlainBoard settings) a number names no known ticket: plain text. */
+function TicketLink(props: TicketLinkProps) {
+  const shell = useContext(ShellContext);
+  return shell ? <ProjectTicketLink shell={shell} {...props} /> : <>{props.children}</>;
+}
+
+function ProjectTicketLink({ shell, number, children, className }: TicketLinkProps & { shell: ShellApi }) {
+  const { project, openTask } = shell;
   const board = useTasks(project.id);
   const onBoard = board.data?.find((t) => t.number === number);
   // Older tickets are archived: look there only when a number isn't on the board.
@@ -157,7 +165,8 @@ function ZoomableImage({ src, alt }: { src: string; alt: string }) {
  * at its real address (some pages only work there). */
 function PreviewLink({ address, children }: { address: string; children: ReactNode }) {
   const { t } = useTranslation();
-  const { openBrowser } = useShell();
+  const openBrowser = useContext(ShellContext)?.openBrowser;
+  if (!openBrowser) return <>{children}</>;
   return (
     <>
       {children}
