@@ -157,6 +157,66 @@ def test_an_assignment_turn_ended_for_a_question_stays_open_and_goes_on_after_th
     assert len(reports) == 1 and "done after" in reports[0] and "first the question" not in reports[0]
 
 
+async def test_cancelling_job_wait_during_ticket_publish_clears_it(monkeypatch):
+    from plainboard.orchestration.run_manager import RunManager
+    from plainboard.services import timing
+
+    monkeypatch.setattr(timing, "turn_job_waits", {})
+
+    runs = RunManager(None, FakeRunner(""))
+    publishing = asyncio.Event()
+
+    async def publish(run_id, job_wait=None):
+        if job_wait is None:
+            publishing.set()
+            await asyncio.Future()
+
+    monkeypatch.setattr(runs, "_publish_run_ticket", publish)
+    waiter = asyncio.create_task(runs.wait_job(1, 600, 1))
+    await publishing.wait()
+    assert 1 in timing.turn_job_waits
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert 1 not in timing.turn_job_waits
+    assert not runs._job_waiters and not runs._job_waiter_runs
+
+
+async def test_overlapping_job_waits_keep_the_ticket_paused(monkeypatch):
+    from types import SimpleNamespace
+
+    from plainboard.orchestration import run_manager
+    from plainboard.services import timing
+
+    monkeypatch.setattr(timing, "turn_job_waits", {})
+
+    runs = run_manager.RunManager(None, FakeRunner(""))
+    now = 100
+    monkeypatch.setattr(run_manager, "time", SimpleNamespace(monotonic=lambda: now))
+    publications = []
+
+    async def publish(run_id, job_wait=None):
+        publications.append((run_id, job_wait))
+
+    monkeypatch.setattr(runs, "_publish_run_ticket", publish)
+    first = asyncio.create_task(runs.wait_job(1, 600, 1))
+    await asyncio.sleep(0)
+    since = timing.turn_job_waits[1]
+    now = 102
+    second = asyncio.create_task(runs.wait_job(2, 600, 1))
+    await asyncio.sleep(0)
+    now = 105
+    runs._job_waiters[1].set_result("first done")
+    assert await first == "first done"
+    still_paused = timing.turn_job_waits.get(1)
+    now = 108
+    runs._job_waiters[2].set_result("second done")
+    assert await second == "second done"
+    assert still_paused == since
+    assert 1 not in timing.turn_job_waits
+    assert publications == [(1, None), (1, 8)]
+
+
 def test_a_job_whose_waiting_tool_call_outlived_its_turn_still_continues_the_assignment(client, project):
     pid = project["id"]
     make_member(client, pid)

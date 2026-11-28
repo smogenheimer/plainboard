@@ -346,6 +346,31 @@ def test_a_clone_stays_while_a_worktree_of_it_has_work(ws, tmp_path):
     assert found == {f"{SCRATCH}/main": "keep", f"{SCRATCH}/wt": "keep"}
 
 
+def test_a_clone_is_busy_while_a_process_works_in_its_clean_worktree(ws, tmp_path):
+    from plainboard_protocol import CandidatesSpec, DeleteSpec
+
+    home = Path.home()
+    main = clone(tmp_path, home, name="main")
+    linked = home / "linked"
+    git(main, "worktree", "add", "-q", "--detach", str(linked))
+
+    def main_safety():
+        return next(c.safety for c in cleanup.candidates(CandidatesSpec(), sizes=False) if c.path == str(main))
+
+    assert main_safety() == "safe"
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], cwd=linked) as proc:
+        try:
+            assert main_safety() == "busy"
+            result = cleanup.delete(DeleteSpec(paths=[str(main)]))
+            assert main.is_dir() and not result.items
+            assert any(": busy" in reason for reason in result.skipped)
+            (linked / "src.rs").write_text("unsaved work")
+            assert main_safety() == "keep"
+            assert not cleanup.delete(DeleteSpec(paths=[str(main)], force=True)).items
+        finally:
+            proc.terminate()
+
+
 def test_temp_leftovers_go_only_when_nothing_in_them_changed_for_days_and_nobody_works_there(tmp_path, monkeypatch):
     tmp = tmp_path / "tmp"
     old = time.time() - 5 * DAY

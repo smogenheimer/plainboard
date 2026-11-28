@@ -234,6 +234,7 @@ class RunManager:
         self._job_news: set[int] = set()  # agents whose open assignment has a job result they have not read yet
         self._comment_news: dict[int, set[int]] = {}  # agent -> its open assignments with a ticket comment it has not read yet
         self._job_waits: dict[int, float] = {}  # run id -> seconds its turn spent waiting for jobs
+        self._active_job_waits: dict[int, tuple[int, float]] = {}  # run id -> count and start of its pause
         self._tokens: dict[str, RunContext] = {}
         self._waiters: dict[int, asyncio.Future[str]] = {}
         self._orphan_asks: set[int] = set()
@@ -2390,24 +2391,31 @@ class RunManager:
         future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self._job_waiters[job_id] = future
         self._job_waiter_runs[job_id] = run_id
-        started = time.monotonic()
-        marks = run_id is not None and run_id not in timing_service.turn_job_waits
-        if marks:  # the ticket's work time stands still while the turn waits
-            timing_service.turn_job_waits[run_id] = utcnow()
-            await self._publish_run_ticket(run_id)
         try:
+            if run_id is not None:
+                count, started = self._active_job_waits.get(run_id, (0, time.monotonic()))
+                self._active_job_waits[run_id] = (count + 1, started)
+                if count == 0:  # the ticket's work time stands still while the turn waits
+                    timing_service.turn_job_waits[run_id] = utcnow()
+                    await self._publish_run_ticket(run_id)
             return await self._wait_in_turn(run_id, "job", future, seconds)
         except TimeoutError:
             return None
         finally:
-            if run_id is not None:  # waiting is not work: the assignment's time is split accordingly
-                self._job_waits[run_id] = self._job_waits.get(run_id, 0.0) + time.monotonic() - started
-            if marks:
-                timing_service.turn_job_waits.pop(run_id, None)
-                await self._publish_run_ticket(run_id, self._job_waits.get(run_id, 0.0))
             if self._job_waiters.get(job_id) is future:
                 del self._job_waiters[job_id]
                 self._job_waiter_runs.pop(job_id, None)
+            if run_id is not None:
+                count, started = self._active_job_waits[run_id]
+                if count > 1:
+                    self._active_job_waits[run_id] = (count - 1, started)
+                else:
+                    del self._active_job_waits[run_id]
+                    timing_service.turn_job_waits.pop(run_id, None)
+                    # Count overlapping waits as one pause in the turn's work.
+                    elapsed = self._job_waits.get(run_id, 0.0) + (time.monotonic() - started)
+                    self._job_waits[run_id] = elapsed
+                    await self._publish_run_ticket(run_id, elapsed)
 
     async def _publish_run_ticket(self, run_id: int, job_wait: float | None = None) -> None:
         """Show a turn's ticket with its work time; ``job_wait``: what the turn has waited for jobs so far."""
