@@ -319,7 +319,7 @@ async def search_hits(
     words_only = by_meaning is None
     found: dict = {}
     by_words: list[int] = []
-    if mode != "meaning" or words_only:
+    if mode != "meaning" or words_only or (not by_meaning and not await _meaning_ready(session, site)):  # no semantic search: by words
         found, by_words = await _by_words(session, site, terms, lang, rel)
     by_meaning = by_meaning or []
     fused: dict[int, float] = {}
@@ -372,6 +372,16 @@ async def _by_words(session: AsyncSession, site: DocSite, terms: list[str], lang
     return found, by_words
 
 
+async def _meaning_ready(session: AsyncSession, site: DocSite) -> Project | None:
+    """The site's project where semantic search runs for it (enabled, its model ready), else None."""
+    from . import search as search_service
+
+    project = await session.get(Project, site.project_id)
+    if project is None or not await search_service.enabled(session, project):
+        return None
+    return project if (await search_service.embedder(session)).state == "ready" else None
+
+
 async def _by_meaning(session: AsyncSession, site: DocSite, query: str, *, budget: bool | Callable[[], bool] = True, rel: DocRelease | None = None) -> list[int] | None:
     """The site's pages nearest in meaning (the index holds the pages in the site's own language; the models are
     multilingual, so a query in another language finds them too). None when the site's vector searches of this
@@ -379,12 +389,10 @@ async def _by_meaning(session: AsyncSession, site: DocSite, query: str, *, budge
     from . import search as search_service
     from .search import store
 
-    project = await session.get(Project, site.project_id)
-    if project is None or not await search_service.enabled(session, project):
+    project = await _meaning_ready(session, site)
+    if project is None:
         return []
     model = await search_service.embedder(session)
-    if model.state != "ready":
-        return []
     if budget is not False and not (budget() if callable(budget) else VECTOR_SEARCHES.allow(str(site.id))):
         return None
     vector = await model.query(query)

@@ -556,6 +556,10 @@ def _clone_state(repo: Path, name: str) -> tuple[str, str]:
             return "keep", f"{name} has a stash"
         if _git(repo, "rev-list", "-n1", "HEAD", "--branches", "--not", "--remotes").strip():
             return "keep", f"{name} has unpushed commits"
+        for line in _git(repo, "worktree", "list", "--porcelain").splitlines()[1:]:  # its linked worktrees keep their index in it
+            linked = Path(line[len("worktree ") :]) if line.startswith("worktree ") else None
+            if linked is not None and (linked / ".git").is_file() and _clone_state(linked, linked.name)[0] != "safe":
+                return "keep", f"{name} has a worktree with work: {linked}"
     except (subprocess.SubprocessError, OSError) as exc:
         return "unsure", f"{name}: git could not tell ({type(exc).__name__})"
     return "safe", ""

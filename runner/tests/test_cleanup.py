@@ -330,6 +330,22 @@ def test_extra_work_folders_of_an_agent_are_offered_and_go_only_without_own_work
     assert subprocess.run(["git", "rev-parse", "--verify", "-q", "feature"], cwd=repo, capture_output=True).returncode == 0
 
 
+def test_a_clone_stays_while_a_worktree_of_it_has_work(ws, tmp_path):
+    from plainboard_protocol import SCRATCH, CandidatesSpec
+
+    folder = agent(ws, "dev")
+    (folder / SCRATCH).mkdir()
+    main = clone(tmp_path, folder / SCRATCH, name="main")
+    git(main, "worktree", "add", "-q", "-b", "wt", "../wt")
+    git(main, "push", "-q", "origin", "wt")
+    (folder / SCRATCH / "wt" / "staged.rs").write_text("only in the index")
+    git(folder / SCRATCH / "wt", "add", "staged.rs")
+
+    folders = [CleanupFolder(path=str(folder), clones=[])]
+    found = {os.path.relpath(c.path, folder): c.safety for c in cleanup.candidates(CandidatesSpec(folders=folders), sizes=False) if c.what == "workdir"}
+    assert found == {f"{SCRATCH}/main": "keep", f"{SCRATCH}/wt": "keep"}
+
+
 def test_temp_leftovers_go_only_when_nothing_in_them_changed_for_days_and_nobody_works_there(tmp_path, monkeypatch):
     tmp = tmp_path / "tmp"
     old = time.time() - 5 * DAY

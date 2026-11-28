@@ -11,7 +11,7 @@ from collections import OrderedDict
 from datetime import timedelta
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 
 from ..models import Assignment, DocPage, DocSite, utcnow
@@ -463,6 +463,13 @@ class DocApiKeysArgs(BaseModel):
     rate_limit: int | None = Field(default=None, ge=-1, le=10000, description="Requests a minute (for create/edit; -1: the default)")
     meaning_limit: int | None = Field(default=None, ge=-1, le=600, description="Searches by meaning a minute (0: words only; -1: the default)")
     daily_searches: int | None = Field(default=None, ge=-1, le=1000000, description="Searches a day (-1: the default)")
+
+    @field_validator("rate_limit")
+    @classmethod
+    def _some_requests(cls, v: int | None) -> int | None:
+        if v == 0:
+            raise ValueError("at least 1 (or -1: the default)")
+        return v
 
 
 def _key_line(k) -> str:  # noqa: ANN001

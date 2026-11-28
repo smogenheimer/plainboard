@@ -431,6 +431,7 @@ export function ProjectSettings({ onOpenTeam, onDeleted }: { onOpenTeam: () => v
                       {t("settings.effortOption", { effort: e })}
                     </option>
                   ))}
+                  {form.cleanup_effort && !cleanupEfforts.includes(form.cleanup_effort) && <option value={form.cleanup_effort}>{form.cleanup_effort}</option>}
                 </Select>
               </div>
             </div>
