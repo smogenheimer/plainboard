@@ -214,6 +214,9 @@ export interface Task {
   open_decisions: number;
   /** Work is finished and only waits to land: its branch waits for a train, is checked, or is repaired. */
   landing: "waiting" | "checking" | "repairing" | "held" | null;
+  /** Who it waits on (#19), derived on the server; with the pause or the landing phase as reason. */
+  waiting_on?: "you" | "agent" | "check" | "landing" | "paused" | null;
+  waiting_reason?: string;
 }
 
 export interface Comment {

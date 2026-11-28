@@ -1,7 +1,7 @@
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import clsx from "clsx";
-import { Globe, MessageSquare, Paperclip } from "lucide-react";
+import { Globe, MessageSquare, Paperclip, Pause } from "lucide-react";
 import { memo, type CSSProperties, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { Priority, Task } from "../../api/types";
@@ -54,7 +54,9 @@ export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: 
   // The turn on this ticket: a member working on it, or the manager planning it.
   const run = [...running.values()].find((r) => r.task_id === task.id) ?? working.map((a) => running.get(a.id)).find((r) => r !== undefined);
   const active = working.length > 0 || task.manager_active;
-  const hasCounts = task.comment_count > 0 || task.attachment_count > 0 || !!task.customer_title;
+  // Held by a pause (#19): nothing moves on it until the pause ends, which the card did not show.
+  const paused = task.waiting_on === "paused" ? t(`board.waitingPaused.${task.waiting_reason}`, { defaultValue: t("board.waitingPaused.project_paused") }) : "";
+  const hasCounts = task.comment_count > 0 || task.attachment_count > 0 || !!task.customer_title || !!paused;
   const hasTags = task.priority !== "medium" || task.labels.length > 0;
 
   return (
@@ -110,6 +112,12 @@ export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: 
                   <span className="inline-flex items-center gap-1" title={t("ticket.attachments")}>
                     <Paperclip className="size-3.5" />
                     {task.attachment_count}
+                  </span>
+                )}
+                {paused && (
+                  <span className="inline-flex items-center gap-1 text-fg-2" title={paused}>
+                    <Pause className="size-3.5" />
+                    {t("board.paused")}
                   </span>
                 )}
                 {task.customer_title && (
