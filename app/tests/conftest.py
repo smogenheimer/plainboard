@@ -45,6 +45,7 @@ from plainboard_protocol import (
     TidyBranch,
     TidyResult,
     TrainResult,
+    BranchSummary,
     UsageEvent,
 )
 
@@ -136,6 +137,7 @@ class FakeRunner:
         self.emptied: set[str] = set()  # runs whose turn ended without a step once
         self.overloads = 0  # this many next turns the provider turns away as overloaded ("OVERLOAD n" sets it)
         self.train_results: list[TrainResult] = []
+        self.summaries: dict[str, BranchSummary] = {}  # branch -> what it adds to its train (#31)
         self.check_specs: list = []
         self.land_specs: list = []
         self.land_error = ""
@@ -314,6 +316,8 @@ class FakeRunner:
                 result.conflict_files[branch] = sorted(self.touches.get(branch, set()))
             else:
                 result.merged[branch] = self.branches[branch]
+                if branch in self.summaries:
+                    result.summaries[branch] = self.summaries[branch]
         if spec.github and result.merged:
             result.number, result.url = 100 + len(self.train_specs), f"https://github.com/{spec.github}/pull/{100 + len(self.train_specs)}"
             self.pulls[(spec.github, result.number)] = PullRequestState(

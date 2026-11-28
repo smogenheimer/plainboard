@@ -116,6 +116,27 @@ def base_moved(detail: str) -> bool:
     return "fetch first" in detail or "non-fast-forward" in detail
 
 
+REVIEW_FILES = 8  # current attachments of a ticket shown with a train's review
+REVIEW_FILES_NAMED = 10  # changed files named per branch in a review; the rest is counted
+REVIEW_SUBJECTS = 5  # commit subjects named per branch in a review
+
+
+def review_summary(summary: dict | None) -> str:
+    """One branch's diff summary for its review (#31), compact: totals, the first files with +/- counts, commit subjects."""
+    if not summary:
+        return ""
+    files = summary.get("files") or []
+    count = summary.get("file_count", len(files))
+    out = [f": {count} file{'s' if count != 1 else ''}, +{summary.get('insertions', 0)} -{summary.get('deletions', 0)}"]
+    out += [f"- {f['path']} +{f.get('added', 0)} -{f.get('deleted', 0)}" for f in files[:REVIEW_FILES_NAMED]]
+    if count > min(len(files), REVIEW_FILES_NAMED):
+        out.append(f"- and {count - min(len(files), REVIEW_FILES_NAMED)} more")
+    if subjects := summary.get("subjects") or []:
+        more = f" (and {len(subjects) - REVIEW_SUBJECTS} more)" if len(subjects) > REVIEW_SUBJECTS else ""
+        out.append("Commits: " + "; ".join(truncate(x, 100) for x in subjects[:REVIEW_SUBJECTS]) + more)
+    return "\n".join(out)
+
+
 @dataclass
 class Repo:
     """A repository with what the watcher needs to reach it."""
@@ -389,32 +410,15 @@ class LandingWatcher:
         meanwhile goes on the next one). "over": sent back (the branches go to their authors) or withdrawn."""
         if not r.repo.review_gate or r.repo.land_first or train.direct:
             return "land"
-        decision = await s.get(Decision, train.review_decision_id) if train.review_decision_id else None
+        asked = await self._reviews(s, train)
+        if not asked:
+            await self._ask_review(s, r, train, members)
+            return "wait"
+        decision = next((d for d in asked if d.status == DecisionStatus.ANSWERED), None)
         if decision is None:
-            tickets = [t for m in members if (t := await self._ticket(s, m)) is not None]
-            if not tickets:
-                return "land"  # nothing to ask on: a request belongs to a ticket
-            first = tickets[0]
-            took = timing_service.duration(train.check_seconds)
-            lines = [f"Passed its checks ({took}){': ' + train.url if train.url else ''}. Branches:"]
-            lines += [f"- {m.branch}" + (f" (#{t.number} {t.title})" if (t := await self._ticket(s, m)) else "") for m in members]
-            replaced = set(await s.scalars(select(Attachment.replaces_id).where(Attachment.task_id == first.id, Attachment.replaces_id.is_not(None))))
-            current = [a.id for a in await s.scalars(select(Attachment).where(Attachment.task_id == first.id, Attachment.purged_at.is_(None)).order_by(Attachment.id))
-                       if a.id not in replaced and a.content_type.startswith("image/")][-6:]  # fmt: skip
-            from ..schemas import DecisionOption
-            from ..services import decisions as decision_service
-
-            asked = await decision_service.create(
-                s, first, f"Land {len(members)} branch{'es' if len(members) != 1 else ''} on {train.base} in {r.repo.name}?", kind=DecisionKind.REVIEW,
-                details="\n".join(lines), options=[DecisionOption(label="Land it"), DecisionOption(label="Send back", description="Its authors get your note and work on it again")],
-                attachment_ids=current,
-            )  # fmt: skip
-            train.review_decision_id = asked.id
-            await s.commit()
-            await flow_log.record(s, r.project.id, "train.review_asked", train_id=train.id, task_id=first.id, branches=[m.branch for m in members])
-            return "wait"
-        if decision.status == DecisionStatus.OPEN:
-            return "wait"
+            if any(d.status == DecisionStatus.OPEN for d in asked):
+                return "wait"
+            decision = asked[0]  # withdrawn
         if decision.status == DecisionStatus.ANSWERED and decision.answer_option == 0:
             return "land"
         note = decision.answer_text.strip() or "no note"
@@ -422,7 +426,7 @@ class LandingWatcher:
         await s.commit()
         await flow_log.record(s, r.project.id, "train.sent_back", train_id=train.id, branches=[m.branch for m in members], note=truncate(note, 500))
         for member in members:
-            if decision.status == DecisionStatus.WITHDRAWN:
+            if decision.status != DecisionStatus.ANSWERED:  # withdrawn: the branches go on the next train
                 member.status, member.train_id = LandingStatus.WAITING, None
                 await s.commit()
                 continue
@@ -434,13 +438,68 @@ class LandingWatcher:
         return "over"
 
     @staticmethod
-    async def _drop_review(s: AsyncSession, train: Train) -> None:
-        """A train given up while its review is open: the request goes, the next train asks anew."""
-        decision = await s.get(Decision, train.review_decision_id) if train.review_decision_id else None
-        if decision is not None and decision.status == DecisionStatus.OPEN:
-            from ..services import decisions as decision_service
+    async def _reviews(s: AsyncSession, train: Train) -> list[Decision]:
+        """The train's review requests, one per ticket on it (a train asked before there were several: its one)."""
+        asked = list(await s.scalars(select(Decision).where(Decision.train_id == train.id).order_by(Decision.id)))
+        if not asked and train.review_decision_id and (one := await s.get(Decision, train.review_decision_id)) is not None:
+            asked = [one]
+        return asked
 
-            await decision_service.withdraw(s, decision)
+    async def _ask_review(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing]) -> None:
+        """Ask the review on every ticket of the train, each with the diff summary and that ticket's current
+        evidence (#21: current attachment versions only). The requests are answered together. Branches handed
+        over without a ticket get one, so that nothing lands unreviewed while the gate is on."""
+        from ..schemas import DecisionOption, TaskCreate
+        from ..services import decisions as decision_service
+
+        if loose := [m for m in members if await self._ticket(s, m) is None]:
+            names = ", ".join(m.branch for m in loose)
+            ticket = await board_service.create_task(s, r.project.id, TaskCreate(
+                title=truncate(f"Review: land {names} on {train.base} in {r.repo.name}", 300), status="in_progress",
+                description=f"PlainBoard opened this ticket for the review of branches handed over without a ticket: {names}.",
+            ))  # fmt: skip
+            for m in loose:
+                m.task_id = ticket.id
+            await s.commit()
+        tickets: dict[int, Task] = {}
+        for m in members:
+            if (t := await self._ticket(s, m)) is not None:
+                tickets.setdefault(t.id, t)
+        evidence = {t.id: await self._evidence(s, t) for t in tickets.values()}
+        took = timing_service.duration(train.check_seconds)
+        lines = [f"Passed its checks ({took}){': ' + train.url if train.url else ''}."]
+        lines.append("Tickets: " + "; ".join(f"#{t.number} {t.title}" + (f" ({len(evidence[t.id])} current attachments)" if evidence[t.id] else "") for t in tickets.values()))
+        summaries = train.summary or {}
+        for m in members:
+            t = await self._ticket(s, m)
+            lines.append("")
+            lines.append(f"**{m.branch}**" + (f" (#{t.number})" if t else "") + review_summary(summaries.get(m.branch)))
+        details = "\n".join(lines)
+        question = f"Land {len(members)} branch{'es' if len(members) != 1 else ''} on {train.base} in {r.repo.name}?"
+        options = [DecisionOption(label="Land it"), DecisionOption(label="Send back", description="Its authors get your note and work on it again")]
+        first = None
+        for t in tickets.values():
+            asked = await decision_service.create(s, t, question, kind=DecisionKind.REVIEW, details=details, options=options, attachment_ids=evidence[t.id], train_id=train.id)
+            first = first or asked
+        assert first is not None
+        train.review_decision_id = first.id
+        await s.commit()
+        await flow_log.record(s, r.project.id, "train.review_asked", train_id=train.id, task_ids=list(tickets), branches=[m.branch for m in members])
+
+    @staticmethod
+    async def _evidence(s: AsyncSession, task: Task) -> list[int]:
+        """The ticket's current attachments (an older version of a file does not count), the newest ones."""
+        replaced = set(await s.scalars(select(Attachment.replaces_id).where(Attachment.task_id == task.id, Attachment.replaces_id.is_not(None))))
+        files = await s.scalars(select(Attachment.id).where(Attachment.task_id == task.id, Attachment.purged_at.is_(None)).order_by(Attachment.id))
+        return [i for i in files if i not in replaced][-REVIEW_FILES:]
+
+    async def _drop_review(self, s: AsyncSession, train: Train) -> None:
+        """A train given up while its review is open: the requests go, the next train asks anew."""
+        from ..services import decisions as decision_service
+
+        for decision in await self._reviews(s, train):
+            if decision.status == DecisionStatus.OPEN:
+                await decision_service.withdraw(s, decision)
 
     @staticmethod
     def _finished(train: Train, now: datetime) -> None:
@@ -677,6 +736,7 @@ class LandingWatcher:
             for landing in on_train:
                 landing.status, landing.train_id, landing.head_sha = LandingStatus.TRAIN, train.id, result.merged[landing.branch]
                 landing.conflict_at, landing.conflict_files = None, []
+            train.summary = {b: summary.model_dump() for b, summary in result.summaries.items() if b in by_branch}
         await s.commit()
         if train is not None:
             await self._again(s, r, train, now)
