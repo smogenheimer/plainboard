@@ -301,6 +301,14 @@
     "newTicketPlaceholder": "Ticket title",
     "newTicketKeys": "Enter to add · Ctrl+Enter to add and open · Esc to cancel",
     "managerPlanning": "Manager is working on this ticket",
+    "queued": "Queued",
+    "waitsForJob": "waits for job",
+    "landingShort": {
+      "waiting": "waits for check run",
+      "checking": "check run",
+      "repairing": "repairing",
+      "held": "held"
+    },
     "landing": {
       "waiting": "Finished: the branch waits to land",
       "checking": "Finished: the branch is being checked before it lands",
@@ -401,6 +409,8 @@
     "addLabel": "Add label…",
     "created": "Created {{when}}",
     "updated": "Updated {{when}}",
+    "workTime": "{{time}} of work",
+    "workTimeHint": "All turns of everyone on this ticket, without waiting for jobs, check runs or a free slot",
     "description": "Description",
     "descriptionPlaceholder": "What should be done? Markdown supported. Paste images to attach them.",
     "attachments": "Attachments",
@@ -1160,7 +1170,9 @@
     "now": "<1m",
     "minutes": "{{n}}m",
     "hours": "{{n}}h",
-    "days": "{{n}}d"
+    "days": "{{n}}d",
+    "hoursMinutes": "{{h}}h {{m}}m",
+    "daysHours": "{{d}}d {{h}}h"
   },
   "account": {
     "title": "Your account",
@@ -2571,6 +2583,7 @@
       "base": "Base address",
       "endpoint": {
         "site": "The site: name, languages, versions and pages.",
+        "search": "Search the pages by words and by meaning, as on the site: title, path, address, snippet, page id and area.",
         "pages": "The page list, without content; it goes on with next_cursor.",
         "page": "One page as Markdown, with its files (download addresses) and links.",
         "pageByPath": "One page by its path, as above.",
@@ -2580,7 +2593,7 @@
         "exportZip": "The whole version as a zip of Markdown files with the files."
       },
       "params": "Parameters",
-      "paramsHint": "300 requests a minute per key.",
+      "paramsHint": "Limits per key, set with each key above; over a limit the answer is 429 with Retry-After.",
       "param": {
         "version": {
           "name": "version",
@@ -2597,10 +2610,28 @@
         "cursor": {
           "name": "cursor, limit",
           "text": "Paging of the page list; the next page starts at next_cursor."
+        },
+        "search": {
+          "name": "q, mode, limit",
+          "text": "Search: the query; words, meaning or both (default); up to 50 hits (default 10). Header X-Search-Words-Only: 1 when the key's searches by meaning of this minute are used up."
         }
       },
       "example": "Example",
-      "exampleHint": "Send the key as Authorization: Bearer <key>. This one downloads the default version as a zip."
+      "exampleHint": "Send the key as Authorization: Bearer <key>. This one downloads the default version as a zip.",
+      "limit": {
+        "rate_limit": "Requests a minute",
+        "meaning_limit": "By meaning a minute",
+        "daily_searches": "Searches a day"
+      },
+      "limitDefault": "Default: {{value}}",
+      "limitShort": {
+        "rate_limit": "{{value}}/min",
+        "meaning_limit": "{{value}} by meaning/min",
+        "daily_searches": "{{value}} searches/day"
+      },
+      "limitsHint": "Empty fields use the default. Searches by meaning run on this server's own embedding model and cost no model tokens: the limits protect the server's load. Beyond the searches by meaning of a minute, a search goes on by words.",
+      "today": "Today: {{requests}} requests, {{searches}} searches",
+      "editLimits": "Edit limits"
     },
     "outline": {
       "section": "Navigation",
