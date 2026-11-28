@@ -108,6 +108,7 @@ class RequestDecisionArgs(BaseModel):
     details: str = Field(default="", description="Markdown: background the user needs")
     options: list[DecisionOption] = Field(default_factory=list, max_length=8, description="Choices to click; empty = free answer only")
     attachment_ids: list[int] = Field(default_factory=list, description="Files for the question as a whole")
+    no_evidence_reason: str = Field(default="", max_length=300, description="Only if no screenshot, file or link can show it: why (the user sees this)")
 
 
 class ResolveDecisionArgs(BaseModel):
@@ -266,11 +267,12 @@ local_tool(
 )
 
 
-@tool("request_decision", "Ask the user to decide on a ticket; this marks the ticket on the board. Their answer arrives as an update.", RequestDecisionArgs, roles=(MANAGER,))
+@tool("request_decision", "Ask the user to decide on a ticket; this marks the ticket on the board. Show what it is about (attachment_ids or a link). Their answer arrives as an update.", RequestDecisionArgs, roles=(MANAGER,))
 async def request_decision(ctx: ToolContext, args: RequestDecisionArgs) -> str:
     task = await board_service.get_task_by_number(ctx.session, ctx.project.id, args.task_number)
     decision = await decision_service.create(
-        ctx.session, task, args.question, kind=args.kind, details=args.details, options=args.options, attachment_ids=args.attachment_ids, agent_id=ctx.agent.id
+        ctx.session, task, args.question, kind=args.kind, details=args.details, options=args.options, attachment_ids=args.attachment_ids, agent_id=ctx.agent.id,
+        evidence=True, no_evidence_reason=args.no_evidence_reason,
     )
     return f"{args.kind.capitalize()} {decision.id} is waiting for the user on ticket #{task.number}."
 

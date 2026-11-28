@@ -140,7 +140,7 @@ def test_what_a_person_does_on_a_ticket_reaches_the_agents_with_the_name(client,
     task = client.post(f"/api/projects/{pid}/tasks", json={"title": "Game repository"}).json()
 
     def decide(answer: str) -> None:
-        question = {"task_number": task["number"], "question": "Extra service on the nodes?", "options": [{"label": "Yes"}, {"label": "No"}]}
+        question = {"task_number": task["number"], "question": "Extra service on the nodes?", "options": [{"label": "Yes"}, {"label": "No"}], "no_evidence_reason": "A choice of setup: nothing to show"}
         chat(client, manager["id"], "Ask us." + chr(10) + "TOOL request_decision " + json.dumps(question))  # a line of its own: the first one gets the name
         wait_for(lambda: idle(client, pid))
         decision = next(d for d in client.get(f"/api/tasks/{task['id']}").json()["decisions"] if d["status"] == "open")

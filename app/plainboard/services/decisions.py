@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,6 +13,8 @@ from ..schemas import DecisionOption, DecisionOut
 from . import board as board_service
 from . import mentions as mention_service
 from .errors import NotFound, ServiceError
+
+LINK = re.compile(r"https?://\S+|/preview/\d+")  # a page, a pull request, a running preview
 
 
 async def get(session: AsyncSession, decision_id: int) -> Decision:
@@ -42,7 +46,11 @@ async def create(
     options: list[DecisionOption] | None = None,
     attachment_ids: list[int] | None = None,
     agent_id: int | None = None,
+    evidence: bool = False,
+    no_evidence_reason: str = "",
 ) -> Decision:
+    """``evidence``: a decision or review must show what it is about (#20): an attachment or a link, else
+    ``no_evidence_reason`` says why there is none (shown to the user). An action asks the user for it instead."""
     options = options or []
     if kind == DecisionKind.REVIEW and not options:  # a review is approved or sent back
         options = [DecisionOption(label="Approve"), DecisionOption(label="Request changes")]
@@ -50,6 +58,15 @@ async def create(
         raise ServiceError("An action has no options: the user says when it is done")
     attachment_ids = attachment_ids or []
     wanted = set(attachment_ids) | {i for option in options for i in option.attachment_ids}
+    if evidence and kind != DecisionKind.ACTION:
+        texts = [question, details, *(o.description for o in options)]
+        if not wanted and not any(LINK.search(t or "") for t in texts):
+            if not no_evidence_reason.strip():
+                raise ServiceError(
+                    "No evidence: attach what the user decides on (attach_file, then attachment_ids), link it in details, "
+                    "or say why there is none (no_evidence_reason)."
+                )
+            details = (details.rstrip() + "\n\n" if details.strip() else "") + f"_No evidence: {no_evidence_reason.strip()}_"
     if wanted:
         known = set((await session.scalars(select(Attachment.id).where(Attachment.task_id == task.id, Attachment.id.in_(wanted)))).all())
         if missing := sorted(wanted - known):
