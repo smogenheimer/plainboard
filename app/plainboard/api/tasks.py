@@ -7,7 +7,7 @@ from fastapi import APIRouter, File, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from sqlalchemy import select
 
-from ..models import Assignment, DecisionKind, Run, TaskStatus
+from ..models import Assignment, Run, TaskStatus
 from ..schemas import (
     AssignmentOut,
     AttachmentOut,
@@ -200,14 +200,7 @@ async def upload(task_id: int, session: Session, files: list[UploadFile] = File(
 async def answer_decision(decision_id: int, body: DecisionAnswer, session: Session, runs: Runs, who: Who) -> DecisionOut:
     decision = await decision_service.get(session, decision_id)
     author = await user_service.author(session, who.user, decision.project_id)
-    if decision.kind == DecisionKind.ACTION:  # done: as the ticket's user action always was
-        task = await board_service.get_task(session, decision.task_id)
-        await board_service.finish_user_action(session, task, body.text, author, decision=decision)
-        await board_service.publish_task(session, task)
-        await runs.user_action_done(session, task, decision.question, body.text, author)
-        return DecisionOut.model_validate(decision)
-    await decision_service.answer(session, decision, option_index=body.option_index, text=body.text, author_name=author)
-    await runs.decision_answered(session, decision, author)
+    await decision_service.respond(session, runs, decision, option_index=body.option_index, text=body.text, author=author)
     return DecisionOut.model_validate(decision)
 
 

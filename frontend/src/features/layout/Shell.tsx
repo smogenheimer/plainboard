@@ -110,13 +110,30 @@ const PHONE_MAIN: View[] = ["board", "chat", "ideas", "flow"];
 /** The rest: in the "…" menu at the project name and in the palette (Ctrl+K). */
 const RARE: View[] = ["notes", "docs", "schedules", "browser", "stats", "project"];
 
+/** A link from outside (Telegram, #25): ?project=<id>&task=<id> opens that project and that ticket once. */
+const linked = (() => {
+  const params = new URLSearchParams(window.location.search);
+  const project = Number(params.get("project")) || null;
+  const task = Number(params.get("task")) || null;
+  if (project || task) {
+    params.delete("project");
+    params.delete("task");
+    const rest = params.toString();
+    history.replaceState(history.state, "", window.location.pathname + (rest ? `?${rest}` : "") + window.location.hash);
+  }
+  return { project, task };
+})();
+
 export function Shell() {
   const { t } = useTranslation();
   const projects = useProjects();
   const [projectId, setProjectId] = useStored<number | null>(
     "plainboard.project",
-    null,
+    linked.project,
   );
+  useEffect(() => {
+    if (linked.project) setProjectId(linked.project);
+  }, [setProjectId]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<string>();
   const [settingsSeen, setSettingsSeen] = useState(false);
@@ -373,7 +390,11 @@ function ProjectWorkspace({
     "plainboard.panelWidth",
     380,
   );
-  const [openTaskId, setOpenTaskId] = useState<number | null>(null);
+  const [openTaskId, setOpenTaskId] = useState<number | null>(() => {
+    const task = linked.task && (!linked.project || linked.project === project.id) ? linked.task : null;
+    linked.task = null;
+    return task;
+  });
   const [browserRequest, setBrowserRequest] = useState<BrowserRequest>({
     url: "",
     n: 0,

@@ -463,6 +463,27 @@
     "announcedBy": "{{name}} will ask this when it is due. Nothing to do yet.",
     "announcedNote": "This will be asked when it is due. Nothing to do yet."
   },
+  "telegram": {
+    "title": "Telegram",
+    "description": "PlainBoard on your phone: a live status, your requests with buttons, alarms",
+    "intro": "A Telegram bot shows PlainBoard's status in one pinned message, sends each request for you with its pictures and buttons, and tells you about pauses, landed tickets and failures. It polls Telegram: nothing has to be reachable from outside. Only the account you link is heard.",
+    "step1": "Create a bot with @BotFather in Telegram and copy its token.",
+    "step2": "Paste the token here and save.",
+    "step3": "Make a code below and send it to your bot.",
+    "token": "Bot token",
+    "tokenHint": "From @BotFather. Telegram confirms it before it is saved.",
+    "tokenSet": "Set: @{{bot}}",
+    "remove": "Remove bot",
+    "confirmRemove": "Remove the bot? Its link with your Telegram account goes too.",
+    "account": "Your Telegram account",
+    "accountHint": "Only this account is heard; messages from anyone else are ignored.",
+    "linked": "Linked: {{name}} (Telegram: {{tg}})",
+    "unlink": "Unlink",
+    "newCode": "Make a code",
+    "sendCode": "Send this to @{{bot}} within 15 minutes:",
+    "webUrl": "PlainBoard's address",
+    "webUrlHint": "Where you open PlainBoard. Links in the messages lead there; empty: no links."
+  },
   "lightbox": {
     "position": "{{current}} of {{total}}",
     "previous": "Previous",
