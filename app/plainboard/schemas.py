@@ -998,6 +998,7 @@ class AssignmentOut(ORM):
     created_at: UTCDateTime
     finished_at: UTCDateTime | None
     scratchpad: str | None = None
+    limit_wait: dict | None = None  # waiting for a usage limit or an overload: reason, account, until (unix seconds)
 
 
 class DecisionOption(BaseModel):

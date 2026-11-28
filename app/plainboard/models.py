@@ -958,6 +958,9 @@ class Assignment(Timestamps, Base):
     # The agent's scratchpad for this piece of work (services/scratchpad.py): it survives context
     # compression, stays archived for a while after the assignment ended, then goes.
     scratchpad: Mapped[str | None] = mapped_column(Text)
+    # While a usage limit or an overload holds it (#5): why ("five_hour", ..., "overload"), the subscription,
+    # until when (unix seconds), its one notice in the chat and whether the turn went on ("resumed").
+    limit_wait: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
 
 
 class Landing(Timestamps, Base):

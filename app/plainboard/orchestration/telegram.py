@@ -331,6 +331,8 @@ class TelegramWatcher:
             .join(Agent, Agent.id == Run.agent_id)
             .join(Project, Project.id == Run.project_id)
             .where(Run.status == RunStatus.FAILED, Run.finished_at > since, Run.finished_at <= now)
+            # A turn a usage limit or an overload cut off waits, it did not fail (#5): only the one that gives up is told.
+            .where(~Run.limited | Run.error.startswith("limit retries exhausted"))
             .order_by(Run.id)
         )
         failed = (await s.execute(q)).all()

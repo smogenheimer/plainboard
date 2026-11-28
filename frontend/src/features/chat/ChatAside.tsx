@@ -6,6 +6,7 @@ import type { Agent } from "../../api/types";
 import { AgentSquare } from "../../components/ui";
 import { timeAgo } from "../../lib/format";
 import { useSince } from "../../lib/time";
+import { limitWaitText, waitOf } from "../../lib/limitWait";
 import { useShell } from "../layout/shell-context";
 import { LimitsList } from "./LimitsRing";
 
@@ -65,7 +66,7 @@ export function ChatAside({ agent }: { agent: Agent }) {
                 </span>
                 <span className="flex items-center gap-1.5 text-fg-3">
                   {agent.is_manager && member && <AgentSquare agent={member} />}
-                  <span className="truncate">{[agent.is_manager ? member?.name : null, t(`assignment.${a.status}`)].filter(Boolean).join(" · ")}</span>
+                  <span className="truncate">{[agent.is_manager ? member?.name : null, waitOf(a) ? limitWaitText(t, waitOf(a)!) : t(`assignment.${a.status}`)].filter(Boolean).join(" · ")}</span>
                 </span>
               </span>
               <span className="text-fg-3">{open ? since(a.created_at) : timeAgo(a.finished_at)}</span>

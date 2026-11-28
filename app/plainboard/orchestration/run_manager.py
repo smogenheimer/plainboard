@@ -124,8 +124,9 @@ LOST = "The turn broke off: the runner no longer had it"
 LOST_AFTER_SECONDS = 60  # a turn the runner does not list for this long is over (check_turns)
 # An assignment turn that a used-up plan limit or an overloaded provider ended is not a failure of the work:
 # the assignment stays open and goes on with the same order when the limit resets (the scheduler holds the
-# turn until then, _hold_used_up), this often at most before it goes to the manager as failed.
-MAX_LIMIT_RESUMES = 3
+# turn until then, _held_by_limits; after an overload it waits accounts.OVERLOAD_BACKOFF), as often as the
+# setting limit_retries allows, then it goes to the manager as failed with this reason.
+LIMIT_RETRIES_EXHAUSTED = "limit retries exhausted"
 OVERLOADED = re.compile(r"overloaded|\b529\b|\b503\b.*unavailable", re.IGNORECASE)  # the provider's message, not a limit of the account
 
 
@@ -177,7 +178,7 @@ class Outcome:
 async def _limit_since_answer(s: AsyncSession, conversation_id: int) -> bool:
     """A turn of this conversation was turned away by a used-up limit after the agent last answered."""
     error = await s.scalar(
-        select(Message).where(Message.conversation_id == conversation_id, Message.role == "system", Message.kind == "error").order_by(Message.id.desc()).limit(1)
+        select(Message).where(Message.conversation_id == conversation_id, Message.role == "system", Message.kind.in_(("error", "limit"))).order_by(Message.id.desc()).limit(1)
     )
     if error is None or not (error.meta or {}).get("limit"):
         return False
@@ -1692,8 +1693,15 @@ class RunManager:
         get that message. The rest starts when the first subscription is free again."""
         held: set[int] = set()
         until_of: dict[int, int | None] = {}
+        backoff_of: dict[int, float | None] = {}
         for run in runs:
             if run.trigger == RunTrigger.CHAT or run.parent_run_id is not None or run.stop_requested_at:
+                continue
+            if run.agent_id not in backoff_of:
+                backoff_of[run.agent_id] = await _overload_backoff(s, run.agent_id)
+            if backoff := backoff_of[run.agent_id]:
+                held.add(run.id)  # an overload cut off its assignment: it goes on after the backoff, not at once
+                self._wake_at(backoff, slack=0)
                 continue
             if run.agent_id not in until_of:
                 agent = await s.get(Agent, run.agent_id)
@@ -1713,9 +1721,9 @@ class RunManager:
             self._gather_timer.cancel()
         self._gather_timer = loop.call_at(at, self._wake.set)
 
-    def _wake_at(self, when: float) -> None:
+    def _wake_at(self, when: float, slack: float = 5) -> None:
         loop = asyncio.get_running_loop()
-        at = loop.time() + max(1.0, when - time.time() + 5)
+        at = loop.time() + max(1.0 if slack else 0.1, when - time.time() + slack)
         if self._limit_timer and not self._limit_timer.cancelled() and loop.time() < self._limit_timer.when() <= at:
             return
         if self._limit_timer:
@@ -1842,7 +1850,14 @@ class RunManager:
             if run.input_text or files:
                 text = run.input_text
             elif held is not None and not await job_service.running_for_assignment(s, held.id):
-                text = prompts.continue_prompt(held, (await timing_service.ledger(s, held)).text(), interrupted=held.id in self._resumed)
+                # The session was lost (resuming it failed): the new one would not know the order, so it gets it again.
+                # After a compression it is in the summary and the recent messages.
+                last = await s.scalar(select(Run.error).where(Run.assignment_id == held.id, Run.id != run.id, Run.finished_at.is_not(None)).order_by(Run.id.desc()).limit(1))
+                lost = not conv.provider_session_id and _session_lost(last)
+                order = await s.scalar(
+                    select(Run.input_text).where(Run.assignment_id == held.id, Run.trigger == RunTrigger.ASSIGNMENT).order_by(Run.id).limit(1)
+                ) if lost else None
+                text = prompts.continue_prompt(held, (await timing_service.ledger(s, held)).text(), interrupted=held.id in self._resumed, order=order)
             else:
                 text = prompts.wake_prompt(agent.is_manager)
             if held is not None:
@@ -1871,6 +1886,8 @@ class RunManager:
             assignment = await s.get(Assignment, run.assignment_id) if run.assignment_id else None
             if assignment:
                 assignment.status = AssignmentStatus.RUNNING
+                if assignment.limit_wait and not assignment.limit_wait.get("resumed"):
+                    assignment.limit_wait = {**assignment.limit_wait, "resumed": True}  # it goes on: no longer shown as waiting
             await s.commit()
             bus.publish(project.id, "message.created", MessageOut.model_validate(message))
             bus.publish(project.id, "run.upserted", RunOut.model_validate(run))
@@ -2117,7 +2134,8 @@ class RunManager:
                 if run.status == RunStatus.FAILED and _session_lost(run.error):
                     conv.provider_session_id = None
             await s.commit()
-            if run.status != RunStatus.SUCCEEDED and conv:
+            waits = run.limited and run.assignment_id is not None and run.trigger in (RunTrigger.ASSIGNMENT, RunTrigger.WAKE)
+            if run.status != RunStatus.SUCCEEDED and conv and not waits:  # a wait is no error: its one notice comes with _limit_wait
                 await self._add_message(
                     s,
                     RunContext(run.id, run.project_id, run.agent_id, ""),
@@ -2200,6 +2218,9 @@ class RunManager:
         then it stays open, and the turn that the job's result starts continues it."""
         ok = run.status == RunStatus.SUCCEEDED
         text = run.result_text or ""
+        if assignment.limit_wait is not None and not (run.status == RunStatus.FAILED and run.limited):
+            assignment.limit_wait = None  # the waiting period is over
+            await s.commit()
         if ok and project.auto_wake_manager and await self._waits_for_job(s, assignment):
             bus.publish(project.id, "assignment.upserted", AssignmentOut.model_validate(assignment))
             return
@@ -2215,12 +2236,25 @@ class RunManager:
             return
         if run.status == RunStatus.FAILED and run.limited:
             earlier = await s.scalar(select(func.count(Run.id)).where(Run.assignment_id == assignment.id, Run.limited))
-            if earlier <= MAX_LIMIT_RESUMES:
-                await inbox.push(s, agent.id, "\n".join(filter(None, (prompts.LIMIT_NOTE, scratchpad_service.delivered(assignment.scratchpad)))))
+            retries = int(await settings_service.get(s, "limit_retries"))
+            if earlier <= retries:
+                await self._limit_wait(s, run, assignment, agent, earlier, retries)
                 bus.publish(project.id, "assignment.upserted", AssignmentOut.model_validate(assignment))
-                await self._settle(s, agent.id)  # its turn waits in the queue until the limit resets
+                await self._settle(s, agent.id)  # its turn waits in the queue until the limit resets or the backoff ends
                 return
-            run.error = f"{run.error} (limit or overload {earlier} times in a row, given up)"
+            run.error = f"{LIMIT_RETRIES_EXHAUSTED}: cut off by a usage limit or an overload {earlier} times ({truncate(run.error or '', 300)})"
+            outcome_text = f"failed: {run.error}"
+            assignment.limit_wait = None
+            if conv := await s.scalar(select(Conversation).where(Conversation.agent_id == agent.id)):
+                await self._add_message(s, RunContext(run.id, run.project_id, run.agent_id, ""), conv.id, role="system", kind="error", content=run.error, meta={"limit": True})
+        if _session_lost(run.error) and run.trigger == RunTrigger.WAKE and assignment.status == AssignmentStatus.RUNNING:
+            # Its session is gone (resuming it failed): the assignment goes on in a new session, which gets the
+            # original order again (_prepare). Once: a new session that is lost as well goes to the manager.
+            errors = await s.scalars(select(Run.error).where(Run.assignment_id == assignment.id, Run.status == RunStatus.FAILED))
+            if sum(_session_lost(e) for e in errors) <= 1:
+                bus.publish(project.id, "assignment.upserted", AssignmentOut.model_validate(assignment))
+                await self._settle(s, agent.id)
+                return
         if run.error == LOST:
             # Not a failure of the work, like a restart: the agent goes on in its session with its next
             # turn (_settle), or when it is enabled again. Only one that keeps breaking off goes to the manager.
@@ -2275,6 +2309,27 @@ class RunManager:
                 s, recipient, f'Assignment #{assignment.id} "{assignment.title}" ({agent.name}{ref}) {assignment.status} after {took}: {outcome_text}{todos_note}{files_note}'
             )
             await self._maybe_wake(s, project, recipient)
+
+    async def _limit_wait(self, s: AsyncSession, run: Run, assignment: Assignment, agent: Agent, tries: int, retries: int) -> None:
+        """The assignment waits for a used-up limit or after an overload (#5): it says why, on which subscription
+        and until when, for the ticket and the chat. One notice per waiting period: a turn cut off again in the
+        same window (or the same overload streak) updates that notice instead of adding one."""
+        previous = assignment.limit_wait
+        wait, same = await account_service.cut_off_wait(s, agent, run.account_key, _overloaded(run.error), previous)
+        wait |= {"tries": tries, "of": retries, "assignment_id": assignment.id}
+        content = prompts.limit_notice(wait, assignment.id, (await settings_service.get_all(s))["timezone"])
+        conv = await agent_service.conversation_for(s, agent.id)
+        notice = await s.get(Message, previous["message_id"]) if same and previous and previous.get("message_id") else None
+        if notice is not None:
+            notice.content, notice.meta = content, {**wait, "limit": True}
+            await s.commit()
+            bus.publish(run.project_id, "message.updated", MessageOut.model_validate(notice))
+        else:
+            notice = await self._add_message(s, RunContext(run.id, run.project_id, run.agent_id, ""), conv.id, role="system", kind="limit", content=content, meta={**wait, "limit": True})
+            # The agent hears it with the turn that goes on, once per waiting period too.
+            await inbox.push(s, agent.id, "\n".join(filter(None, (prompts.LIMIT_NOTE, scratchpad_service.delivered(assignment.scratchpad)))))
+        assignment.limit_wait = {**wait, "message_id": notice.id}
+        await s.commit()
 
     async def decision_answered(self, s: AsyncSession, decision: Decision, author: str | None = None) -> None:
         """Tell the agent that asked (or the manager, if it is gone) what the user decided."""
@@ -2439,6 +2494,14 @@ class RunManager:
                 return ToolCallResult(text="Agent no longer exists", is_error=True)
             tool_ctx = registry.ToolContext(session=s, project=project, agent=agent, run=ctx, runs=self)
             return await registry.execute(name, tool_ctx, args)
+
+
+async def _overload_backoff(s: AsyncSession, agent_id: int) -> float | None:
+    """Until when (unix seconds) the agent's open assignment waits after an overload cut it off; None: it does not."""
+    waits = await s.scalars(select(Assignment.limit_wait).where(Assignment.agent_id == agent_id, Assignment.status.in_((AssignmentStatus.QUEUED, AssignmentStatus.RUNNING))))
+    now = time.time()
+    ends = [w["until"] for w in waits if w and w.get("reason") == "overload" and not w.get("resumed") and (w.get("until") or 0) > now]
+    return min(ends) if ends else None
 
 
 def _overloaded(error: str | None) -> bool:

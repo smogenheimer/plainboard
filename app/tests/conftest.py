@@ -4,6 +4,7 @@ import asyncio
 import functools
 import inspect
 import json
+import re
 import os
 import shutil
 import tempfile
@@ -133,6 +134,7 @@ class FakeRunner:
         self.train_specs: list = []
         self.breaks = 0  # how many streams broke (BREAK, BREAK_ONCE)
         self.emptied: set[str] = set()  # runs whose turn ended without a step once
+        self.overloads = 0  # this many next turns the provider turns away as overloaded ("OVERLOAD n" sets it)
         self.train_results: list[TrainResult] = []
         self.check_specs: list = []
         self.land_specs: list = []
@@ -173,6 +175,12 @@ class FakeRunner:
         ctx = runs.context_for_token(spec.bridge.run_token, int(spec.run_id))
         session_id = spec.resume_session_id or f"session-{spec.run_id}"
         yield SessionEvent(session_id=session_id)
+        if match := re.search(r"^OVERLOAD (\d+)$", spec.prompt, re.MULTILINE):  # this and the next n-1 turns: the provider is overloaded
+            self.overloads = int(match[1])
+        if self.overloads > 0:
+            self.overloads -= 1
+            yield ResultEvent(session_id=session_id, is_error=True, error='API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}')
+            return
         said, context = [], 1000
         for i, line in enumerate(spec.prompt.splitlines()):
             line = line.strip()

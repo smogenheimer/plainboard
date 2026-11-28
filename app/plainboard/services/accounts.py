@@ -547,6 +547,32 @@ async def limit_wait(session: AsyncSession, agent: Agent) -> dict[str, Any] | No
     return {"account": None, "window": None, "until": until}
 
 
+OVERLOAD_BACKOFF = (30, 120, 300)  # seconds an assignment an overload cut off waits: the 1st, 2nd, 3rd and every later time in a row
+
+
+async def cut_off_wait(session: AsyncSession, agent: Agent, account_key: str | None, overloaded: bool, previous: dict[str, Any] | None) -> tuple[dict[str, Any], bool]:
+    """What an assignment turn cut off by a used-up limit or an overload waits for (#5): ``reason`` (the limit
+    window, "limit" if unknown, or "overload"), ``account`` (label), ``until`` (unix seconds; None: it goes on at
+    once, another subscription has room) and ``streak`` (overloads in a row, for the backoff). And whether this is
+    the waiting period of ``previous`` (the assignment's last wait) still: the same window, or the same overload
+    streak. Then nobody is told again."""
+    previous = previous or {}
+    held = await limit_wait(session, agent)
+    if held is None:
+        account = await session.scalar(select(Account).where(Account.key == account_key)) if account_key else None
+        label = account.label if account else None
+        if overloaded:
+            streak = previous.get("streak", 0) + 1 if previous.get("reason") == "overload" else 1
+            until = time.time() + OVERLOAD_BACKOFF[min(streak, len(OVERLOAD_BACKOFF)) - 1]
+            return {"reason": "overload", "account": label, "until": until, "streak": streak}, previous.get("reason") == "overload"
+        wait: dict[str, Any] = {"reason": "limit", "account": label, "until": None}
+    else:
+        wait = {"reason": held["window"] or "limit", "account": held["account"], "until": held["until"]}
+    before, until = previous.get("until"), wait["until"]
+    same = previous.get("reason") == wait["reason"] and (before == until or bool(before and until and abs(before - until) <= 600))
+    return wait, same
+
+
 async def pick(
     session: AsyncSession,
     provider: str,

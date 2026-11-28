@@ -720,7 +720,8 @@ def related_hint(label, hits: list) -> str:
     return "Possibly related in this project's history (search_history finds more): " + "; ".join(truncate(label(h), 120) for h in hits) + "."
 
 
-def continue_prompt(assignment: Assignment, ledger: str, interrupted: bool = False) -> str:
+def continue_prompt(assignment: Assignment, ledger: str, interrupted: bool = False, order: str | None = None) -> str:
+    """``order``: the assignment's original order, for a turn in a new session (the old one was lost)."""
     why = (
         "you ended your last turn for it to answer in between, and it is still open. Pick up where you stopped; your earlier "
         "turn's last message was no report, so this turn's final message must cover the whole assignment"
@@ -732,7 +733,7 @@ def continue_prompt(assignment: Assignment, ledger: str, interrupted: bool = Fal
         f"So far it took {ledger}.\n"
         "Finish it now. Your final message is the report. If you have to start another slow job for it, first put in "
         "everything that job should check, then end your turn: you continue when it ends."
-    )
+    ) + (f"\n\nYour session was started anew, so here is the original order again:\n\n{order}" if order else "")
 
 
 RESTART_NOTE = (
@@ -749,6 +750,26 @@ LIMIT_NOTE = (
     "its last step may be half done. Look at where the work stands (git status, your steps above), then go on "
     "with the same assignment. Nothing has to be started over."
 )
+LIMIT_REASONS = {"five_hour": "5-hour limit", "seven_day": "weekly limit", "overload": "provider overloaded", "limit": "usage limit"}
+
+
+def limit_notice(wait: dict, assignment_id: int, timezone: str) -> str:
+    """The one notice of a waiting period in the agent's chat (the UI words it from the same fields): account,
+    reason, expected end."""
+    reason = LIMIT_REASONS.get(wait["reason"]) or ("model limit" if wait["reason"].startswith("seven_day_") else wait["reason"].replace("_", " "))
+    who = f"{wait['account']} · {reason}" if wait.get("account") else reason
+    try:
+        zone = ZoneInfo(timezone)
+    except Exception:
+        zone = ZoneInfo("UTC")
+    at = datetime.fromtimestamp(wait["until"], zone).strftime("%a %H:%M") if wait.get("until") else None
+    if wait["reason"] == "overload":
+        end = f"retrying at {at}" if at else "retrying now"
+    else:
+        end = f"goes on around {at}" if at else "goes on with another subscription"
+    return f"Assignment #{assignment_id} waits ({who}): {end}, retry {wait['tries']} of {wait['of']}."
+
+
 RESUME_NOTE ="You were paused and are enabled again. Go on with your open assignment where you stopped; your last message says where that is."
 
 

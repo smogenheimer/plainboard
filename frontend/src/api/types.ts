@@ -302,6 +302,19 @@ export interface Assignment {
   created_at: string;
   finished_at: string | null;
   scratchpad?: string | null;
+  /** Waiting for a usage limit or after an overload (#5): reason, subscription, until when; "resumed" once its turn goes on. */
+  limit_wait?: LimitWait | null;
+}
+
+/** Why an assignment waits for a usage limit or after an overload (#5): the reason (a limit window, "limit" or
+ * "overload"), the subscription, until when (unix seconds; null: it goes on at once) and which retry this is. */
+export interface LimitWait {
+  reason: string;
+  account: string | null;
+  until: number | null;
+  tries?: number;
+  of?: number;
+  resumed?: boolean;
 }
 
 export interface DecisionOption {
@@ -342,7 +355,7 @@ export interface Message {
   id: number;
   conversation_id: number;
   role: "user" | "assistant" | "system";
-  kind: "text" | "tool" | "summary" | "event" | "error" | "files";
+  kind: "text" | "tool" | "summary" | "event" | "error" | "files" | "limit";
   content: string;
   meta: Record<string, any>;
   run_id: number | null;
