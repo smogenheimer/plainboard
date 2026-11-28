@@ -384,7 +384,8 @@ async def decide(session: AsyncSession, runs, proposal: Proposal, action: str, u
             )
             await session.commit()
             raise
-        proposal.result = "Replaced by a changed proposal"
+        # no run: no model will make a new proposal, so it stays closed and says nothing was changed
+        proposal.result = "Replaced by a changed proposal" if run is not None else "Closed unchanged: the supervisor had no model for the change"
         await session.commit()
         await _tell(session, proposal)
         return proposal, run, plain

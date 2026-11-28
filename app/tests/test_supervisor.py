@@ -130,6 +130,23 @@ def test_without_room_it_answers_with_the_plain_status(client, project, monkeypa
     assert "plain status" in _answer(client)
 
 
+def test_a_change_without_room_closes_the_proposal_unchanged(client, project, monkeypatch):
+    import time
+
+    from plainboard.services import accounts
+
+    _say(client, _tool("propose_ticket", project="Demo Project", title="Meter"))
+    (proposal,) = client.get("/api/supervisor/proposals", params={"open": True}).json()
+
+    async def used_up(session, agent, where=None):
+        return int(time.time()) + 3600
+
+    monkeypatch.setattr(accounts, "used_up_until", used_up)
+    out = client.post(f"/api/supervisor/proposals/{proposal['id']}", json={"action": "change", "text": "priority low"}).json()
+    assert out["proposal"]["status"] == "declined" and out["sent"]["run_id"] is None
+    assert "unchanged" in out["proposal"]["result"] and "Replaced" not in out["proposal"]["result"]
+
+
 def test_start_fresh(client, project):
     _say(client, "SAY hello")
     _say(client, _tool("propose_ticket", project="Demo Project", title="Old"))
