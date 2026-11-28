@@ -78,3 +78,78 @@ def test_without_the_gate_nothing_changes(client, project):
     land_tick(client)
     finish_check(client, fake)
     assert len(fake.land_specs) == 1
+
+
+def tie(client, branch: str, task_id: int) -> None:
+    from plainboard.db import sessionmaker
+    from plainboard.models import Landing
+    from sqlalchemy import update
+
+    async def run():
+        async with sessionmaker()() as s:
+            await s.execute(update(Landing).where(Landing.branch == branch).values(task_id=task_id))
+            await s.commit()
+
+    client.portal.call(run)
+
+
+def upload(client, task_id: int, name: str, content: bytes = b"png") -> int:
+    resp = client.post(f"/api/tasks/{task_id}/attachments", files={"files": (name, content, "image/png")})
+    assert resp.status_code == 201, resp.text
+    return resp.json()[0]["id"]
+
+
+def test_the_review_shows_the_diff_summary_and_asks_on_every_ticket_of_the_train(client, project):
+    from plainboard_protocol import BranchSummary, ChangedFile
+
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a", "feat-b"])
+    fake.summaries = {
+        "feat-a": BranchSummary(files=[ChangedFile(path="app/menu.py", added=30, deleted=2)], file_count=1, insertions=30, deletions=2, subjects=["Add the main menu"]),
+        "feat-b": BranchSummary(files=[ChangedFile(path="app/hud.py", added=4, deleted=1)], file_count=1, insertions=4, deletions=1, subjects=["Show the score"]),
+    }
+    gate(client, pid)
+    menu = client.post(f"/api/projects/{pid}/tasks", json={"title": "Main menu", "status": "in_progress"}).json()
+    hud = client.post(f"/api/projects/{pid}/tasks", json={"title": "Score in the HUD", "status": "in_progress"}).json()
+    tie(client, "feat-a", menu["id"])
+    tie(client, "feat-b", hud["id"])
+    upload(client, menu["id"], "menu.png")
+    current = upload(client, menu["id"], "menu.png", b"png2")  # the newer version: only it counts
+    shot = upload(client, hud["id"], "hud.png")
+    land_tick(client)
+    finish_check(client, fake)
+    assert fake.land_specs == []
+    first, second = review_of(client, menu["id"]), review_of(client, hud["id"])
+    for review in (first, second):
+        assert review["status"] == "open"
+        details = review["details"]
+        assert "app/menu.py +30 -2" in details and "Add the main menu" in details and "app/hud.py +4 -1" in details and "Show the score" in details
+        assert f"#{menu['number']} Main menu" in details and f"#{hud['number']} Score in the HUD" in details
+    assert first["attachment_ids"] == [current] and second["attachment_ids"] == [shot]
+    for task in (menu, hud):  # both wait for the user, not for the check
+        assert client.get(f"/api/tasks/{task['id']}").json()["waiting_on"] == "you"
+
+    # Answered on one ticket, answered on both: it lands once.
+    assert client.post(f"/api/decisions/{second['id']}/answer", json={"option_index": 0}).status_code == 200
+    assert review_of(client, menu["id"])["status"] == "answered"
+    land_tick(client)
+    wait_for(lambda: idle(client, pid_of(client)))
+    (landed,) = fake.land_specs
+    assert sorted(landed.delete_branches) == ["feat-a", "feat-b"]
+
+
+def test_a_branch_without_a_ticket_waits_for_the_review_too(client, project):
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a"])
+    gate(client, pid)
+    land_tick(client)
+    finish_check(client, fake)
+    assert fake.land_specs == []
+    (ticket,) = [t for t in client.get(f"/api/projects/{pid}/tasks").json() if t["title"].startswith("Review: land feat-a")]
+    review = review_of(client, ticket["id"])
+    assert review["status"] == "open" and "feat-a" in review["details"]
+    assert client.get(f"/api/tasks/{ticket['id']}").json()["waiting_on"] == "you"
+    assert client.post(f"/api/decisions/{review['id']}/answer", json={"option_index": 0}).status_code == 200
+    land_tick(client)
+    wait_for(lambda: idle(client, pid_of(client)))
+    assert len(fake.land_specs) == 1

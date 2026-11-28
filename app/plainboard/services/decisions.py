@@ -50,6 +50,7 @@ async def create(
     no_evidence_reason: str = "",
     announce: bool = False,
     announced_id: int | None = None,
+    train_id: int | None = None,
 ) -> Decision:
     """``evidence``: a decision or review must show what it is about (#20): an attachment or a link, else
     ``no_evidence_reason`` says why there is none (shown to the user). An action asks the user for it instead.
@@ -94,7 +95,7 @@ async def create(
             setattr(decision, key, value)
         decision.created_at = utcnow()
     else:
-        decision = Decision(project_id=task.project_id, task_id=task.id, requested_by_agent_id=agent_id, **values)
+        decision = Decision(project_id=task.project_id, task_id=task.id, requested_by_agent_id=agent_id, train_id=train_id, **values)
         session.add(decision)
     await session.commit()
     await _publish(session, decision, task)
@@ -125,17 +126,23 @@ async def answer(
         raise ServiceError("Pick an option or write an answer")
     if option_index is not None and option_index >= len(decision.options):
         raise ServiceError("Unknown option")
-    await pin_current(session, decision)
-    decision.status = DecisionStatus.ANSWERED
-    decision.answer_option = option_index
-    decision.answer_text = text
-    decision.answered_by = by
-    decision.answered_at = utcnow()
+    together = [decision]
+    if decision.train_id is not None:  # a train's review asks on each of its tickets (#31): answered on one, answered on all
+        others = select(Decision).where(Decision.train_id == decision.train_id, Decision.id != decision.id, Decision.status == DecisionStatus.OPEN).order_by(Decision.id)
+        together += list(await session.scalars(others))
+    for one in together:
+        await pin_current(session, one)
+        one.status = DecisionStatus.ANSWERED
+        one.answer_option = option_index
+        one.answer_text = text
+        one.answered_by = by
+        one.answered_at = utcnow()
     await session.commit()
-    task = await board_service.get_task(session, decision.task_id)
-    # The comment keeps the outcome in the ticket history that agents read.
-    await board_service.add_comment(session, task, f"**Decision:** {decision.question}\n\n{answer_summary(decision)}", author_kind=by, agent_id=agent_id, author_name=author_name, mention_text=answer_summary(decision))
-    await _publish(session, decision, task)
+    for one in together:
+        task = await board_service.get_task(session, one.task_id)
+        # The comment keeps the outcome in the ticket history that agents read.
+        await board_service.add_comment(session, task, f"**Decision:** {one.question}\n\n{answer_summary(one)}", author_kind=by, agent_id=agent_id, author_name=author_name, mention_text=answer_summary(one))
+        await _publish(session, one, task)
     return decision
 
 
