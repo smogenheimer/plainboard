@@ -4,11 +4,11 @@ import type { Attachment } from "../api/types";
 import { Modal, Segmented } from "./ui";
 
 /** An image against the version it replaced (#21): one over the other with a slider, or side by side. */
-export function CompareVersions({ older, newer, onClose }: { older: Attachment; newer: Attachment; onClose: () => void }) {
+export function CompareVersions({ older, newer, onClose, source }: { older: Attachment; newer: Attachment; onClose: () => void; source?: (a: Attachment) => string }) {
   const { t } = useTranslation();
   const [mode, setMode] = useState<"slider" | "side">("slider");
   const [at, setAt] = useState(50);
-  const src = (a: Attachment) => `/api/attachments/${a.id}`;
+  const src = source ?? ((a: Attachment) => `/api/attachments/${a.id}`); // the Mini App gives its own (#26)
   const label = (a: Attachment) => t("ticket.versionLabel", { version: a.version ?? 1, name: a.filename });
   return (
     <Modal open onClose={onClose} width="max-w-5xl" title={t("ticket.compareTitle", { name: newer.filename })}>

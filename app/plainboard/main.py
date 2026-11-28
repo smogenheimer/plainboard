@@ -9,7 +9,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .api import accounts, auth, browser, chat, docs, docs_api, docs_public, ideas, internal, knowledge, mcp_server, preview, projects, public, questions, repositories, runners, secrets, system, tasks, telegram, todos, tokens, users, ws
+from .api import accounts, auth, browser, chat, docs, docs_api, docs_public, ideas, internal, knowledge, mcp_server, preview, projects, public, questions, repositories, runners, secrets, system, tasks, telegram, telegram_app, todos, tokens, users, ws
 from .api.deps import authorize
 from .api.guard import Guard
 from .config import get_config
@@ -104,7 +104,7 @@ async def lifespan(app: FastAPI):
 
 
 # Every route of these is checked against its rule in services/access.py before it runs.
-API_MODULES = (auth, system, telegram, accounts, users, tokens, projects, public, docs_public, docs_api, repositories, runners, secrets, tasks, todos, chat, questions, ideas, docs, knowledge, internal)
+API_MODULES = (auth, system, telegram, telegram_app, accounts, users, tokens, projects, public, docs_public, docs_api, repositories, runners, secrets, tasks, todos, chat, questions, ideas, docs, knowledge, internal)
 
 
 def create_app() -> FastAPI:
@@ -155,6 +155,8 @@ def _mount_spa(app: FastAPI, static_dir: Path) -> None:
         candidate = (static_dir / path).resolve()
         if path and candidate.is_file() and static_dir.resolve() in candidate.parents:
             return FileResponse(candidate, headers=headers)
+        if path.rstrip("/") == "tg" and (static_dir / "tg.html").exists():  # the Telegram Mini App (#26)
+            return FileResponse(static_dir / "tg.html", headers=headers)
         return FileResponse(index, headers=headers)
 
 

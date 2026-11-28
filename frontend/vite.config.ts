@@ -8,7 +8,7 @@ export default defineConfig({
   build: {
     chunkSizeWarningLimit: 1000, // single local app; one bundle is fine
     // The app, and the served doc sites (#118): the server fills docs.html with the page (app/plainboard/api/docs_public.py).
-    rollupOptions: { input: { main: "index.html", docs: "docs.html" } },
+    rollupOptions: { input: { main: "index.html", docs: "docs.html", tg: "tg.html" } }, // tg: the Telegram Mini App (#26)
   },
   server: {
     proxy: {

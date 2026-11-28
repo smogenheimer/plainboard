@@ -604,6 +604,29 @@ Telegram.
 PlainBoard asks Telegram for new messages itself (long polling), so nothing has to be reachable from outside.
 `/status` sends the status anew. Removing the token removes the link as well.
 
+### The Mini App
+
+With **Mini App address** set to a public `https://` address of this PlainBoard, the bot's menu button and
+the status message open an app inside Telegram: the status, every request for you with all its pictures and
+the comparison with the previous version, answered in place. It signs in with what Telegram signs for the
+linked account (no password, no cookie); nobody else gets in.
+
+PlainBoard itself can stay private: the public address only has to forward three paths to it, and the proxy
+answers everything else with 404. With Caddy:
+
+```
+board.example.com {
+    @tg path /tg /tg/* /assets/* /api/telegram/app/*
+    handle @tg {
+        reverse_proxy 127.0.0.1:8080
+    }
+    respond 404
+}
+```
+
+With nginx, a `location` for each of `/tg`, `/assets/` and `/api/telegram/app/` as in
+[Behind a reverse proxy](#behind-a-reverse-proxy), and `return 404;` for `/`.
+
 ## MCP server: PlainBoard in your own AI client
 
 PlainBoard is an MCP server itself, so you can work with it from Claude Desktop, Claude Code, Cursor or
