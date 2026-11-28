@@ -87,7 +87,7 @@ export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: 
             <span className="line-clamp-3">{task.user_action}</span>
           </p>
         )}
-        {task.open_decisions > 0 && (
+        {task.open_decisions > (task.user_action ? 1 : 0) && (
           <p className="mt-1.5">
             <ForYouPlate>{t("decision.title")}</ForYouPlate>
           </p>

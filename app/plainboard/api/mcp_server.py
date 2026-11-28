@@ -305,14 +305,6 @@ async def add_comment(project: ProjectRef, number: Number, body: Annotated[str, 
     return f"Comment added to #{number}."
 
 
-@tool("Mark what a ticket waited for you to do (user action) as done.", read=False)
-async def user_action_done(project: ProjectRef, number: Number, note: Annotated[str, Field(description="What you did or found")] = "") -> str:
-    async with sessionmaker()() as session:
-        task = await ticket_of(session, await project_of(session, project), number)
-    await api("POST", f"/api/tasks/{task.id}/user-action/done", json={"note": note})
-    return f"#{number}: user action done."
-
-
 # --- decisions ------------------------------------------------------------------------------
 
 

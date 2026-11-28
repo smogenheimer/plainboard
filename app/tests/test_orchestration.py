@@ -1172,8 +1172,10 @@ def test_manager_marks_and_sorts_the_board(client, project):
     assert client.get(f"/api/projects/{pid}").json()["label_colors"] == {"bug": "red"}
     assert next(t for t in board if t["number"] == 1)["user_action"] == "Test it on a phone"
 
-    url = f"/api/tasks/{tickets[0]['id']}/user-action/done"
-    assert client.post(url, json={"note": "works"}).json()["user_action"] == ""
+    action = next(d for d in client.get(f"/api/tasks/{tickets[0]['id']}").json()["decisions"] if d["kind"] == "action")
+    url = f"/api/decisions/{action['id']}/answer"
+    assert client.post(url, json={"text": "works"}).json()["status"] == "answered"
+    assert client.get(f"/api/tasks/{tickets[0]['id']}").json()["user_action"] == ""
     assert client.post(url, json={}).status_code == 400
     assert "Test it on a phone" in client.get(f"/api/tasks/{tickets[0]['id']}").json()["comments"][-1]["body"]
     wait_for(lambda: idle(client, pid))

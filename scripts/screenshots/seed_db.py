@@ -21,7 +21,7 @@ s.execute(update(m.Project).where(m.Project.id == P).values(label_colors={"backe
 status = {5: "todo", 6: "todo", 7: "todo", 8: "in_progress", 9: "in_progress", 10: "in_progress", 16: "in_progress", 11: "review", 12: "review", 13: "done", 14: "done", 15: "done"}
 for n, st in status.items():
     tasks[n].status = st; tasks[n].position = n * 1024
-tasks[11].user_action = "Add the pizzeria API key under Project settings, Secrets, then tell the manager."
+s.add(m.Decision(project_id=P, task_id=tasks[11].id, kind="action", requested_by_agent_id=MGR, question="Add the pizzeria API key under Project settings, Secrets, then tell the manager.", options=[], attachment_ids=[]))
 tasks[12].customer_title = "Leaderboard"; tasks[14].customer_title = "Results page"
 tasks[10].customer_title = "Plan pizza night in one place"
 tasks[10].customer_description = "Who comes, which pizzeria and when to order, on one page."

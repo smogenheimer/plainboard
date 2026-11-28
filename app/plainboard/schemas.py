@@ -755,10 +755,6 @@ class TaskUpdate(BaseModel):
     archived: bool | None = None
 
 
-class UserActionDone(BaseModel):
-    note: str = ""
-
-
 class TaskOut(ORM):
     id: int
     project_id: int

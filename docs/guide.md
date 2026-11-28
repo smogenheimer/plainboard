@@ -607,8 +607,8 @@ works on tickets, chats and notes), with the same limits as in the browser. A re
 token changes nothing. Ask your client e.g. "What is open on the Kiosk board?" or "Tell the manager
 of Kiosk to look at #12, then show me its answer". Its tools: `list_projects`, `board_summary`,
 `list_tickets`, `get_ticket`, `get_comments`, `create_ticket`, `update_ticket` (move, labels,
-priority, customer texts, archive), `start_ticket`, `add_comment`, `user_action_done`,
-`list_decisions`, `answer_decision`, `list_agents`, `chat` and `wait_for_reply` (a message to the
+priority, customer texts, archive), `start_ticket`, `add_comment`,
+`list_decisions` and `answer_decision` (decisions, reviews and what only you can do: answering one of those marks it done), `list_agents`, `chat` and `wait_for_reply` (a message to the
 manager, then its answer, waiting up to 50 seconds per call), `read_chat`, `list_assignments`,
 `list_runs`, `in_flight` (work, branches on their way, trains), `list_notes`, `get_note`,
 `create_note`, `update_note`, `list_schedules`, `search_history` (where semantic search is on),

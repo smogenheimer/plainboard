@@ -26,7 +26,6 @@ from ..schemas import (
     TaskDetail,
     TaskOut,
     TaskUpdate,
-    UserActionDone,
 )
 from ..services import board as board_service
 from ..services import decisions as decision_service
@@ -100,16 +99,6 @@ async def start_task(task_id: int, session: Session, runs: Runs, who: Who) -> Ru
     task = await board_service.get_task(session, task_id)
     run = await runs.hand_ticket(session, task, await user_service.author(session, who.user, task.project_id))
     return RunOut.model_validate(run)
-
-
-@router.post("/tasks/{task_id}/user-action/done", response_model=TaskOut)
-async def user_action_done(task_id: int, body: UserActionDone, session: Session, runs: Runs, who: Who) -> TaskOut:
-    task = await board_service.get_task(session, task_id)
-    author = await user_service.author(session, who.user, task.project_id)
-    action = await board_service.finish_user_action(session, task, body.note, author)
-    await runs.user_action_done(session, task, action.question, body.note, author)
-    (out,) = await board_service.task_outs(session, [task])
-    return out
 
 
 @router.get("/projects/{project_id}/stats", response_model=StatsOut)

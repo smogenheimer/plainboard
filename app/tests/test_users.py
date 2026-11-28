@@ -163,7 +163,8 @@ def test_what_a_person_does_on_a_ticket_reaches_the_agents_with_the_name(client,
     as_admin(client)
     assert client.patch(f"/api/tasks/{task['id']}", json={"user_action": "Try it on a node"}).status_code == 200
     sign_in(client, "luchs", "luchs-password")
-    assert client.post(f"/api/tasks/{task['id']}/user-action/done", json={"note": "works"}).status_code == 200
+    action = next(d for d in client.get(f"/api/tasks/{task['id']}").json()["decisions"] if d["kind"] == "action" and d["status"] == "open")
+    assert client.post(f"/api/decisions/{action['id']}/answer", json={"text": "works"}).status_code == 200
     wait_for(lambda: idle(client, pid) and "finished" in fake.specs[-1].prompt)
     assert f'User Luchs finished "Try it on a node" on ticket #{task["number"]}: works' in fake.specs[-1].prompt
     assert client.get(f"/api/tasks/{task['id']}").json()["comments"][-1]["author_name"] == "Luchs"
