@@ -212,6 +212,8 @@ export interface Task {
   labels: string[];
   user_action: string;
   archived_at: string | null;
+  /** When it last moved to done; null outside done. */
+  done_at?: string | null;
   created_by_agent_id: number | null;
   created_at: string;
   updated_at: string;

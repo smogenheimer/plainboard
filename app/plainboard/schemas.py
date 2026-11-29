@@ -791,6 +791,7 @@ class TaskOut(ORM):
     labels: list[str]
     user_action: str = ""  # what only the user can do: its open request of kind action (board.open_actions)
     archived_at: UTCDateTime | None = None
+    done_at: UTCDateTime | None = None  # when it last moved to done (task_transitions); None outside done
     created_by_agent_id: int | None
     created_at: UTCDateTime
     updated_at: UTCDateTime

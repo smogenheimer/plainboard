@@ -35,6 +35,7 @@
     "setupCreate": "Create account"
   },
   "nav": {
+    "resizeSidebar": "Drag to resize, double-click to reset",
     "board": "Board",
     "ideas": "Ideas",
     "team": "Team",
@@ -628,6 +629,7 @@
       "stopped": "stopped"
     },
     "limits": {
+      "refresh": "Update usage limits",
       "ring": "Plan limit {{percent}}% used",
       "five_hour": "5-hour limit",
       "seven_day": "Weekly limit",

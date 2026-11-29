@@ -664,10 +664,12 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
     actions = await open_actions(session, ids)
     pauses = await _pauses(session, {t.project_id for t in tasks})
     times = await ticket_times(session, ids, OPEN_ASSIGNMENT_STATUSES)
+    done_at = await _done_times(session, [t for t in tasks if t.status == TaskStatus.DONE])
     out = []
     for task in tasks:
         item = TaskOut.model_validate(task)
         item.user_action = actions.get(task.id, "")
+        item.done_at = done_at.get((task.project_id, task.number))
         if (spent := times.get(task.id)) is not None:
             item.work_seconds, item.working_since, item.waiting_job = spent.seconds, spent.since, spent.job
         item.landing = landing.get(task.id) if task.id not in active and task.id not in manager_busy else None
@@ -681,6 +683,18 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
         item.waiting_on, item.waiting_reason = waiting_on(item, pauses.get(task.project_id))
         out.append(item)
     return out
+
+
+async def _done_times(session: AsyncSession, tasks: list[Task]) -> dict[tuple[int, int], datetime]:
+    """When each ticket on done last moved there, from its transitions."""
+    if not tasks:
+        return {}
+    q = (
+        select(TaskTransition.project_id, TaskTransition.task_number, func.max(TaskTransition.at))
+        .where(TaskTransition.project_id.in_({t.project_id for t in tasks}), TaskTransition.task_number.in_({t.number for t in tasks}), TaskTransition.status == TaskStatus.DONE)
+        .group_by(TaskTransition.project_id, TaskTransition.task_number)
+    )
+    return {(pid, number): at for pid, number, at in (await session.execute(q)).all()}
 
 
 WAITING_STATUSES = (TaskStatus.TODO, TaskStatus.IN_PROGRESS, TaskStatus.REVIEW)

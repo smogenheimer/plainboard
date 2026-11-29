@@ -340,6 +340,10 @@ function UpdateNotice({ wide }: { wide: boolean }) {
 }
 
 const MIN_PANEL = 340;
+const SIDE_WIDTH = 184; // w-46, the default
+const MIN_SIDE = 160;
+const MAX_SIDE = 360;
+const clampSide = (w: number) => Math.min(MAX_SIDE, Math.max(MIN_SIDE, Math.round(w)));
 const NO_AGENTS: Agent[] = [];
 
 function ProjectWorkspace({
@@ -390,6 +394,7 @@ function ProjectWorkspace({
     "plainboard.panelWidth",
     380,
   );
+  const [sideWidth, setSideWidth] = useStored<number>("plainboard.sideWidth", SIDE_WIDTH);
   const [openTaskId, setOpenTaskId] = useState<number | null>(() => {
     const task = linked.task && (!linked.project || linked.project === project.id) ? linked.task : null;
     linked.task = null;
@@ -528,6 +533,20 @@ function ProjectWorkspace({
     window.addEventListener("pointerup", onUp);
   };
 
+  const startSideResize = (e: ReactPointerEvent) => {
+    e.preventDefault();
+    const left = e.currentTarget.parentElement?.getBoundingClientRect().left ?? 0;
+    const onMove = (ev: PointerEvent) => setSideWidth(clampSide(ev.clientX - left));
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      document.body.style.cursor = "";
+    };
+    document.body.style.cursor = "col-resize";
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
   const showPanel =
     isDesktop && panelOpen && view !== "chat" && activeChatId !== null;
   const width = Math.min(
@@ -559,11 +578,23 @@ function ProjectWorkspace({
         {isDesktop && (
           <aside
             data-part="side"
+            style={wide ? { width: clampSide(sideWidth) } : undefined}
             className={clsx(
-              "flex shrink-0 flex-col border-r border-line",
-              wide ? "w-46" : "w-[50px]",
+              "relative flex shrink-0 flex-col border-r border-line",
+              !wide && "w-[50px]",
             )}
           >
+            {wide && (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label={t("nav.resizeSidebar")}
+                title={t("nav.resizeSidebar")}
+                onPointerDown={startSideResize}
+                onDoubleClick={() => setSideWidth(SIDE_WIDTH)}
+                className="absolute inset-y-0 -right-1.5 z-20 w-3 cursor-col-resize hover:bg-fg/15"
+              />
+            )}
             <div
               className={clsx(
                 "flex h-12 shrink-0 items-center",

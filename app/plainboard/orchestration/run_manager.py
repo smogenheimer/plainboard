@@ -1173,11 +1173,14 @@ class RunManager:
         except Exception:
             log.warning("Could not refresh limits for account %s", account_id, exc_info=True)
 
-    async def read_limits_now(self) -> None:
+    async def read_limits_now(self, min_gap: float = 0) -> None:
         """Read the plan limits of every subscription at once, also of those that reported a moment
-        ago: a plan topped up shows only in a new reading (the limit pause ends with it)."""
+        ago: a plan topped up shows only in a new reading (the limit pause ends with it).
+        ``min_gap``: seconds since the last reading below which none is made (a person's button)."""
         if self._limits_task and not self._limits_task.done():
             await asyncio.gather(self._limits_task, return_exceptions=True)
+        if min_gap and self._limits_asked and time.monotonic() - self._limits_asked < min_gap:
+            return
         self._limits_asked = time.monotonic()
         await self._refresh_limits(force=True)
 

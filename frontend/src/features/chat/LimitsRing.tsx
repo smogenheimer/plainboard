@@ -1,10 +1,13 @@
 import clsx from "clsx";
 import type { TFunction } from "i18next";
-import { TriangleAlert } from "lucide-react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { RefreshCw, TriangleAlert } from "lucide-react";
 import { useRef, useState } from "react";
+import { api, errorMessage } from "../../api/client";
 import { useTranslation } from "react-i18next";
-import { useAccounts, useLimits } from "../../api/queries";
-import type { AccountLimits, LimitForecast, LimitWindow } from "../../api/types";
+import { qk, useAccounts, useLimits } from "../../api/queries";
+import type { AccountLimits, Limits, LimitForecast, LimitWindow } from "../../api/types";
+import { Button } from "../../components/ui";
 import { timeAgo, whenAhead } from "../../lib/format";
 import { useDismiss, useInView } from "../../lib/hooks";
 import { useShell } from "../layout/shell-context";
@@ -128,6 +131,11 @@ function Ring({ account, available = true }: { account?: AccountLimits; availabl
   useDismiss(ref, open, () => setOpen(false));
   const use = useApiUse(useAccounts().data?.find((a) => a.id === account?.account_id && !account.available)); // #140: when an API access runs
   const budget = useBudget(account);
+  const qc = useQueryClient();
+  const refresh = useMutation({
+    mutationFn: () => api.post<Limits>("/limits/refresh"),
+    onSuccess: (data) => qc.setQueryData(qk.limits, data),
+  });
 
   const windows = account?.windows ?? [];
   const forecasts = account?.forecasts ?? [];
@@ -168,6 +176,12 @@ function Ring({ account, available = true }: { account?: AccountLimits; availabl
             </p>
           )}
           {account?.updated_at && <p className="text-fg-3">{t("chat.limits.updated", { when: timeAgo(fromUnix(account.updated_at)) })}</p>}
+          {account?.available && (
+            <Button size="sm" className="w-full" loading={refresh.isPending} icon={<RefreshCw className="size-3.5" />} onClick={() => refresh.mutate()}>
+              {t("chat.limits.refresh")}
+            </Button>
+          )}
+          {refresh.isError && <p role="alert" className="text-you-fg">{errorMessage(refresh.error)}</p>}
         </div>
       )}
     </div>
