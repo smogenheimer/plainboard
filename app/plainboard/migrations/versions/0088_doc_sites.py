@@ -6,6 +6,8 @@ Revises: 0087
 import sqlalchemy as sa
 from alembic import op
 
+from plainboard.migrations.constraints import drop_foreign_keys
+
 revision = "0088"
 down_revision = "0087"
 branch_labels = None
@@ -130,11 +132,11 @@ def downgrade() -> None:
         op.execute("ALTER TABLE search_documents DROP COLUMN IF EXISTS doc_page_id")
     with op.batch_alter_table("agents") as batch:
         batch.drop_index("ix_agents_doc_site_id")
-        batch.drop_constraint("agents_doc_site_id_fkey", type_="foreignkey")
+        drop_foreign_keys(batch, "agents", "doc_site_id")
         batch.drop_column("doc_site_id")
     with op.batch_alter_table("attachments") as batch:
         batch.drop_index("ix_attachments_doc_site_id")
-        batch.drop_constraint("attachments_doc_site_id_fkey", type_="foreignkey")
+        drop_foreign_keys(batch, "attachments", "doc_site_id")
         batch.drop_column("doc_site_id")
     op.drop_table("doc_watch")
     op.drop_table("doc_translations")

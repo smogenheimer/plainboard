@@ -7,6 +7,8 @@ A project can name the subscription its agents run on. An installation that alre
 has been set up by hand: it is not asked to go through the basic settings again.
 """
 from alembic import op
+
+from plainboard.migrations.constraints import drop_foreign_keys
 import sqlalchemy as sa
 
 revision = "0040"
@@ -27,5 +29,5 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     with op.batch_alter_table("projects") as batch:
-        batch.drop_constraint("fk_projects_account_id", type_="foreignkey")
+        drop_foreign_keys(batch, "projects", "account_id")
         batch.drop_column("account_id")

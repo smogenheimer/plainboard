@@ -11,6 +11,8 @@ import os
 from datetime import UTC, datetime
 
 from alembic import op
+
+from plainboard.migrations.constraints import drop_foreign_keys
 import sqlalchemy as sa
 
 revision = "0018"
@@ -97,7 +99,7 @@ def downgrade() -> None:
     with op.batch_alter_table("conversations") as batch:
         batch.drop_column("account_key")
     with op.batch_alter_table("agents") as batch:
-        batch.drop_constraint("fk_agents_account_id", type_="foreignkey")
+        drop_foreign_keys(batch, "agents", "account_id")
         batch.drop_column("account_id")
     op.drop_table("accounts")
     op.execute("DELETE FROM settings WHERE key = 'provider_limits'")

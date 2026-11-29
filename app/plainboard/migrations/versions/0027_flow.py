@@ -7,6 +7,8 @@ Also lowers the context limit of agents that still have the old default (every t
 whole context, so a large one made each turn expensive) and runs the default tidy-up once a day.
 """
 from alembic import op
+
+from plainboard.migrations.constraints import drop_foreign_keys
 import sqlalchemy as sa
 
 revision = "0027"
@@ -100,8 +102,7 @@ def downgrade() -> None:
         batch.drop_column("pull_request_id")
     with op.batch_alter_table("jobs") as batch:
         batch.drop_index("ix_jobs_assignment_id")
-        batch.drop_constraint("fk_jobs_assignment_id", type_="foreignkey")
+        drop_foreign_keys(batch, "jobs", "assignment_id")
         batch.drop_column("assignment_id")
-    op.drop_index("ix_pull_requests_status", table_name="pull_requests")
-    op.drop_index("ix_pull_requests_project_id", table_name="pull_requests")
+    # Its indexes go with it; on a new PostgreSQL database they are named after landings (0028).
     op.drop_table("pull_requests")

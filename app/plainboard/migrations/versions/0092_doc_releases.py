@@ -6,6 +6,8 @@ Revises: 0091
 import sqlalchemy as sa
 from alembic import op
 
+from plainboard.migrations.constraints import drop_foreign_keys
+
 revision = "0092"
 down_revision = "0091"
 branch_labels = None
@@ -52,7 +54,7 @@ def downgrade() -> None:
     op.execute("DELETE FROM doc_pages WHERE until_seq IS NOT NULL")
     with op.batch_alter_table("doc_pages") as batch:
         batch.drop_index("ix_doc_pages_page_key")
-        batch.drop_constraint("fk_doc_pages_page_key", type_="foreignkey")
+        drop_foreign_keys(batch, "doc_pages", "page_key")
         batch.drop_column("until_seq")
         batch.drop_column("since_seq")
         batch.drop_column("page_key")
