@@ -8,13 +8,15 @@ import shlex
 
 from pydantic import BaseModel, Field
 
-from ..models import Assignment, JobStatus, Landing, LandingStatus, Repository, Run, utcnow
+from ..models import Assignment, JobStatus, Landing, LandingStatus, Repository, Run, Task, utcnow
 from ..orchestration import prompts
 from ..orchestration.runner_client import RunnerError
+from ..services import board as board_service
 from ..services import flow_check as flow_check_service
 from ..services import flow_log
 from ..services import landings as landing_service
 from ..services import permissions
+from ..services import proof as proof_service
 from ..services import repositories as repo_service
 from ..services import reviews as review_service
 from ..services import timing as timing_service
@@ -130,6 +132,17 @@ async def _quick_check(ctx: ToolContext, repo: Repository, branch: str, head: st
     MergeWhenGreenArgs,
 )
 async def merge_when_green(ctx: ToolContext, args: MergeWhenGreenArgs) -> str:
+    text = await _hand_over(ctx, args)
+    task_id = ctx.run.task_id
+    if task_id is None and (run := await ctx.session.get(Run, ctx.run.run_id)):
+        task_id = run.task_id
+    task = await ctx.session.get(Task, task_id) if task_id else None
+    if task and (lack := proof_service.missing(task, await board_service.list_attachments(ctx.session, task.id))):
+        text += f" Warning: ticket #{task.number} needs visual proof and has no {' and no '.join(lack)} picture: {proof_service.RULE}, then say so in your report."
+    return text
+
+
+async def _hand_over(ctx: ToolContext, args: MergeWhenGreenArgs) -> str:
     repo = await _repository(ctx, args.repository)
     if not landing_service.can_land(repo):
         raise ToolError(landing_service.UNAVAILABLE.format(name=repo.name))

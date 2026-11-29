@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 from pydantic import BaseModel, Field
 
 from ..models import Assignment, Task
-from ..schemas import CUSTOMER_DESCRIPTION_MAX, CUSTOMER_TITLE_MAX, USER_ACTION_MAX, CustomerTextIn, DecisionOption, LanguageCode, LabelColor, Priority, Status, TaskCreate, TaskUpdate
+from ..schemas import CUSTOMER_DESCRIPTION_MAX, CUSTOMER_TITLE_MAX, TEST_STEPS_MAX, USER_ACTION_MAX, CustomerTextIn, DecisionOption, LanguageCode, LabelColor, Priority, Status, TaskCreate, TaskUpdate
 from ..services import board as board_service
 from ..services import columns as column_service
 from ..services import decisions as decision_service
@@ -30,6 +30,8 @@ class TicketRef(BaseModel):
     number: int = Field(description="Ticket number (#)")
 
 
+PROOF = "The member attaches a before and an after picture"
+TEST_STEPS = "Markdown list: how to test it, from the design or acceptance criteria"
 CUSTOMER_TEXTS = "The other customer languages: code -> {title, description}; customer_title/description are the default language's"
 
 
@@ -42,6 +44,8 @@ class CreateTaskArgs(BaseModel):
     status: Status = "backlog"
     priority: Priority = "medium"
     labels: list[str] = Field(default_factory=list)
+    needs_visual_proof: bool = Field(default=False, description=PROOF)
+    test_steps: str = Field(default="", max_length=TEST_STEPS_MAX, description=TEST_STEPS)
 
 
 class CreateTasksArgs(BaseModel):
@@ -72,6 +76,13 @@ class UpdateTaskArgs(BaseModel):
     labels: list[str] | None = None
     user_action: str | None = Field(default=None, max_length=USER_ACTION_MAX, description="What only the user can do (e.g. test on a phone); highlights the ticket until done; empty = clear")
     column: str | None = Field(default=None, description="Custom board column of its (new) status by name; empty = the status's plain part")
+    needs_visual_proof: bool | None = Field(default=None, description=PROOF)
+    test_steps: str | None = Field(default=None, max_length=TEST_STEPS_MAX, description=TEST_STEPS)
+
+
+class SetTestStepsArgs(BaseModel):
+    number: int
+    test_steps: str = Field(max_length=TEST_STEPS_MAX, description=TEST_STEPS)
 
 
 class SortTicketsArgs(BaseModel):
@@ -196,6 +207,8 @@ async def get_comments(ctx: ToolContext, args: GetCommentsArgs) -> str:
 
 @tool("create_tasks", "Create one or more tickets (e.g. follow-ups you discovered). They land in backlog unless status given.", CreateTasksArgs)
 async def create_tasks(ctx: ToolContext, args: CreateTasksArgs) -> str:
+    if not ctx.agent.is_manager and any(t.needs_visual_proof for t in args.tickets):
+        raise ToolError("Only the manager or the user turns on needs_visual_proof.")
     items = [TaskCreate(**t.model_dump()) for t in args.tickets]
     tasks = await board_service.create_tasks(ctx.session, ctx.project.id, items, by_agent_id=ctx.agent.id)
     return f"Created {numbers_text(tasks)}."
@@ -211,6 +224,13 @@ async def update_task(ctx: ToolContext, args: UpdateTaskArgs) -> str:
     unmarked = args.status == "review" and task in await board_service.unmarked_in_review(ctx.session, ctx.project.id)
     action = (await board_service.open_actions(ctx.session, [task.id])).get(task.id, "")
     return f"Updated: {ticket_line(task, action, await column_service.names(ctx.session, ctx.project.id))}" + (REVIEW_HINT if unmarked else "")
+
+
+@tool("set_test_steps", "Write a ticket's test steps (the Tester follows them).", SetTestStepsArgs)
+async def set_test_steps(ctx: ToolContext, args: SetTestStepsArgs) -> str:
+    task = await board_service.get_task_by_number(ctx.session, ctx.project.id, args.number)
+    await board_service.update_task(ctx.session, task, TaskUpdate(test_steps=args.test_steps), agent_id=ctx.agent.id)
+    return f"Test steps of #{task.number} saved."
 
 
 @tool("update_tasks", "Apply the same change to many tickets at once: move, set priority, add/remove labels, archive.", UpdateTasksArgs, roles=(MANAGER,))

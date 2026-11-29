@@ -520,6 +520,10 @@ class Task(Timestamps, Base):
     created_by_agent_id: Mapped[int | None] = mapped_column(ForeignKey("agents.id", ondelete="SET NULL"))
     # A custom column of its status (#26, services/columns.py); None: the status's plain part. A status change clears it.
     column_id: Mapped[int | None] = mapped_column(ForeignKey("board_columns.id", ondelete="SET NULL"), index=True)
+    # Visual proof (#34): the member attaches a "before" and an "after" picture (services/board.proof_pair).
+    needs_visual_proof: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    # How to test it (#32): a markdown list from the design or the acceptance criteria, read by the Tester.
+    test_steps: Mapped[str] = mapped_column(Text, default="", server_default="")
 
 
 class BoardColumn(Base):

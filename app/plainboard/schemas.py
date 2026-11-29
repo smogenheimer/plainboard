@@ -763,6 +763,9 @@ class CustomerTextIn(BaseModel):
     description: str | None = Field(default=None, max_length=CUSTOMER_DESCRIPTION_MAX)
 
 
+TEST_STEPS_MAX = 10000
+
+
 class CustomerText(BaseModel):
     title: str = ""
     description: str = ""
@@ -780,6 +783,8 @@ class TaskCreate(BaseModel):
     status: Status = "backlog"
     priority: Priority = "medium"
     labels: list[str] = Field(default_factory=list)
+    needs_visual_proof: bool = False
+    test_steps: str = Field(default="", max_length=TEST_STEPS_MAX)
 
 
 class TaskUpdate(BaseModel):
@@ -795,6 +800,8 @@ class TaskUpdate(BaseModel):
     user_action: str | None = Field(default=None, max_length=USER_ACTION_MAX)
     archived: bool | None = None
     column_id: int | None = None  # a custom column of its (new) status (#26); None: the plain part
+    needs_visual_proof: bool | None = None
+    test_steps: str | None = Field(default=None, max_length=TEST_STEPS_MAX)
 
 
 class BoardColumnOut(ORM):
@@ -838,6 +845,8 @@ class TaskOut(ORM):
     labels: list[str]
     user_action: str = ""  # what only the user can do: its open request of kind action (board.open_actions)
     column_id: int | None = None  # a custom column of its status (#26, services/columns.py); None: the plain part
+    needs_visual_proof: bool = False  # #34: a "before" and an "after" picture belong to it
+    test_steps: str = ""  # #32: markdown list, how to test it
     archived_at: UTCDateTime | None = None
     done_at: UTCDateTime | None = None  # when it last moved to done (task_transitions); None outside done
     created_by_agent_id: int | None
