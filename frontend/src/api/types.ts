@@ -230,6 +230,8 @@ export interface Task {
   needs_visual_proof?: boolean;
   /** #32: markdown list, how to test it. */
   test_steps?: string;
+  /** The member it should go to when it starts (#30): a wish for the manager. */
+  preferred_agent_id?: number | null;
   archived_at: string | null;
   /** When it last moved to done; null outside done. */
   done_at?: string | null;

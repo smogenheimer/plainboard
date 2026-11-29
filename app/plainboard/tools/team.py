@@ -219,6 +219,10 @@ async def delegate(ctx: ToolContext, args: DelegateArgs) -> str:
     same = select(Assignment).where(Assignment.agent_id == target.id, Assignment.title == args.title, Assignment.status.in_(board_service.OPEN_ASSIGNMENT_STATUSES))
     if not args.parallel and (twin := await ctx.session.scalar(same.limit(1))):
         raise ToolError(f"{target.slug} already has the open assignment #{twin.id} with this title ({twin.status}). Its report comes by itself.")
+    # A ticket's preferred member (#30) is a wish: said once, when the ticket starts with someone else, never refused.
+    other_than_wished = bool(task and task.preferred_agent_id and task.preferred_agent_id != target.id)
+    if other_than_wished and await ctx.session.scalar(select(Assignment.id).where(Assignment.task_id == task.id).limit(1)):
+        other_than_wished = False
     was_busy = bool(await ctx.session.scalar(select(Run.id).where(Run.agent_id == target.id, Run.status.in_(ACTIVE_RUN_STATUSES)).limit(1)))
     # A repair of a red base branch belongs to the batch that failed: PlainBoard then orders none of its own for
     # it, and lets its branch land while the other finished branches wait.
@@ -248,7 +252,11 @@ async def delegate(ctx: ToolContext, args: DelegateArgs) -> str:
     if args.base_repair:
         repair = f" Its branch lands on {red.base} while the other finished branches wait." if red else " No base branch fails its checks right now: ordered as usual."
     risky = " Risky: its branch waits for its area's reviewer." if args.risky else ""
-    return f"Assignment #{assignment.id} queued for {target.slug}{effort}. {state}{split}{repair}{risky}"
+    wish = ""
+    if other_than_wished:
+        wished = (await board_service.agent_names(ctx.session, ctx.project.id)).get(task.preferred_agent_id, "?")
+        wish = f" Note: #{task.number} names {wished} as its preferred member. Fine if they are busy for long; otherwise cancel it and give it to them."
+    return f"Assignment #{assignment.id} queued for {target.slug}{effort}. {state}{split}{repair}{risky}{wish}"
 
 
 @tool("list_assignments", "List work orders, optionally by ticket, agent or status.", ListAssignmentsArgs)

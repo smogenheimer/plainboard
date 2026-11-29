@@ -29,6 +29,7 @@ import { ArchiveDialog } from "./ArchiveDialog";
 import { ColumnsDialog } from "./ColumnsDialog";
 import { LabelFilterContext, TaskCard } from "./TaskCard";
 import { TicketRequestDialog } from "./TicketRequestDialog";
+import { PreferredMemberSelect } from "./PreferredMember";
 import { LabelChips, LabelFilter } from "./LabelFilter";
 import { useTicketFilter } from "./ticketFilter";
 
@@ -352,12 +353,13 @@ function NewTicket({ status, onDone }: { status: TaskStatus; onDone: () => void 
   const { project, openTask } = useShell();
   const qc = useQueryClient();
   const [title, setTitle] = useState("");
+  const [preferred, setPreferred] = useState<number | null>(null);
   const field = useRef<HTMLTextAreaElement>(null);
   useAutoGrow(field, title);
 
   const create = async (open: boolean) => {
     if (!title.trim()) return onDone();
-    const task = await api.post<Task>(`/projects/${project.id}/tasks`, { title: title.trim(), status });
+    const task = await api.post<Task>(`/projects/${project.id}/tasks`, { title: title.trim(), status, preferred_agent_id: preferred });
     qc.invalidateQueries({ queryKey: qk.tasks(project.id) });
     setTitle("");
     if (open) {
@@ -388,6 +390,17 @@ function NewTicket({ status, onDone }: { status: TaskStatus; onDone: () => void 
         aria-label={t("board.newTicketPlaceholder")}
         className="scroll-thin block max-h-48 w-full resize-none bg-transparent outline-none"
       />
+      <div className="mt-1 flex flex-wrap items-center gap-2">
+        <span className="text-fg-3">{t("ticket.preferred")}</span>
+        <PreferredMemberSelect
+          value={preferred}
+          onChange={(id) => {
+            setPreferred(id);
+            field.current?.focus();
+          }}
+          className="w-40"
+        />
+      </div>
       <p className="text-fg-3 touch:hidden">{t("board.newTicketKeys")}</p>
     </div>
   );

@@ -785,6 +785,7 @@ class TaskCreate(BaseModel):
     labels: list[str] = Field(default_factory=list)
     needs_visual_proof: bool = False
     test_steps: str = Field(default="", max_length=TEST_STEPS_MAX)
+    preferred_agent_id: int | None = None  # the member it should go to when it starts (#30): a wish for the manager
 
 
 class TaskUpdate(BaseModel):
@@ -802,6 +803,7 @@ class TaskUpdate(BaseModel):
     column_id: int | None = None  # a custom column of its (new) status (#26); None: the plain part
     needs_visual_proof: bool | None = None
     test_steps: str | None = Field(default=None, max_length=TEST_STEPS_MAX)
+    preferred_agent_id: int | None = None  # the preferred member (#30); None: none
 
 
 class BoardColumnOut(ORM):
@@ -847,6 +849,7 @@ class TaskOut(ORM):
     column_id: int | None = None  # a custom column of its status (#26, services/columns.py); None: the plain part
     needs_visual_proof: bool = False  # #34: a "before" and an "after" picture belong to it
     test_steps: str = ""  # #32: markdown list, how to test it
+    preferred_agent_id: int | None = None  # the member it should go to when it starts (#30), a wish
     archived_at: UTCDateTime | None = None
     done_at: UTCDateTime | None = None  # when it last moved to done (task_transitions); None outside done
     created_by_agent_id: int | None

@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from ..models import Assignment, Task
 from ..schemas import CUSTOMER_DESCRIPTION_MAX, CUSTOMER_TITLE_MAX, TEST_STEPS_MAX, USER_ACTION_MAX, CustomerTextIn, DecisionOption, LanguageCode, LabelColor, Priority, Status, TaskCreate, TaskUpdate
+from ..services import agents as agent_service
 from ..services import board as board_service
 from ..services import columns as column_service
 from ..services import decisions as decision_service
@@ -32,6 +33,7 @@ class TicketRef(BaseModel):
 
 PROOF = "The member attaches a before and an after picture"
 TEST_STEPS = "Markdown list: how to test it, from the design or acceptance criteria"
+PREFERRED = "Manager: member it should go to when it starts (a wish)"
 CUSTOMER_TEXTS = "The other customer languages: code -> {title, description}; customer_title/description are the default language's"
 
 
@@ -46,6 +48,7 @@ class CreateTaskArgs(BaseModel):
     labels: list[str] = Field(default_factory=list)
     needs_visual_proof: bool = Field(default=False, description=PROOF)
     test_steps: str = Field(default="", max_length=TEST_STEPS_MAX, description=TEST_STEPS)
+    preferred_agent: str = Field(default="", description=PREFERRED)
 
 
 class CreateTasksArgs(BaseModel):
@@ -78,6 +81,7 @@ class UpdateTaskArgs(BaseModel):
     column: str | None = Field(default=None, description="Custom board column of its (new) status by name; empty = the status's plain part")
     needs_visual_proof: bool | None = Field(default=None, description=PROOF)
     test_steps: str | None = Field(default=None, max_length=TEST_STEPS_MAX, description=TEST_STEPS)
+    preferred_agent: str | None = Field(default=None, description="Member it should go to when it starts (a wish); empty = none")
 
 
 class SetTestStepsArgs(BaseModel):
@@ -134,12 +138,23 @@ class ResolveDecisionArgs(BaseModel):
     attachment_ids: list[int] = Field(default_factory=list, description="Attachment version IDs the user was shown")
 
 
-def ticket_line(task: Task, action: str = "", columns: dict[int, str] | None = None) -> str:
-    """``action``: what the user has to do for it (board.open_actions). ``columns``: the project's custom column names (#26)."""
+def ticket_line(task: Task, action: str = "", columns: dict[int, str] | None = None, names: dict[int, str] | None = None) -> str:
+    """``action``: what the user has to do for it (board.open_actions). ``columns``: the project's custom column names (#26).
+    ``names``: agent names, for its preferred member (#30)."""
     labels = f" {{{', '.join(task.labels)}}}" if task.labels else ""
     waiting = f" (user to do: {action})" if action else ""
     where = column_service.label(task.status, (columns or {}).get(task.column_id) if task.column_id else None)
-    return f"#{task.number} [{where}{', archived' if task.archived_at else ''}] ({task.priority}) {task.title}{labels}{waiting}"
+    preferred = f" (preferred: {(names or {}).get(task.preferred_agent_id, '?')})" if task.preferred_agent_id else ""
+    return f"#{task.number} [{where}{', archived' if task.archived_at else ''}] ({task.priority}) {task.title}{labels}{preferred}{waiting}"
+
+
+async def preferred_id(ctx: ToolContext, ref: str) -> int | None:
+    """A tool's preferred member by slug, name or id; empty = none. Only the manager names one: it hands the work out."""
+    if not ref.strip():
+        return None
+    if not ctx.agent.is_manager:
+        raise ToolError("Only the manager names a ticket's preferred member.")
+    return (await agent_service.resolve(ctx.session, ctx.project.id, ref)).id
 
 
 REVIEW_HINT = " Review is only for what the user has to look at: set user_action with what to check, or move it to done."
@@ -159,7 +174,8 @@ async def list_tasks(ctx: ToolContext, args: ListTasksArgs) -> str:
         return f"No tickets at offset {args.offset} ({len(tasks)} match)." if tasks else "No tickets."
     actions = await board_service.open_actions(ctx.session, [t.id for t in page])
     columns = await column_service.names(ctx.session, ctx.project.id)
-    text = "\n".join(ticket_line(t, actions.get(t.id, ""), columns) for t in page)
+    names = await board_service.agent_names(ctx.session, ctx.project.id)
+    text = "\n".join(ticket_line(t, actions.get(t.id, ""), columns, names) for t in page)
     if len(page) < len(tasks):
         text += f"\n(showing {args.offset + 1}-{args.offset + len(page)} of {len(tasks)})"
     return text
@@ -181,7 +197,8 @@ async def get_board_summary(ctx: ToolContext, _args) -> str:
         per_column = select(Task.column_id, func.count()).where(Task.project_id == ctx.project.id, Task.archived_at.is_(None), Task.column_id.is_not(None)).group_by(Task.column_id)
         in_column = dict((await ctx.session.execute(per_column)).all())
         counts += "\nColumns: " + ", ".join(f"{column_service.label(c.status, c.name)}: {in_column.get(c.id, 0)}" for c in columns)
-    return f"Counts: {counts}\n" + (f"Label colors: {colors}\n" if colors else "") + "\n".join(ticket_line(t, actions.get(t.id, ""), names) for t in open_tasks[:40]) + more
+    agents = await board_service.agent_names(ctx.session, ctx.project.id)
+    return f"Counts: {counts}\n" + (f"Label colors: {colors}\n" if colors else "") + "\n".join(ticket_line(t, actions.get(t.id, ""), names, agents) for t in open_tasks[:40]) + more
 
 
 @tool("get_task", "Full ticket: description, attachments (paths), last 10 comments, latest assignments with their reports.", TicketRef)
@@ -209,7 +226,7 @@ async def get_comments(ctx: ToolContext, args: GetCommentsArgs) -> str:
 async def create_tasks(ctx: ToolContext, args: CreateTasksArgs) -> str:
     if not ctx.agent.is_manager and any(t.needs_visual_proof for t in args.tickets):
         raise ToolError("Only the manager or the user turns on needs_visual_proof.")
-    items = [TaskCreate(**t.model_dump()) for t in args.tickets]
+    items = [TaskCreate(**t.model_dump(exclude={"preferred_agent"}), preferred_agent_id=await preferred_id(ctx, t.preferred_agent)) for t in args.tickets]
     tasks = await board_service.create_tasks(ctx.session, ctx.project.id, items, by_agent_id=ctx.agent.id)
     return f"Created {numbers_text(tasks)}."
 
@@ -217,13 +234,16 @@ async def create_tasks(ctx: ToolContext, args: CreateTasksArgs) -> str:
 @tool("update_task", "Update ticket fields or move it to another status.", UpdateTaskArgs, roles=(MANAGER,))
 async def update_task(ctx: ToolContext, args: UpdateTaskArgs) -> str:
     task = await board_service.get_task_by_number(ctx.session, ctx.project.id, args.number)
-    fields = args.model_dump(exclude_unset=True, exclude={"number", "column"})
+    fields = args.model_dump(exclude_unset=True, exclude={"number", "column", "preferred_agent"})
+    if args.preferred_agent is not None:
+        fields["preferred_agent_id"] = await preferred_id(ctx, args.preferred_agent)
     if args.column is not None:
         fields["column_id"] = await column_service.resolve(ctx.session, ctx.project.id, args.status or task.status, args.column)
     task, _ = await board_service.update_task(ctx.session, task, TaskUpdate(**fields), agent_id=ctx.agent.id)
     unmarked = args.status == "review" and task in await board_service.unmarked_in_review(ctx.session, ctx.project.id)
     action = (await board_service.open_actions(ctx.session, [task.id])).get(task.id, "")
-    return f"Updated: {ticket_line(task, action, await column_service.names(ctx.session, ctx.project.id))}" + (REVIEW_HINT if unmarked else "")
+    columns = await column_service.names(ctx.session, ctx.project.id)
+    return f"Updated: {ticket_line(task, action, columns, await board_service.agent_names(ctx.session, ctx.project.id))}" + (REVIEW_HINT if unmarked else "")
 
 
 @tool("set_test_steps", "Write a ticket's test steps (the Tester follows them).", SetTestStepsArgs)
