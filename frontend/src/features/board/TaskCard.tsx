@@ -65,8 +65,9 @@ export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: 
   const state = ticking ? null : (waits ?? (!active ? null : working.length ? t("board.queued") : t("shell.planning")));
   const timer = ticking || waits || active ? [seconds > 0 || ticking ? duration(seconds) : "", state].filter(Boolean).join(" · ") : "";
   const timerHint = [working.map((a) => a.name).join(", ") || (task.manager_active ? t("board.managerPlanning") : ""), task.waiting_job, task.landing && t(`board.landing.${task.landing}`)].filter(Boolean).join("\n");
-  // The member it should go to when it starts (#30), until someone works on it.
-  const preferred = task.preferred_agent_id && !working.length && !done ? agentById(task.preferred_agent_id) : undefined;
+  // The member it should go to when it starts (#30), until work on it has started (also once that work ended).
+  const started = working.length > 0 || ticking || task.work_seconds > 0 || !!task.landing;
+  const preferred = task.preferred_agent_id && !started && !done ? agentById(task.preferred_agent_id) : undefined;
   const hasCounts = task.comment_count > 0 || task.attachment_count > 0 || !!task.customer_title || !!paused || later > 0 || !!preferred;
   const hasTags = task.priority !== "medium" || task.labels.length > 0;
 
