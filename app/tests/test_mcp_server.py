@@ -227,6 +227,29 @@ def test_tokens_are_each_persons_own(path):
     assert rule_for(path).read == Need.USER and rule_for(path).write == Need.USER
 
 
+def test_inline_uploads_fit_into_one_mcp_request(client, project):
+    import base64
+
+    from plainboard.api import mcp_server
+
+    ticket = client.post(f"/api/projects/{project['id']}/tasks", json={"title": "Logs"}).json()
+    token = make_token(client)
+    listed = mcp(client, token, "tools/list").json()["result"]["tools"]
+    assert "max 2 MB" in next(t for t in listed if t["name"] == "upload_attachment")["description"]
+    limit = mcp_server.INLINE_MB * 1024 * 1024
+
+    def inline(size: int) -> tuple[bool, str]:
+        return call(client, token, "upload_attachment", project="demo-project", number=ticket["number"], filename="a.bin", content_base64=base64.b64encode(b"\0" * size).decode())
+
+    assert inline(limit)[0]  # the largest inline file still fits into the request
+    ok, text = inline(limit + 1)
+    assert not ok and "upload_url" in text, text
+    # Beyond the request limit the SDK refuses the body; the answer says which way to take.
+    big = "A" * mcp_server.MCP_BODY
+    resp = mcp(client, token, "tools/call", {"name": "upload_attachment", "arguments": {"project": "demo-project", "number": ticket["number"], "filename": "b.bin", "content_base64": big}})
+    assert resp.status_code == 413 and "upload_url" in resp.json()["detail"], resp.text
+
+
 def test_files_move_through_one_time_signed_addresses(client, project, monkeypatch):
     from plainboard import config
     from plainboard.models import Attachment, McpCall
