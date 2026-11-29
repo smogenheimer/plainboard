@@ -4,10 +4,12 @@ import {
   DragOverlay,
   KeyboardSensor,
   MouseSensor,
+  pointerWithin,
   TouchSensor,
   useDroppable,
   useSensor,
   useSensors,
+  type CollisionDetection,
   type DragEndEvent,
   type DragStartEvent,
 } from "@dnd-kit/core";
@@ -107,6 +109,17 @@ export function Board() {
 
   const findTask = (key: string | number) => tasks.data?.find((task) => taskKey(task.id) === key);
   const findLane = (key: string) => STATUSES.flatMap((s) => lanes[s]).find((lane) => lane.key === key);
+
+  // The part under the pointer wins (#26): closestCorners alone would pick a card of a neighbouring
+  // part when the target part is empty. Inside the part, the nearest of its cards sets the place.
+  const collision: CollisionDetection = (args) => {
+    const hit = pointerWithin({ ...args, droppableContainers: args.droppableContainers.filter((c) => !String(c.id).startsWith("t-")) });
+    const lane = hit.length ? findLane(String(hit[0].id)) : undefined;
+    if (!lane) return closestCorners(args);
+    const keys = new Set(lane.tasks.map((x) => taskKey(x.id)));
+    const cards = args.droppableContainers.filter((c) => keys.has(String(c.id)));
+    return cards.length ? closestCorners({ ...args, droppableContainers: cards }) : hit;
+  };
 
   const onDragStart = (e: DragStartEvent) => setActiveId(findTask(e.active.id)?.id ?? null);
 
@@ -208,7 +221,7 @@ export function Board() {
       )}
       {empty && adding === null && <p className="mx-4 mb-3 max-w-prose text-fg-2">{t("board.hint")}</p>}
       <LabelFilterContext.Provider value={addLabel}>
-      <DndContext sensors={sensors} collisionDetection={closestCorners} onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={() => setActiveId(null)}>
+      <DndContext sensors={sensors} collisionDetection={collision} onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={() => setActiveId(null)}>
         <div data-part="board" className="scroll-thin min-h-0 flex-1 overflow-y-auto border-t border-line md:grid md:auto-cols-[minmax(172px,1fr)] md:grid-flow-col md:grid-rows-[minmax(0,1fr)] md:overflow-x-auto md:overflow-y-hidden md:border-t md:border-line">
           {STATUSES.map((status) => (
             <Column
