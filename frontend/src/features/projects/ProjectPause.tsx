@@ -36,7 +36,8 @@ function useLimitPause(project: Project): string {
   const { t } = useTranslation();
   if (!project.limit_paused_at) return "";
   if (project.limit_budget) {
-    const budget = t("limitWait.reason.budget", { window: t(`chat.limits.${project.limit_budget.window}`, { defaultValue: project.limit_budget.window }), percent: Math.round(project.limit_budget.budget * 100) });
+    const reason = t("limitWait.reason.budget", { window: t(`chat.limits.${project.limit_budget.window}`, { defaultValue: project.limit_budget.window }), percent: Math.round(project.limit_budget.budget * 100) });
+    const budget = project.limit_budget.account ? `${project.limit_budget.account} · ${reason}` : reason;
     return project.limit_resumes_at ? t("projects.budgetPaused", { budget, when: whenAhead(project.limit_resumes_at) }) : t("projects.budgetPausedUnknown", { budget });
   }
   return project.limit_resumes_at ? t("projects.limitPaused", { when: whenAhead(project.limit_resumes_at) }) : t("projects.limitPausedUnknown");

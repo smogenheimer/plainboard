@@ -41,8 +41,9 @@ async def nearly_used_up(session: AsyncSession, project: Project, found: dict[st
 
 
 async def check(session: AsyncSession, project: Project, found: dict[str, list[LimitWindow]] | None = None) -> tuple[bool, datetime | None, dict | None]:
-    """``nearly_used_up``, and the Plain Budget (#24) that holds it, if one does rather than a real limit:
-    {"window", "budget"} of the account that is free first. A window counts as nearly used up from its budget on
+    """``nearly_used_up``, and the Plain Budget (#24) that holds the account that is free first, if a budget
+    rather than a real limit holds it: {"account" (label), "window", "budget"}; None otherwise (also when the
+    reset times are unknown: no account is known to be free first). A window counts as nearly used up from its budget on
     (``accounts.budgeted``): the subscription's, lowered by the project's own."""
     if not project.limit_pause:
         return False, None, None
@@ -60,12 +61,15 @@ async def check(session: AsyncSession, project: Project, found: dict[str, list[L
     if any(limits_service.fullest(found.get(a.key, []), m) < NEAR for a in accounts for m in models):
         return False, None, None
     ends = {a.id: end for a in accounts if (end := _resets(found.get(a.key, []), models))}
-    first = min(ends, key=ends.__getitem__) if ends else accounts[0].id
     budget = None
-    for account in sorted(accounts, key=lambda a: a.id != first):  # the one free first, then the others
-        shares = account_service.budgets(account, project)
-        held = [w for w in real.get(account.key, []) if account_service.over_budget(w, shares.get(w.name)) and any(limits_service.applies(w, m) for m in models)]
+    if ends:
+        first = next(a for a in accounts if a.id == min(ends, key=ends.__getitem__))
+        shares = account_service.budgets(first, project)
+        # The window whose reset frees it, if its budget holds it rather than its real limit.
+        held = [
+            w for w in real.get(first.key, [])
+            if account_service.over_budget(w, shares.get(w.name)) and w.resets_at == ends[first.id] and any(limits_service.applies(w, m) for m in models)
+        ]  # fmt: skip
         if held:
-            budget = {"window": held[0].name, "budget": shares[held[0].name]}
-            break
+            budget = {"account": first.label, "window": held[0].name, "budget": shares[held[0].name]}
     return True, datetime.fromtimestamp(min(ends.values()), UTC).replace(tzinfo=None) if ends else None, budget
