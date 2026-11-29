@@ -43,8 +43,9 @@ function tablesOf(value: string): Node[] {
     if (n.type === "table") tables.push(n);
     else n.children?.forEach(walk);
   };
-  // A text without a delimiter row holds no table: no need to parse it.
-  if (/^[ \t>]*[ \t:|-]*-[ \t:|-]*$/m.test(value) && value.includes("|")) walk(parser.parse(value) as Node);
+  // A text without a line that could be a delimiter row holds no table: no need to parse it. Whether such a
+  // line makes a table is the parser's to say (one column needs no pipe).
+  if (/^[ \t>]*[ \t:|-]*-[ \t:|-]*$/m.test(value)) walk(parser.parse(value) as Node);
   last = { value, tables };
   return tables;
 }
@@ -73,8 +74,9 @@ export function findTable(value: string, pos: number): FoundTable | null {
   const align = Array.from({ length: width }, (_, c): Align => (marks[c] === "left" || marks[c] === "center" || marks[c] === "right" ? (marks[c] as Align) : ""));
   const source = value.slice(start, end);
   const all = places(value, source);
-  // What stands before the table on its first line, with a list marker as the spaces its other lines have.
-  const indent = value.slice(value.lastIndexOf("\n", start - 1) + 1, start).replace(/[^\s>]/g, " ");
+  // What its lines after the first begin with, read off the delimiter row (every table has one): the
+  // indentation of a list item or a footnote, the marker of a quote.
+  const indent = /^[ \t>]*/.exec(source.split("\n")[1] ?? "")![0];
   return { rows, align, start, end, source, nth: all.indexOf(start), total: all.length, indent };
 }
 

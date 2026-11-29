@@ -100,6 +100,18 @@ test("a table in a list item or a quote stays in it when it is replaced", () => 
   assert.equal(replaced("1. | A |\n   | --- |\n   | x |", 4, rows), "1. | A   |\n   | --- |\n   | y   |");
   assert.equal(replaced("> | A |\n> | --- |\n> | x |\n\nafter", 3, rows), "> | A   |\n> | --- |\n> | y   |\n\nafter");
   assert.equal(replaced(`${TABLE}\n`, 0, [["A", "B"], ["x", "z"]]), "| A   | B   |\n| --- | --- |\n| x   | z   |\n");
+  // A footnote's lines go on behind four spaces, however long its label is.
+  const note = replaced("[^long]: | A |\n    | --- |\n    | x |", 10, rows);
+  assert.equal(note, "[^long]: | A   |\n    | --- |\n    | y   |");
+  assert.deepEqual(findTable(note, 10)?.rows, rows);
+});
+
+test("a table of one column needs no pipe at all", () => {
+  const text = "A\n:---\nx\n\nafter";
+  const found = findTable(text, 0);
+  assert.ok(found);
+  assert.deepEqual([found.rows, found.align], [[["A"], ["x"]], ["left"]]);
+  assert.equal(findTable("A\n---\nx", 0), null);
 });
 
 test("a table written in a code block is text, not a table", () => {
