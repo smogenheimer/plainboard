@@ -1486,6 +1486,18 @@ class TurnRunner:
                 timeout=MAX_TURNS_CANCEL_SECONDS,
             )
 
+    async def _answer(self, msg: dict[str, Any]) -> None:
+        """Answer a server request, bounded by the max-turns deadline once the budget is spent."""
+        call = answer_server_request(self.server, msg, toolset=self.spec.toolset, cancelled=self._max_turns_hit)
+        if self._max_turns_deadline is None:
+            await call
+            return
+        try:
+            remaining = max(0.0, self._max_turns_deadline - time.monotonic())
+            await asyncio.wait_for(call, timeout=remaining)
+        except TimeoutError as exc:
+            raise OpenCodeError(f"OpenCode did not stop after reaching the maximum turns ({self.spec.max_turns}).") from exc
+
     async def _deliver_notices(self) -> None:
         run_id = self.spec.run_id
         if not notices.pending(run_id) or self.interrupted or self._max_turns_hit or self._steering_in_flight:
@@ -1584,7 +1596,7 @@ class TurnRunner:
                     if msg is None:
                         raise OpenCodeError(f"OpenCode exited during the turn\n{self.server.stderr()}".strip())
                     if "id" in msg:
-                        await answer_server_request(self.server, msg, toolset=self.spec.toolset, cancelled=self._max_turns_hit)
+                        await self._answer(msg)
                     else:
                         method, payload = msg.get("method", ""), msg.get("params") or {}
                         async for event in self._dispatch(method, payload):
@@ -1610,7 +1622,7 @@ class TurnRunner:
             if msg is None:
                 continue
             if "id" in msg:
-                await answer_server_request(self.server, msg, toolset=self.spec.toolset, cancelled=self._max_turns_hit)
+                await self._answer(msg)
             else:
                 async for event in self._dispatch(msg.get("method", ""), msg.get("params") or {}):
                     yield event

@@ -843,6 +843,26 @@ async def test_max_turns_stops_run_at_budget(monkeypatch):
     assert perm_events[-1].type == "result" and perm_events[-1].is_error
     assert perm_events[-1].error == "Reached maximum turns (1)"
 
+    # 11. A permission response that stalls after the cancel ends at the bound instead of hanging.
+    class StalledRespondServer(IgnoredCancelServer):
+        async def respond(self, request_id, result=None, error=None, code=-32601) -> None:
+            self.responses.append((request_id, result, error))
+            await asyncio.sleep(10)  # stdin.drain() never completes
+
+    monkeypatch.setattr(opencode_go, "MAX_TURNS_CANCEL_SECONDS", 0.05)
+    stalled_respond_srv = StalledRespondServer(
+        script=[
+            update("tool_call", toolCallId="c1", name="shell", kind="execute", status="in_progress", rawInput={"command": "ls"}),
+            update("tool_call_update", toolCallId="c1", status="completed"),
+            {"id": 43, "method": "session/request_permission", "params": {"toolCall": {"name": "shell", "kind": "execute", "rawInput": {"command": "ls"}}, "options": [{"optionId": "once", "kind": "allow_once"}]}},
+        ],
+        prompt_results=[],
+    )
+    stalled_respond_events = [e async for e in TurnRunner(stalled_respond_srv, EventMapper("s1"), spec(max_turns=1), "Go").run()]
+    assert stalled_respond_srv.responses == [(43, {"outcome": {"outcome": "cancelled"}}, None)]
+    assert stalled_respond_events[-1].type == "result" and stalled_respond_events[-1].is_error
+    assert "did not stop" in (stalled_respond_events[-1].error or "") and stalled_respond_events[-1].num_turns == 1
+
 
 async def test_end_to_end_fake_acp_subprocess_run_resume_complete_and_check(tmp_path, monkeypatch):
     """Spawn a real Python subprocess implementing OpenCode's ACP protocol over stdio to verify
