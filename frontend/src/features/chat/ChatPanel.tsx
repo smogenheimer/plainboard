@@ -304,7 +304,13 @@ export function ChatPanel({
             {(() => {
               const time = new Date(limitWait.until * 1000).toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit" });
               return limitWait.account && limitWait.window
-                ? t("chat.limitWait", { account: limitWait.account, window: t(`chat.limits.${limitWait.window}`, { defaultValue: limitWait.window }), time })
+                ? t("chat.limitWait", {
+                    account: limitWait.account,
+                    window: limitWait.budget
+                      ? t("limitWait.reason.budget", { window: t(`chat.limits.${limitWait.window}`, { defaultValue: limitWait.window }), percent: Math.round(limitWait.budget * 100) })
+                      : t(`chat.limits.${limitWait.window}`, { defaultValue: limitWait.window }),
+                    time,
+                  })
                 : t("chat.limitWaitUnknown", { time });
             })()}
           </div>

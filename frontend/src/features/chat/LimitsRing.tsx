@@ -10,6 +10,7 @@ import { useDismiss, useInView } from "../../lib/hooks";
 import { useShell } from "../layout/shell-context";
 import { useUsableAccounts } from "../projects/ProjectAccounts";
 import { StatusMark, useApiUse } from "../settings/AccountStatus";
+import { budgetOf } from "../settings/PlainBudget";
 
 const tone = (used: number) => (used >= 0.9 ? "red" : used >= 0.75 ? "amber" : "indigo");
 const stroke = { red: "text-you", amber: "text-fg", indigo: "text-fg-2" };
@@ -17,6 +18,20 @@ const bar = { red: "bg-you", amber: "bg-fg", indigo: "bg-fg-2" };
 const percent = (used: number) => Math.round(used * 100);
 const fromUnix = (seconds: number) => new Date(seconds * 1000).toISOString();
 const STALE_AFTER = 45 * 60; // seconds
+
+/** Plain Budget (#24) of a window here: the subscription's, lowered by the open project's. */
+function useBudget(account: AccountLimits | undefined) {
+  const own = useShell().project.budgets;
+  return (name: string) => budgetOf(name, account?.budgets, own);
+}
+
+/** A thin line across a bar where the window's Plain Budget ends. */
+function BudgetMark({ share }: { share: number | null }) {
+  const { t } = useTranslation();
+  if (share == null) return null;
+  const label = t("chat.limits.budgetMark", { percent: percent(share) });
+  return <span data-part="budget-mark" role="img" aria-label={label} title={label} className="absolute -top-0.5 -bottom-0.5 w-0.5 bg-fg" style={{ left: `${percent(share)}%` }} />;
+}
 
 /** The accounts whose limits matter here: all of them, or the ones the open project may use. */
 function useProjectLimits() {
@@ -65,6 +80,7 @@ const noValues = (t: TFunction, account: AccountLimits, short = false) =>
 
 function LimitLine({ account }: { account: AccountLimits }) {
   const { t } = useTranslation();
+  const budget = useBudget(account);
   if (!account.windows.length)
     return (
       <div className="grid h-9 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 border-b border-line px-2.5" title={t(account.available ? "chat.limits.unknown" : "chat.limits.apiExplain")}>
@@ -86,12 +102,14 @@ function LimitLine({ account }: { account: AccountLimits }) {
       </span>
       <span className="text-fg-3" title={five && name(five)}>
         {five && t("chat.limits.fiveHourShort", { percent: percent(five.utilization) })}
+        {five && budget(five.name) != null && ` ${t("chat.limits.budgetShort", { percent: percent(budget(five.name)!) })}`}
       </span>
       <span className="flex items-center gap-1.5" title={week && name(week)}>
         {week && (
           <>
-            <span className="block h-1 w-12 bg-line">
+            <span className="relative block h-1 w-12 bg-line">
               <span className={clsx("block h-full", risk ? "bg-you" : bar[tone(week.utilization)])} style={{ width: `${Math.min(percent(week.utilization), 100)}%` }} />
+              <BudgetMark share={budget(week.name)} />
             </span>
             <span className={clsx("w-9 text-right", risk && "font-medium text-you-fg")}>{percent(week.utilization)}%</span>
           </>
@@ -109,6 +127,7 @@ function Ring({ account, available = true }: { account?: AccountLimits; availabl
   const [popRef, inView] = useInView<HTMLDivElement>(open);
   useDismiss(ref, open, () => setOpen(false));
   const use = useApiUse(useAccounts().data?.find((a) => a.id === account?.account_id && !account.available)); // #140: when an API access runs
+  const budget = useBudget(account);
 
   const windows = account?.windows ?? [];
   const forecasts = account?.forecasts ?? [];
@@ -139,7 +158,7 @@ function Ring({ account, available = true }: { account?: AccountLimits; availabl
         <div ref={popRef} style={inView} data-part="menu" className="absolute right-0 bottom-full z-20 mb-2 w-64 max-w-[calc(100vw-1rem)] space-y-3 rounded-sm bg-bg p-3 shadow-lg ring-1 ring-line-2">
           {account && <p className="font-semibold">{account.label}</p>}
           {windows.map((window) => (
-            <LimitRow key={window.name} window={window} forecast={forecasts.find((f) => f.name === window.name)} />
+            <LimitRow key={window.name} window={window} forecast={forecasts.find((f) => f.name === window.name)} budget={budget(window.name)} />
           ))}
           {!windows.length && <p className="text-fg-3">{t(!account ? (available ? "chat.limits.unknown" : "chat.limits.noPlan") : account.available ? "chat.limits.unknown" : "chat.limits.apiExplain")}</p>}
           {use && (
@@ -182,7 +201,7 @@ function Forecast({ forecast }: { forecast: LimitForecast }) {
 
 /** A plan limit's window by name: a known one translated, one only known by its length (Codex: `codex_43200_min`)
  * by that length, a weekly one for certain models (Claude's `seven_day_fable`) by the model, else the name made readable. */
-function limitName(t: TFunction, window: LimitWindow): string {
+export function limitName(t: TFunction, window: LimitWindow): string {
   const { name } = window;
   const minutes = Number(/_(\d+)_min$/.exec(name)?.[1]);
   if (!minutes) {
@@ -196,7 +215,7 @@ function limitName(t: TFunction, window: LimitWindow): string {
   return t("chat.limits.minutes", { count: minutes });
 }
 
-function LimitRow({ window, forecast }: { window: LimitWindow; forecast?: LimitForecast }) {
+function LimitRow({ window, forecast, budget }: { window: LimitWindow; forecast?: LimitForecast; budget: number | null }) {
   const { t } = useTranslation();
   return (
     <div>
@@ -204,9 +223,11 @@ function LimitRow({ window, forecast }: { window: LimitWindow; forecast?: LimitF
         <span>{limitName(t, window)}</span>
         <span>{percent(window.utilization)}%</span>
       </div>
-      <div className="mt-1 h-1.5 bg-line">
+      <div className="relative mt-1 h-1.5 bg-line">
         <div className={clsx("h-full", bar[tone(window.utilization)])} style={{ width: `${Math.min(percent(window.utilization), 100)}%` }} />
+        <BudgetMark share={budget} />
       </div>
+      {budget != null && <p className="mt-1 text-fg-3">{t(window.utilization >= budget ? "chat.limits.budgetReached" : "chat.limits.budgetMark", { percent: percent(budget) })}</p>}
       {window.resets_at && <p className="mt-1 text-fg-3">{t("chat.limits.resets", { when: whenAhead(fromUnix(window.resets_at)) })}</p>}
       {forecast && <Forecast forecast={forecast} />}
     </div>

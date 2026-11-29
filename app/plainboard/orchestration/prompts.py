@@ -758,6 +758,8 @@ def limit_notice(wait: dict, assignment_id: int, timezone: str) -> str:
     """The one notice of a waiting period in the agent's chat (the UI words it from the same fields): account,
     reason, expected end."""
     reason = LIMIT_REASONS.get(wait["reason"]) or ("model limit" if wait["reason"].startswith("seven_day_") else wait["reason"].replace("_", " "))
+    if wait.get("budget"):  # held by a Plain Budget (#24), not by the real limit
+        reason = f"{reason}, Plain Budget {round(wait['budget'] * 100)} % reached"
     who = f"{wait['account']} · {reason}" if wait.get("account") else reason
     try:
         zone = ZoneInfo(timezone)

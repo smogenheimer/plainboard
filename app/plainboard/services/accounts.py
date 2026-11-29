@@ -75,6 +75,71 @@ RESERVE_RECHECK = 900  # seconds: a turn held by the reserve without a known res
 def full_at(agent: Agent | None) -> float:
     """Where a subscription is used up for this agent: at its end for the supervisor, at the reserve for the rest."""
     return 1.0 if agent is None or getattr(agent, "supervisor", False) else RESERVE_AT
+
+
+def clean_budgets(given: dict[str, float | None] | None) -> dict[str, float]:
+    """Plain Budget (#24) as stored: only the windows with a share below 1 (1 or none: no budget)."""
+    return {name.strip(): float(share) for name, share in (given or {}).items() if name.strip() and share is not None and 0 < share < 1}
+
+
+def budgets(account: Account, project: Project | None = None) -> dict[str, float]:
+    """Plain Budget (#24): the share of each window (by name) that turns other than the supervisor's may use on
+    the subscription. The project's own budget lowers the subscription's, never raises it: several projects
+    can share one subscription that way, and none uses more than its owner allows."""
+    own, theirs = clean_budgets(account.budgets), clean_budgets(project.budgets if project else None)
+    return {name: min(own.get(name, 1.0), theirs.get(name, 1.0)) for name in {*own, *theirs}}
+
+
+def budgeted(windows: list[LimitWindow], budget: dict[str, float]) -> list[LimitWindow]:
+    """The windows as the choice of an account sees them under a budget: one that reached its budget is as
+    full as the reserve line (``SWITCH_AT``: used up for every turn but the supervisor's), one below it as
+    full as its share of the budget, never less than it really is."""
+    if not budget:
+        return windows
+    out = []
+    for window in windows:
+        share = budget.get(window.name)
+        if share and window.status != "rejected":
+            window = window.model_copy(update={"utilization": max(window.utilization, min(window.utilization / share, 1.0) * SWITCH_AT)})
+        out.append(window)
+    return out
+
+
+def over_budget(window: LimitWindow, share: float | None) -> bool:
+    """The window holds turns by its budget, not by its real limit (for the reason a wait names)."""
+    return bool(share) and window.status != "rejected" and share <= window.utilization < RESERVE_AT  # type: ignore[operator]
+
+
+async def budgeted_windows(session: AsyncSession, project: Project | None, found: dict[str, list[LimitWindow]] | None = None) -> dict[str, list[LimitWindow]]:
+    """Every account's windows (by key) under the budgets that hold for the project's turns."""
+    found = await limits_service.windows(session) if found is None else found
+    out = dict(found)
+    for account in await list_accounts(session):
+        if account.key in found and (budget := budgets(account, project)):
+            out[account.key] = budgeted(found[account.key], budget)
+    return out
+
+
+async def budget_summary(session: AsyncSession, project: Project) -> str:
+    """Plain Budget (#24) for the manager, one line: the budgets of the subscriptions the project may use and
+    the project's own, which lowers theirs; "none" without any. Set by its owner or an admin in the settings."""
+    allowed = await permissions.account_ids(session, project)
+    accounts = [a for a in await list_accounts(session) if a.enabled and has_plan(a) and (allowed is None or a.id in allowed)]
+    listed = lambda found: ", ".join(f"{name} {round(share * 100)}%" for name, share in sorted(found.items()))  # noqa: E731
+    shown = [f"{a.label}: {listed(found)}" for a in accounts if (found := clean_budgets(a.budgets))]
+    if own := clean_budgets(project.budgets):
+        shown.append(f"this project's own (lowers them): {listed(own)}")
+    return "; ".join(shown) or "none"
+
+
+async def _seen(session: AsyncSession, agent: Agent | None, accounts: list[Account], found: dict[str, list[LimitWindow]] | None = None) -> dict[str, list[LimitWindow]]:
+    """The windows of ``accounts`` as the agent's turns see them: under its project's budgets. The supervisor is
+    not bound by a budget: it keeps answering on the reserve above the real limit (#27)."""
+    found = await limits_service.windows(session) if found is None else found
+    if agent is None or full_at(agent) >= 1:
+        return found
+    project = await session.get(Project, agent.project_id) if agent.project_id else None
+    return found | {a.key: budgeted(found.get(a.key, []), budgets(a, project)) for a in accounts}
 # The prompt cache lives an hour (Claude Code's ENABLE_PROMPT_CACHING_1H): a conversation that had no
 # turn for longer loses nothing by moving to the account with the most room.
 CACHE_SECONDS = 3600
@@ -283,6 +348,8 @@ async def update(session: AsyncSession, account: Account, data: AccountUpdate) -
         account.context_tokens = data.context_tokens
     if data.plan_size is not None:
         account.plan_size = data.plan_size or None
+    if data.budgets is not None:
+        account.budgets = clean_budgets(data.budgets)
     if account.owner_id is not None and (data.share is not None or data.shared_with is not None):
         if data.shared_with is not None:
             ids = [i for i in dict.fromkeys(data.shared_with) if i != account.owner_id]
@@ -546,7 +613,7 @@ async def used_up_until(session: AsyncSession, agent: Agent, where: Where | None
     """When the first of the subscriptions the agent's turns may run on is free again (unix
     seconds), if every one of them is used up; None if one has room, or a reset time is unknown."""
     accounts = await _candidates(session, agent.provider, agent, where=where)
-    return _used_up_until(accounts, await limits_service.windows(session), agent)
+    return _used_up_until(accounts, await _seen(session, agent, accounts), agent)
 
 
 def _used_up_until(accounts: list[Account], found: dict[str, list[LimitWindow]], agent: Agent) -> int | None:
@@ -574,23 +641,29 @@ def _used_up_until(accounts: list[Account], found: dict[str, list[LimitWindow]],
 async def all_used_up(session: AsyncSession, agent: Agent, where: Where | None = None) -> bool:
     """Every account the agent may use is a subscription without room for it, whether or not a reset time is known."""
     accounts = await _candidates(session, agent.provider, agent, where=where)
-    found = await limits_service.windows(session)
+    found = await _seen(session, agent, accounts)
     return bool(accounts) and all(has_plan(a) and used_up_now(a, found, agent.model, full_at(agent)) for a in accounts)
 
 
 async def limit_wait(session: AsyncSession, agent: Agent) -> dict[str, Any] | None:
     """Why the agent's queued turns wait, if every subscription it may run on is used up: the one that is
     free first (its label), the window that holds it and when it resets (unix seconds). None if one has room,
-    or the reset time is unknown. What the chat shows instead of a turn that seems stuck (#5)."""
+    or the reset time is unknown. What the chat shows instead of a turn that seems stuck (#5). ``budget``: the
+    window holds it by its Plain Budget (#24), that share, not by its real limit."""
     accounts = await _candidates(session, agent.provider, agent)
-    found = await limits_service.windows(session)
+    real = await limits_service.windows(session)
+    found = await _seen(session, agent, accounts, real)
     until = _used_up_until(accounts, found, agent)
     if until is None or until <= time.time():
         return None
+    project = await session.get(Project, agent.project_id) if full_at(agent) < 1 and agent.project_id else None
     for account in accounts:
+        budget = budgets(account, project) if full_at(agent) < 1 else {}
         for window in found.get(account.key, []):
             if (window.status == "rejected" or window.utilization >= full_at(agent)) and window.resets_at == until and limits_service.applies(window, agent.model):
-                return {"account": account.label, "window": window.name, "until": until}
+                held = {"account": account.label, "window": window.name, "until": until}
+                was = next((w for w in real.get(account.key, []) if w.name == window.name), None)
+                return held | ({"budget": budget[window.name]} if was and over_budget(was, budget.get(window.name)) else {})
     return {"account": None, "window": None, "until": until}
 
 
@@ -614,7 +687,7 @@ async def cut_off_wait(session: AsyncSession, agent: Agent, account_key: str | N
             return {"reason": "overload", "account": label, "until": until, "streak": streak}, previous.get("reason") == "overload"
         wait: dict[str, Any] = {"reason": "limit", "account": label, "until": None}
     else:
-        wait = {"reason": held["window"] or "limit", "account": held["account"], "until": held["until"]}
+        wait = {"reason": held["window"] or "limit", "account": held["account"], "until": held["until"]} | ({"budget": held["budget"]} if held.get("budget") else {})
     before, until = previous.get("until"), wait["until"]
     same = previous.get("reason") == wait["reason"] and (before == until or bool(before and until and abs(before - until) <= 600))
     return wait, same
@@ -636,7 +709,7 @@ async def pick(
     accounts = await _candidates(session, provider, agent, model, where)
     if len(accounts) <= 1:
         return accounts[0] if accounts else None
-    found = await limits_service.windows(session)
+    found = await _seen(session, agent, accounts)
     sizes = plan_sizes(accounts, await limits_service.plan_sizes(session))
     now = time.time()
     model = model or (agent.model if agent else None)
@@ -682,7 +755,7 @@ async def other_with_room(session: AsyncSession, provider: str, agent: Agent, co
     """Another account for a turn the account ``used_up`` (by key) was turned away on; None if
     there is none that is not used up as well."""
     account = await pick(session, provider, agent, conv, where=where)
-    if account is None or account.key == used_up or used_up_now(account, await limits_service.windows(session), agent.model, full_at(agent)):
+    if account is None or account.key == used_up or used_up_now(account, await _seen(session, agent, [account]), agent.model, full_at(agent)):
         return None
     return account
 

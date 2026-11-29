@@ -12,6 +12,7 @@ import { smallModel } from "../../lib/models";
 import { doneCount, StatusMark, useAccountStatus, type StatusItem } from "./AccountStatus";
 import { CheckBadge } from "./SettingsDialog";
 import { SignIn } from "./SignIn";
+import { BudgetFields } from "./PlainBudget";
 
 const MODES: Record<string, string[]> = {
   claude_code: ["api_key", "oauth_token", "runner_login"],
@@ -200,6 +201,13 @@ function AccountCard({ account, onChange }: { account: Account; onChange: (actio
             {t("accounts.planSizeHint")}
           </span>
         </label>
+      )}
+      {account.auth_mode !== "api_key" && (
+        <div className="space-y-1">
+          <span className="block font-medium text-fg-2">{t("budget.label")}</span>
+          <BudgetFields windows={detected?.windows ?? []} budgets={account.budgets} onSave={(budgets) => void patch({ budgets })} />
+          <p className="text-fg-3">{t("budget.hint")}</p>
+        </div>
       )}
       {account.auth_mode !== "api_key" && (
         <p className="text-fg-2">{t(OWN_LOGIN_NOTICES[account.provider] ?? "settings.ownLoginNotice")}</p>

@@ -14,6 +14,7 @@ import { SecretsEditor } from "../settings/SecretsEditor";
 import { CheckBadge } from "../settings/SettingsDialog";
 import { MembersEditor } from "./MembersEditor";
 import { ProjectAccounts, allowedAccounts, sameAccounts, useUsableAccounts } from "./ProjectAccounts";
+import { ProjectBudget } from "./ProjectBudget";
 import { ProjectPauseSwitch } from "./ProjectPause";
 import { RetentionConfirm, retentionText } from "./RetentionConfirm";
 import { ProjectRunnerEditor } from "./ProjectRunner";
@@ -279,6 +280,7 @@ export function ProjectSettings({ onOpenTeam, onDeleted }: { onOpenTeam: () => v
             />
             <p className="text-fg-3">{t("projects.limitPauseHint")}</p>
           </div>
+          <ProjectBudget project={project} />
           <Field label={t("projects.parallel")} hint={t("projects.parallelHint", { count: defaultParallel })}>
             <Input
               type="number"
