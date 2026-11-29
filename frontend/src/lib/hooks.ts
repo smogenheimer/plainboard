@@ -106,11 +106,23 @@ export function useAutoGrow(ref: RefObject<HTMLTextAreaElement | null>, value: u
     for (let p = el.parentElement; p; p = p.parentElement) if (p.scrollTop) kept.push([p, p.scrollTop]);
     const page = document.scrollingElement;
     if (page?.scrollTop) kept.push([page, page.scrollTop]);
+    const own = el.scrollTop;
+    // Measured without its own scrollbar, which would narrow the text while it is measured.
+    el.style.overflowY = "hidden";
     el.style.height = "auto";
     const border = el.offsetHeight - el.clientHeight;
     el.style.height = `${el.scrollHeight + border}px`;
+    // Collapsed for the measurement, the field can take away a scrollbar of the box around it (#25): the text is
+    // measured wider than it ends up, wraps to one line more than fits, and the field jumps on every wrap. Measure
+    // again at the final width until it fits or reaches its max-height.
+    for (let i = 0; i < 3 && el.scrollHeight > el.clientHeight + 1; i++) {
+      const before = el.offsetHeight;
+      el.style.height = `${el.scrollHeight + border}px`;
+      if (el.offsetHeight === before) break;
+    }
     // No scrollbar while the text fits (#169): phones round line heights so that a single line can overflow by a pixel.
     el.style.overflowY = el.scrollHeight > el.clientHeight + 1 ? "auto" : "hidden";
+    el.scrollTop = own;
     for (const [box, top] of kept) box.scrollTop = top;
   };
   useLayoutEffect(() => fit.current(), [value]);
