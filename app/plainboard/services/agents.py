@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from datetime import UTC
+
 from plainboard_protocol import ProviderInfo
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..events import bus
-from ..models import ACTIVE_RUN_STATUSES, Agent, Assignment, AssignmentStatus, Attachment, Conversation, Job, JobStatus, McpServer, Message, Repository, Run, RunStatus
+from ..models import ACTIVE_RUN_STATUSES, Agent, Assignment, AssignmentStatus, Attachment, Conversation, Job, JobStatus, McpServer, Message, Project, Repository, Run, RunStatus
 from ..schemas import AgentCreate, AgentOut, AgentUpdate, MessageOut
 from . import accounts as account_service
 from . import settings as settings_service
@@ -268,6 +270,16 @@ async def to_out(session: AsyncSession, agents: list[Agent]) -> list[AgentOut]:
     for agent_id, wait in (await session.execute(select(Assignment.agent_id, Assignment.limit_wait).where(Assignment.agent_id.in_(ids), Assignment.status.in_(open_)))).all():
         if wait and not wait.get("resumed"):
             waits[agent_id] = wait
+    # A project paused before its limits (services/limit_pause.py) starts no turn of a queued assignment: it waits
+    # for that pause, with its reason (a Plain Budget, #24) and expected end. Unknown end: nothing to show.
+    paused = {p.id: p for p in await session.scalars(select(Project).where(Project.id.in_({a.project_id for a in agents}), Project.limit_paused_at.is_not(None), Project.limit_resumes_at.is_not(None)))}
+    if paused:
+        queued = select(Assignment.agent_id, Agent.project_id).join(Agent, Agent.id == Assignment.agent_id).where(Assignment.agent_id.in_(ids), Assignment.status == AssignmentStatus.QUEUED)
+        for agent_id, project_id in (await session.execute(queued)).all():
+            if (project := paused.get(project_id)) and agent_id not in waits:
+                held = project.limit_budget or {}
+                until = int(project.limit_resumes_at.replace(tzinfo=UTC).timestamp())  # type: ignore[union-attr]
+                waits[agent_id] = {"reason": held.get("window") or "limit", "account": held.get("account"), "until": until} | ({"budget": held["budget"]} if held.get("budget") else {})
     todos = await todo_service.open_counts(session, ids)
     own_notes = await own_note_service.counts(session, ids)
     convs = {c.agent_id: c for c in (await session.scalars(select(Conversation).where(Conversation.agent_id.in_(ids)))).all()}

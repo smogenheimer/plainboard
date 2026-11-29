@@ -17,6 +17,7 @@ import { sendsOnEnter, useAutoGrow, useDismiss, useInView, useStored } from "../
 import { useNow } from "../../lib/time";
 import { seedChat, useChatSeed, useDraft, useDraftFiles } from "../../lib/drafts";
 import { useChatOutbox } from "./chatOutbox";
+import { limitWaitText } from "../../lib/limitWait";
 import { useShell } from "../layout/shell-context";
 import { AskDialog } from "./AskDialog";
 import { LimitsRing } from "./LimitsRing";
@@ -297,6 +298,11 @@ export function ChatPanel({
         {hold && !running && (
           <div data-part="hold" role="status" className={clsx(CHAT_ROW, "bg-sunk text-muted")}>
             {t(`chat.hold.${hold.code}`, { defaultValue: t("chat.hold.other"), by: hold.by, agent: hold.agent })}
+          </div>
+        )}
+        {!limitWait && !running && !hold && agent?.limit_wait?.until && agent.limit_wait.reason !== "overload" && (
+          <div data-part="limit-wait" role="status" className={clsx(CHAT_ROW, "bg-sunk text-muted")}>
+            {limitWaitText(t, agent.limit_wait)}
           </div>
         )}
         {limitWait && !running && !hold && (

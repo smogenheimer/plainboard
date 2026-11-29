@@ -1106,8 +1106,8 @@ class RunManager:
                 if account is None and (why := await account_service.shut_out(s, manager.provider, manager)):
                     log.info("Skipping ticket state for %s: %s", task_id, why)
                     return
-                if account_service.kept_back(account, await limits_service.windows(s), manager, manager.summary_model):
-                    return  # the rest is the supervisor's; written later
+                if await account_service.held_back(s, account, manager, manager.summary_model):
+                    return  # the rest is the supervisor's, or over its Plain Budget; written later
                 values = await settings_service.get_all(s)
                 credentials = settings_service.credentials(values, account=account_service.fields(account))
                 before = await ticket_state.text_for(s, task.id)

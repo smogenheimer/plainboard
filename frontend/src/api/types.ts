@@ -32,7 +32,7 @@ export interface Project {
   /** Plain Budget (#24): its own share of each usage window (by name), which lowers its subscriptions'. */
   budgets?: Record<string, number> | null;
   /** Limit-paused by a Plain Budget rather than by the limit itself: which window and share. */
-  limit_budget?: { window: string; budget: number } | null;
+  limit_budget?: { account?: string; window: string; budget: number } | null;
   parallel_agents: number | null;
   /** The subscription the project's agents run on; null: the one with the most room. */
   account_id: number | null;

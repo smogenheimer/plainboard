@@ -27,7 +27,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import Agent, Project, Run, RunStatus, RunTrigger, utcnow
 from ..services import accounts as account_service
-from ..services import limits as limits_service
 from ..services import agents as agent_service
 from ..services import cleanup as cleanup_service
 from ..services import settings as settings_service
@@ -149,8 +148,8 @@ class CleanupRuns:
             if account is None:  # never another model or provider than the one set: the manager hears why
                 why = await account_service.shut_out(s, provider, manager) or await account_service.not_signed_in(s, provider, manager, where)
                 unusable = bool(why)
-            elif account_service.kept_back(account, await limits_service.windows(s), manager, model):
-                why = "Every subscription is at least 95 % used; the rest is kept for the supervisor."
+            elif await account_service.held_back(s, account, manager, model):
+                why = "Every subscription is over its Plain Budget or at least 95 % used; the rest is kept for the supervisor."
             values = await settings_service.get_all(s)
             credentials = settings_service.credentials(values, account=account_service.fields(account))
             account_key = account.key if account else None

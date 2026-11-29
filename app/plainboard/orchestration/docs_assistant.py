@@ -149,8 +149,8 @@ class DocsAssistant:
         if account is None and (why := await account_service.shut_out(s, chat.provider, manager) or await account_service.not_signed_in(s, chat.provider, manager, where)):
             log.warning("Doc assistant of site %s cannot run: %s", site.id, why)
             raise ServiceError(assistant.FAILED, 503)
-        if account_service.kept_back(account, await limits_service.windows(s), manager, chat.model):
-            raise ServiceError(assistant.FAILED, 503)  # the rest of the subscriptions is the supervisor's
+        if await account_service.held_back(s, account, manager, chat.model):
+            raise ServiceError(assistant.FAILED, 503)  # the rest of the subscriptions is the supervisor's, or over its Plain Budget
         values = await settings_service.get_all(s)
         root = get_config().workspaces_root
         if chat.code:
