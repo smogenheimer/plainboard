@@ -37,7 +37,7 @@ import { useAutoGrow, useDismiss, useMediaQuery } from "../../lib/hooks";
 import { useDraft } from "../../lib/drafts";
 import { diffLines, type Row } from "../chat/ToolCode";
 import { DocMarkdown } from "./DocMarkdown";
-import { findTable, TableEditor, type FoundTable } from "./TableEditor";
+import { findTable, TableEditor, tableStart, type FoundTable } from "./TableEditor";
 import { base, rel, releaseHref, releaseOf, useDocOutline, useDocPage, useDocsRefresh, useDocTranslation, useDocVersion, useDocVersions, useFindPages, useRelease } from "./queries";
 
 type Mode = "write" | "preview" | "split";
@@ -395,8 +395,9 @@ export function Toolbar({ pid, site, area, setBody }: { pid: number; site: DocSi
   const mode = useRef<"light" | "dark" | undefined>(undefined);
   const [menu, setMenu] = useState<{ top: number; left: number } | null>(null);
   useDismiss(menuRef, !!menu, () => setMenu(null));
-  // The table editor: null = closed; `table` is the table at the cursor it edits, or null for a new one.
-  const [table, setTable] = useState<{ table: FoundTable | null } | null>(null);
+  // The table editor: null = closed; `table` is the table at the cursor it edits, or null for a new one;
+  // `source` is that table's text, to find it again when the text changed while the editor was open.
+  const [table, setTable] = useState<{ table: FoundTable | null; source: string } | null>(null);
   const [inTable, setInTable] = useState(false);
   useEffect(() => {
     const onSelect = () => {
@@ -406,7 +407,10 @@ export function Toolbar({ pid, site, area, setBody }: { pid: number; site: DocSi
     document.addEventListener("selectionchange", onSelect);
     return () => document.removeEventListener("selectionchange", onSelect);
   }, [area]);
-  const openTable = (el: HTMLTextAreaElement) => setTable({ table: findTable(el.value, el.selectionStart) });
+  const openTable = (el: HTMLTextAreaElement) => {
+    const found = findTable(el.value, el.selectionStart);
+    setTable({ table: found, source: found ? el.value.slice(found.start, found.end) : "" });
+  };
   const run = (f: (el: HTMLTextAreaElement) => void) => () => area.current && f(area.current);
   const tool = (label: string, icon: ReactNode, onClick: () => void) => (
     <IconButton key={label} label={label} onClick={onClick}>
@@ -494,15 +498,18 @@ export function Toolbar({ pid, site, area, setBody }: { pid: number; site: DocSi
           initial={table.table}
           onClose={() => setTable(null)}
           onSave={(md) => {
-            const found = table.table;
+            const { table: found, source } = table;
             setTable(null);
             const el = area.current;
             if (!el) return;
-            if (!found) return insertBlock(el, setBody, md);
-            setBody(el.value.slice(0, found.start) + md + el.value.slice(found.end));
+            // The text may have moved meanwhile (an upload that finished): replace the table where it is now,
+            // and when it is no longer there as it was, add the new one instead of overwriting something else.
+            const start = found ? tableStart(el.value, found, source) : -1;
+            if (start < 0) return insertBlock(el, setBody, md);
+            setBody(el.value.slice(0, start) + md + el.value.slice(start + source.length));
             requestAnimationFrame(() => {
               el.focus();
-              el.setSelectionRange(found.start + md.length, found.start + md.length);
+              el.setSelectionRange(start + md.length, start + md.length);
             });
           }}
         />,
