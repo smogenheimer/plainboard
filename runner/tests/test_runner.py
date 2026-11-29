@@ -1343,6 +1343,26 @@ async def test_a_token_that_cannot_read_check_runs_reads_the_runs_of_actions(mon
         await github.commit_checks(Credentials(github_token="nothing"), "acme/api", "abc")
 
 
+async def test_a_failed_status_counts_next_to_green_check_runs(monkeypatch):
+    """The check runs of a commit could be read and were green; a failed status of a service outside Actions was
+    never asked for, so the commit looked green."""
+    from plainboard_runner import github
+
+    async def host(args, cwd, env, timeout=600):
+        if "check-runs" in args[2]:
+            return '{"name":"Tests","status":"completed","conclusion":"success","html_url":"https://ci/1"}'
+        assert "/status" in args[2]
+        if env.get("GH_TOKEN") == "no-statuses":
+            raise WorkspaceError("gh api failed: Resource not accessible by personal access token (HTTP 403)")
+        return '{"context":"deploy","state":"failure","target_url":"https://deploy/1"}\n{"context":"Tests","state":"failure","target_url":"x"}'
+
+    monkeypatch.setattr(github, "run_cmd", host)
+    checks = {c.name: (c.state, c.link) for c in await github.commit_checks(Credentials(github_token="fine"), "acme/api", "abc")}
+    assert checks == {"Tests": ("pass", "https://ci/1"), "deploy": ("fail", "https://deploy/1")}  # a check run wins over a status of its name
+    # A token that may not read statuses: the check runs are what there is.
+    assert [c.name for c in await github.commit_checks(Credentials(github_token="no-statuses"), "acme/api", "abc")] == ["Tests"]
+
+
 async def test_an_agent_cannot_leave_work_running_in_the_background_when_its_turn_ends():
     from plainboard_runner.providers.claude_code import DISALLOWED_TOOLS, BackgroundWork, ToolTimer
 

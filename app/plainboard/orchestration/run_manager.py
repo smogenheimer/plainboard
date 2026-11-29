@@ -1008,7 +1008,8 @@ class RunManager:
             return  # that turn takes it up
         agent = await s.get(Agent, agent_id)
         if agent and agent.enabled:
-            await self.enqueue(s, agent, RunTrigger.WAKE, "", assignment_id=held.id, task_id=held.task_id)
+            # With the assignment's own effort, like its first turn: the agent's applies only without one.
+            await self.enqueue(s, agent, RunTrigger.WAKE, "", assignment_id=held.id, task_id=held.task_id, effort=held.effort)
 
     async def ask(self, ctx: RunContext, caller: Agent, target: Agent, question: str) -> str:
         if caller.id == target.id:

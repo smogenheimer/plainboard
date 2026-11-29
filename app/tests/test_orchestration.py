@@ -1916,7 +1916,7 @@ def test_a_new_assignment_on_a_ticket_goes_on_in_a_fresh_session_when_the_stored
     dev = make_dev(client, pid)
     manager = agents_by_slug(client, pid)["manager"]
     ticket = client.post(f"/api/projects/{pid}/tasks", json={"title": "Endpoints"}).json()
-    order = lambda title: "TOOL delegate " + json.dumps({"agent": dev["slug"], "title": title, "instructions": "SAY finished", "ticket_number": ticket["number"]})  # noqa: E731
+    order = lambda title: "TOOL delegate " + json.dumps({"agent": dev["slug"], "title": title, "instructions": "SAY finished", "ticket_number": ticket["number"], "effort": "high"})  # noqa: E731
     chat(client, manager["id"], order("First part"))
     wait_for(lambda: idle(client, pid) and [a["status"] for a in client.get(f"/api/projects/{pid}/assignments").json()] == ["done"])
     fake = runner(client)
@@ -1930,6 +1930,7 @@ def test_a_new_assignment_on_a_ticket_goes_on_in_a_fresh_session_when_the_stored
     before, after = turns()[-2:]
     assert before.resume_session_id == session and after.resume_session_id is None
     assert "Second part" in after.prompt and "SAY finished" in after.prompt  # the new session got the order again
+    assert (before.effort, after.effort) == ("high", "high")  # and works with the assignment's effort, not the agent's
     second = max(client.get(f"/api/projects/{pid}/assignments").json(), key=lambda a: a["id"])
     assert "finished" in second["result"]
 

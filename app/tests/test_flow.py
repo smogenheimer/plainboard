@@ -654,9 +654,17 @@ def test_a_branch_on_a_train_that_cannot_be_read_can_be_taken_off_the_list(clien
     chat(client, manager["id"], forget)
     wait_for(lambda: idle(client, pid) and "off the list" in tool_results(client, manager["id"])[-1])
     assert "Branch feat-a is off the list (it was on a train that does not go on)" in tool_results(client, manager["id"])[-1]
+    assert f"pull request #{number} still contains its commits" in tool_results(client, manager["id"])[-1]
 
-    # Someone merged the pull request by hand, and it can be read again: the rest of the train has landed.
+    # It can be read again, open and green. Its head still holds feat-a's commits: PlainBoard must not merge it.
     fake.pull_error = ""
+    fake.pulls[("acme/api", number)] = fake.pulls[("acme/api", number)].model_copy(update={"checks": [PullRequestCheck(name="ci / test", state="pass")]})
+    land_tick(client)
+    land_tick(client)
+    assert not fake.merged  # feat-b stays on its train until the pull request is merged or closed
+    assert [(b["branch"], b["status"]) for b in client.get(f"/api/projects/{pid}/flow").json()["branches"]] == [("feat-b", "checking")]
+
+    # Someone merged the pull request by hand: the rest of the train has landed.
     fake.pulls[("acme/api", number)] = fake.pulls[("acme/api", number)].model_copy(update={"state": "merged"})
     land_tick(client)
     wait_for(lambda: idle(client, pid) and "Landed on main in api: feat-b (Dev2)" in last_update(fake))

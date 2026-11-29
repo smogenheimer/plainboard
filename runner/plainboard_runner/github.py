@@ -149,19 +149,19 @@ async def merged_soon(credentials: Credentials, repo: str, number: int, tries: i
 
 
 async def commit_checks(credentials: Credentials, repo: str, sha: str) -> list[PullRequestCheck]:
-    """The check runs of a commit (what a push to a branch started), the latest per name. For a base
-    branch that got its branches before the checks. With a token that may not read check runs: the
-    workflow runs of Actions for the commit, and its statuses."""
+    """The check runs of a commit (what a push to a branch started), the latest per name, and its statuses
+    (what a service outside Actions reports: GitHub keeps them apart, a green check run says nothing about
+    them). For a base branch that got its branches before the checks, and for a pull request whose roll-up
+    cannot be read. With a token that may not read check runs: the workflow runs of Actions for the commit."""
     env = git_env(credentials)
     try:
         out = await run_cmd(
             ["gh", "api", f"repos/{repo}/commits/{sha}/check-runs?per_page=100", "--paginate", "--jq", ".check_runs[] | {name, status, conclusion, html_url}"],
             cwd=None, env=env, timeout=90,
         )  # fmt: skip
-        return parse_check_runs([json.loads(line) for line in out.splitlines() if line.strip()])
     except WorkspaceError as refused:
         # Not every token may read check runs (seen with a project's own fine-grained token). What Actions
-        # ran for the commit is asked instead ("Actions: read"), and the commit's statuses.
+        # ran for the commit is asked instead ("Actions: read").
         try:
             out = await run_cmd(
                 ["gh", "api", f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100", "--jq", ".workflow_runs[] | {name, status, conclusion, html_url}"],

@@ -8,7 +8,7 @@ import shlex
 
 from pydantic import BaseModel, Field
 
-from ..models import Assignment, JobStatus, Landing, LandingStatus, Repository, Run, Train, utcnow
+from ..models import Assignment, JobStatus, Landing, LandingStatus, Repository, Run, Train, TrainStatus, utcnow
 from ..orchestration import prompts
 from ..orchestration.runner_client import RunnerError
 from ..services import flow_check as flow_check_service
@@ -240,10 +240,17 @@ async def forget_branch(ctx: ToolContext, args: MergeWhenGreenArgs) -> str:
         raise ToolError(f"{branch} is being checked right now: wait for the result.")
     was = "on a train that does not go on" if train is not None else str(landing.status)
     landing.status, landing.train_id, landing.group_no = LandingStatus.CLOSED, None, None
+    note = ""
+    if train is not None:
+        # The train's pull request still holds this branch's commits. Were the git host readable again, the
+        # watcher would merge it for the branches left on it, and the dropped work would land with them. A
+        # blocked train is never merged by PlainBoard: it waits until someone merges or closes its pull request.
+        train.status = TrainStatus.BLOCKED
+        note = f" Its train's pull request #{train.number} still contains its commits, so PlainBoard does not merge it any more: merge it by hand if they may land, or close it."
     await ctx.session.commit()
     timing_service.forget_cache()
     await flow_log.record(ctx.session, ctx.project.id, "landing.forgotten", landing_id=landing.id, agent_id=ctx.agent.id, branch=branch, was=was)
-    return f"Branch {branch} is off the list (it was {was}). PlainBoard does nothing more with it; the branch itself is untouched."
+    return f"Branch {branch} is off the list (it was {was}). PlainBoard does nothing more with it; the branch itself is untouched.{note}"
 
 
 class HoldBranchArgs(BaseModel):

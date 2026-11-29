@@ -12,6 +12,7 @@ class FakeTelegram:
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
         self.next_id = 100
+        self.refuse: dict[str, int] = {}  # method -> how many of its next calls Telegram refuses
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
         method = request.url.path.rsplit("/", 1)[-1]
@@ -21,6 +22,9 @@ class FakeTelegram:
             await asyncio.sleep(0.2)  # long polling, as far as a test needs it
             return httpx.Response(200, json={"ok": True, "result": []})
         self.calls.append((method, params))
+        if self.refuse.get(method, 0) > 0:
+            self.refuse[method] -= 1
+            return httpx.Response(400, json={"ok": False, "error_code": 400, "description": "Bad Request: try again"})
         if method == "getMe":
             return httpx.Response(200, json={"ok": True, "result": {"id": 1, "is_bot": True, "username": "pb_test_bot"}})
         if method in ("sendMessage", "sendPhoto"):
@@ -552,6 +556,34 @@ def test_the_supervisor_sends_pictures_with_its_answer(client, project):
     assert order == ["sendPhoto", "sendMessage"]
     client.portal.call(watcher.tick)
     assert len(fake.sent("sendPhoto")) == 1  # once
+
+
+def test_pictures_telegram_refused_are_tried_again_before_the_answer(client, project):
+    """A refused picture counted as sent: the answer went out without it and it was never tried again."""
+    fake, watcher = link(client)
+    task = client.post(f"/api/projects/{project['id']}/tasks", json={"title": "Menu"}).json()
+    (picture,) = client.post(f"/api/tasks/{task['id']}/attachments", files=[("files", ("menu.png", b"\x89PNG one", "image/png"))]).json()
+    said = lambda: [p for p in fake.sent() if "The menu." in p["text"]]  # noqa: E731
+    ask_ = "Show the menu\nSAY The menu.\nTOOL show_files " + json.dumps({"attachment_ids": [picture["id"]]})
+
+    fake.refuse["sendPhoto"] = 1
+    client.portal.call(watcher.handle, message(ask_))
+    _wait(client, lambda: len(fake.sent("sendPhoto")) == 1)
+    client.portal.call(watcher.tick)
+    _wait(client, lambda: len(said()) == 1)
+    order = [m for m, p in fake.calls if m == "sendPhoto" or (m == "sendMessage" and "The menu." in p["text"])]
+    assert order == ["sendPhoto", "sendPhoto", "sendMessage"]  # refused, sent, and only then the text
+    client.portal.call(watcher.tick)
+    assert len(fake.sent("sendPhoto")) == 2 and len(said()) == 1  # nothing twice
+
+    # Telegram never takes them: after a few tries the answer goes without, instead of being lost with them.
+    before = len(fake.sent("sendPhoto"))
+    fake.refuse["sendPhoto"] = 99
+    client.portal.call(watcher.handle, message(ask_))
+    _wait(client, lambda: len(fake.sent("sendPhoto")) > before)
+    for _ in range(4):
+        client.portal.call(watcher.tick)
+    assert len(said()) == 2 and len(fake.sent("sendPhoto")) == before + 3
 
 
 def test_the_status_shows_usage_limits_as_bars(client):
