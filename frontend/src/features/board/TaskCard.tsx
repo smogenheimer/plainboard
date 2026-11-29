@@ -2,7 +2,7 @@ import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import clsx from "clsx";
 import { Clock, Globe, MessageSquare, Paperclip, Pause } from "lucide-react";
-import { memo, type CSSProperties, type ReactNode } from "react";
+import { createContext, memo, useContext, type CSSProperties, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { Priority, Task } from "../../api/types";
 import { AgentSquare } from "../../components/ui";
@@ -21,6 +21,9 @@ export const priorityStyle: Record<Priority, string> = {
   high: "font-semibold text-fg ring-fg",
   urgent: "plate caps font-extrabold ring-fg",
 };
+
+/** On the board, a click on a card's label adds it to the label filter (#38); elsewhere cards have none. */
+export const LabelFilterContext = createContext<((label: string) => void) | null>(null);
 
 /** OKLCH hue per label colour; lightness and chroma come from the theme (`--sq-l`, `--sq-c`). */
 const labelHues: Record<string, number> = { red: 25, orange: 50, amber: 80, green: 150, teal: 190, blue: 250, indigo: 275, purple: 305, pink: 350 };
@@ -47,6 +50,7 @@ export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: 
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: `t-${task.id}`, disabled: overlay || !canWrite });
   const duration = useDuration();
   const seconds = useWorkSeconds(task);
+  const addLabel = useContext(LabelFilterContext);
 
   const working = task.active_agent_ids.map((id) => agentById(id)).filter((a) => a !== undefined);
   const forYou = !!task.user_action || task.open_decisions > 0;
@@ -102,9 +106,24 @@ export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: 
         {(hasTags || hasCounts || timer) && (
           <div className="mt-1.5 flex flex-wrap items-center gap-1">
             {task.priority !== "medium" && <span data-part="tag" data-priority={task.priority} className={clsx(TAG, priorityStyle[task.priority])}>{t(`priority.${task.priority}`)}</span>}
-            {task.labels.map((label) => (
-              <Label key={label} tag colors={project.label_colors} label={label} className={clsx(TAG, "text-fg-2 ring-line")} />
-            ))}
+            {task.labels.map((label) =>
+              addLabel && !overlay ? (
+                <button
+                  key={label}
+                  type="button"
+                  className="min-w-0 rounded-sm hover:text-fg"
+                  title={t("board.labelFilter.add", { label })}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    addLabel(label);
+                  }}
+                >
+                  <Label tag colors={project.label_colors} label={label} className={clsx(TAG, "text-fg-2 ring-line")} />
+                </button>
+              ) : (
+                <Label key={label} tag colors={project.label_colors} label={label} className={clsx(TAG, "text-fg-2 ring-line")} />
+              ),
+            )}
             {(hasCounts || timer) && (
               <span data-part="facts" className="ml-auto inline-flex min-h-5 max-w-full flex-wrap items-center justify-end gap-x-2.5 gap-y-1 pl-1.5 whitespace-nowrap text-fg-3">
                 {task.comment_count > 0 && (
