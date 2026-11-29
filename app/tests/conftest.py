@@ -30,6 +30,7 @@ from plainboard_protocol import (
     CompactionEvent,
     CompletionResult,
     CompletionSpec,
+    ErrorEvent,
     JobSpec,
     JobState,
     ModelInfo,
@@ -135,6 +136,7 @@ class FakeRunner:
         self.train_specs: list = []
         self.breaks = 0  # how many streams broke (BREAK, BREAK_ONCE)
         self.emptied: set[str] = set()  # runs whose turn ended without a step once
+        self.dead_sessions: set[str] = set()  # sessions the provider no longer has: resuming one fails
         self.overloads = 0  # this many next turns the provider turns away as overloaded ("OVERLOAD n" sets it)
         self.train_results: list[TrainResult] = []
         self.summaries: dict[str, BranchSummary] = {}  # branch -> what it adds to its train (#31)
@@ -176,6 +178,9 @@ class FakeRunner:
         self.specs.append(spec)
         runs = self.app.state.runs
         ctx = runs.context_for_token(spec.bridge.run_token, int(spec.run_id))
+        if spec.resume_session_id in self.dead_sessions:
+            yield ErrorEvent(message=f"RuntimeError: Antigravity session not found: {spec.resume_session_id}")
+            return
         session_id = spec.resume_session_id or f"session-{spec.run_id}"
         yield SessionEvent(session_id=session_id)
         if match := re.search(r"^OVERLOAD (\d+)$", spec.prompt, re.MULTILINE):  # this and the next n-1 turns: the provider is overloaded

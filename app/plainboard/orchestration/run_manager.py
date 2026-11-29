@@ -2281,9 +2281,11 @@ class RunManager:
                 await self._settle(s, agent.id)  # its turn waits in the queue until the limit resets or the backoff ends
                 return
             assignment.limit_wait = None
-        if _session_lost(run.error) and run.trigger == RunTrigger.WAKE and assignment.status == AssignmentStatus.RUNNING:
+        if _session_lost(run.error) and assignment.status == AssignmentStatus.RUNNING:
             # Its session is gone (resuming it failed): the assignment goes on in a new session, which gets the
             # original order again (_prepare). Once: a new session that is lost as well goes to the manager.
+            # Also for an assignment's very first turn (#34): another assignment on the same ticket resumes the
+            # ticket's session, and when that one was dead it failed before it had done anything.
             errors = await s.scalars(select(Run.error).where(Run.assignment_id == assignment.id, Run.status == RunStatus.FAILED))
             if sum(_session_lost(e) for e in errors) <= 1:
                 bus.publish(project.id, "assignment.upserted", AssignmentOut.model_validate(assignment))
