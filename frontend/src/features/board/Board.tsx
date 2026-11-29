@@ -72,6 +72,9 @@ export function Board() {
     const byStatus = Object.fromEntries(STATUSES.map((s) => [s, [] as Task[]])) as Record<TaskStatus, Task[]>;
     for (const task of visible) byStatus[task.status]?.push(task);
     for (const s of STATUSES) byStatus[s].sort((a, b) => a.position - b.position);
+    // Done: the most recently finished first; its manual order is ignored.
+    const finished = (task: Task) => Date.parse(task.done_at ?? task.updated_at) || 0;
+    byStatus.done?.sort((a, b) => finished(b) - finished(a) || b.id - a.id);
     return byStatus;
   }, [visible]);
 
@@ -87,6 +90,7 @@ export function Board() {
     const overKey = String(e.over.id);
     const overTask = findTask(overKey);
     const status = overTask ? overTask.status : (overKey.replace("c-", "") as TaskStatus);
+    if (status === "done" && task.status === "done") return;  // Done is ordered by finish date
 
     let list = columns[status].filter((x) => x.id !== task.id);
     let index = overTask ? list.findIndex((x) => x.id === overTask.id) : list.length;
@@ -101,7 +105,7 @@ export function Board() {
     const position = prev === undefined && next === undefined ? 1024 : prev === undefined ? next! - 1024 : next === undefined ? prev + 1024 : (prev + next) / 2;
     if (status === task.status && position === task.position) return;
 
-    qc.setQueryData<Task[]>(qk.tasks(project.id), (old) => old?.map((x) => (x.id === task.id ? { ...x, status, position } : x)));
+    qc.setQueryData<Task[]>(qk.tasks(project.id), (old) => old?.map((x) => (x.id === task.id ? { ...x, status, position, done_at: status === "done" ? new Date().toISOString() : null } : x)));
     try {
       await api.patch(`/tasks/${task.id}`, { status, position });
     } finally {

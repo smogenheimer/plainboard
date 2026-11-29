@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import signal
 import time
@@ -34,6 +35,7 @@ from ..services.errors import ServiceError
 from ..orchestration.runner_client import RunnerError
 from .deps import Runner, Runs, Session, Who
 
+log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["system"])
 
 
@@ -178,6 +180,18 @@ async def limits(session: Session, runs: Runs, who: Who) -> LimitsOut:
         seen = {a.id for a in await account_service.visible(session, who.user)}
         out.accounts = [a for a in out.accounts if a.account_id in seen]
     return out
+
+
+@router.post("/limits/refresh", response_model=LimitsOut)
+async def refresh_limits(session: Session, runs: Runs, who: Who) -> LimitsOut:
+    """Read the plan limits of every subscription now (at most once a minute), then return them."""
+    try:
+        await runs.read_limits_now(min_gap=60)
+    except Exception as exc:  # noqa: BLE001 - the runner could not be asked: the person sees why
+        log.warning("Could not read the limits now", exc_info=True)
+        raise ServiceError("Could not read the usage limits now", 502) from exc
+    session.expire_all()
+    return await limits(session, runs, who)
 
 
 @router.get("/usage", response_model=UsageOut)
