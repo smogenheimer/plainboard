@@ -514,3 +514,22 @@ def test_a_clone_that_cannot_be_looked_into_is_not_reported_as_having_no_work(ws
     monkeypatch.setattr(Path, "stat", no_git)
     (found,) = cleanup.unpushed_work(UnpushedSpec(folders=[str(folder)]))
     assert (found.folder, found.repo) == (str(folder), "api") and "could not be looked into" in found.problems[0] and "Permission denied" in found.problems[0]
+
+
+def test_an_entry_that_cannot_be_read_is_named_not_dropped(tmp_path, monkeypatch):
+    """A folder lists, but one of its entries cannot be read (a stale mount answers with an I/O error): it may be
+    a clone, so the search says so instead of leaving it out."""
+    child = tmp_path / "work" / "api"
+    child.mkdir(parents=True)
+    git(tmp_path / "work", "init", "-q", "other")
+    lstat = Path.lstat
+
+    def broken(self, *args, **kwargs):
+        if self == child:
+            raise OSError(5, "Input/output error", str(self))
+        return lstat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", broken)
+    unknown: list = []
+    assert cleanup.repos(tmp_path / "work", unknown=unknown) == [tmp_path / "work" / "other"]
+    assert [(path, "Input/output error" in why) for path, why in unknown] == [(child, True)]

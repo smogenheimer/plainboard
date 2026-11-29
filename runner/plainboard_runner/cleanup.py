@@ -133,13 +133,21 @@ def repos(folder: Path, depth: int = SEARCH_DEPTH, unknown: list[tuple[Path, str
         return []
     found = []
     try:
-        children = sorted(p for p in folder.iterdir() if p.is_dir() and not p.is_symlink())
+        entries = sorted(folder.iterdir())
     except OSError as exc:
         if unknown is not None:
             unknown.append((folder, str(exc)))
         return []
-    for child in children:
-        if child.name not in HARD_BUILD:
+    for child in entries:
+        # Asked with lstat, not is_dir(): that answers no for an entry it cannot read (a stale mount), and a
+        # clone there would be passed over. A link is not followed.
+        try:
+            is_folder = stat.S_ISDIR(child.lstat().st_mode)
+        except OSError as exc:
+            if unknown is not None:
+                unknown.append((child, str(exc)))
+            continue
+        if is_folder and child.name not in HARD_BUILD:
             found += repos(child, depth - 1, unknown)
     return found
 
