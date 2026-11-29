@@ -867,6 +867,35 @@ def returned_instructions(branch: str, by: str, reason: str, round_no: int, max_
     )
 
 
+def area_review_instructions(repo: str, branch: str, base: str, author: str, why: str, files: list[str], round_no: int) -> str:
+    """The assignment of an area reviewer (#29) for a risky branch."""
+    risky = "it touches risky paths of your area" if why == "paths" else "its assignment was delegated as risky and it touches your area"
+    listed = f"\nPaths of your area it changes: {', '.join(files)}" if files else ""
+    second = " This is the second look you asked for: check that the repair answers your findings." if round_no > 1 else ""
+    return (
+        f"Review branch {branch} of {repo} by {author} before it lands: {risky}.{second}{listed}\n"
+        f"The diff: in your clone of {repo}, git fetch origin && git diff origin/{base}...origin/{branch}. The ticket says what it is for.\n"
+        "Look for what would hurt once it is on the base branch: bugs, security holes, data loss, migrations that break. Verify every finding against "
+        "the code or by running it, and drop what you cannot confirm. Change nothing on the branch yourself.\n"
+        f"Then give your verdict once, with all findings at once: review_verdict(repository={repo}, branch={branch}, approve=true), or approve=false with "
+        "all findings. This is one round: the author gets all of them as one repair, and the branch lands after it without another review, unless "
+        "you set review_again=true because you must see the repair. The branch waits for your verdict, nobody else's."
+    )
+
+
+def review_findings_instructions(branch: str, findings: list[tuple[str, str]], again: bool) -> str:
+    listed = "\n\n".join(f"From {name}:\n{text.strip()}" for name, text in findings)
+    after = (
+        "Your branch is reviewed again after this repair."
+        if again
+        else "It lands after this repair's checks without another review: answer every point now."
+    )
+    return (
+        f"The area review of your branch {branch} found the points below. Fix all of them, see with the fastest check that covers them that they are "
+        f"fixed, push to the same branch and hand it over with merge_when_green. {after} If you think a point is wrong, say why in your report.\n\n{listed}"
+    )
+
+
 def conflict_instructions(branch: str, base: str, files: list[str] | None = None) -> str:
     named = f" It conflicts in: {', '.join(files)}." if files else ""
     return (

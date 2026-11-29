@@ -184,6 +184,9 @@ export interface Agent {
   all_repos: boolean;
   repository_ids: number[];
   account_id: number | null;
+  /** Area reviewer (#29): path globs of its area, and of them those that make a branch wait for its review. */
+  reviews?: string[];
+  reviews_risky?: string[];
   status: "idle" | "queued" | "running" | "background";
   running_jobs: number;
   job_commands: string[];
@@ -237,7 +240,7 @@ export interface Task {
   /** Kinds of its open requests, each once (the action among them is user_action). */
   open_kinds?: ("decision" | "review" | "action")[];
   /** Work is finished and only waits to land: its branch waits for a train, is checked, or is repaired. */
-  landing: "waiting" | "checking" | "approval" | "repairing" | "held" | null;
+  landing: "waiting" | "checking" | "approval" | "review" | "repairing" | "held" | null;
   /** Who it waits on (#19), derived on the server; with the pause or the landing phase as reason. */
   waiting_on?: "you" | "agent" | "check" | "landing" | "paused" | null;
   waiting_reason?: string;
@@ -1089,8 +1092,10 @@ export interface FlowBranch {
   merged_at: string | null;
   conflict_files: string[];
   /** It does not land until its author hands it over again ("message") or the manager releases it ("manager"). */
-  held: "message" | "manager" | null;
+  held: "message" | "manager" | "review" | null;
   held_reason: string;
+  /** Risky: waits for the area review of these members (#29). */
+  review_waits?: string[];
 }
 export interface FlowTrain {
   id: number;

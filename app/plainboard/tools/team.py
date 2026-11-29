@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from ..models import ACTIVE_RUN_STATUSES, Agent, Assignment, Run, Task
-from ..schemas import AgentCreate, AgentUpdate, ToolsetName
+from ..schemas import AgentCreate, AgentUpdate, ReviewGlobs, ToolsetName
 from ..services import accounts as account_service
 from ..services import agents as agent_service
 from ..services import board as board_service
@@ -40,6 +40,8 @@ class CreateAgentArgs(BaseModel):
     toolset: ToolsetName = Field(default="full", description="full = coding agent; board = coordination and small tasks, smaller prompt")
     context_limit_tokens: int | None = Field(default=None, ge=5000, description="Compress context above this size")
     repositories: list[str] | None = Field(default=None, description="Repository names it may use; ['*'] = all (default)")
+    reviews: ReviewGlobs = Field(default_factory=list, description="Area reviewer: path globs of its area, e.g. app/plainboard/auth/**")
+    reviews_risky: ReviewGlobs = Field(default_factory=list, description="Path globs that make a branch risky: it waits for this member's review, e.g. **/migrations/**")
 
 
 class UpdateAgentArgs(BaseModel):
@@ -56,6 +58,8 @@ class UpdateAgentArgs(BaseModel):
     summary_model: str | None = None
     enabled: bool | None = None
     repositories: list[str] | None = Field(default=None, description="Repository names it may use; ['*'] = all")
+    reviews: ReviewGlobs | None = Field(default=None, description="Area reviewer: path globs of its area; [] = none")
+    reviews_risky: ReviewGlobs | None = Field(default=None, description="Path globs that make a branch wait for its review; [] = none")
 
 
 class DelegateArgs(BaseModel):
@@ -68,6 +72,7 @@ class DelegateArgs(BaseModel):
     )
     parallel: bool = Field(default=False, description="Only if the ticket already has open work and this is another, independent part of it")
     base_repair: bool = Field(default=False, description="This repairs a base branch that fails its checks: its branch lands while the others wait")
+    risky: bool = Field(default=False, description="Risky change (security, data, migrations): its branch waits for the review of its area's reviewer")
 
 
 class ListAssignmentsArgs(BaseModel):
@@ -219,6 +224,9 @@ async def delegate(ctx: ToolContext, args: DelegateArgs) -> str:
     # it, and lets its branch land while the other finished branches wait.
     red = await landing_service.latest_red(ctx.session, ctx.project.id) if args.base_repair else None
     assignment = await ctx.runs.delegate(ctx.session, ctx.agent, target, args.title, args.instructions, task, effort=args.effort, train_id=red.id if red else None)
+    if args.risky:
+        assignment.risky = True
+        await ctx.session.commit()
     effort = f" (effort {args.effort})" if args.effort else ""
     limit = await project_service.parallel_limit(ctx.session, ctx.project)
     capacity = await board_service.capacity(
@@ -239,7 +247,8 @@ async def delegate(ctx: ToolContext, args: DelegateArgs) -> str:
     repair = ""
     if args.base_repair:
         repair = f" Its branch lands on {red.base} while the other finished branches wait." if red else " No base branch fails its checks right now: ordered as usual."
-    return f"Assignment #{assignment.id} queued for {target.slug}{effort}. {state}{split}{repair}"
+    risky = " Risky: its branch waits for its area's reviewer." if args.risky else ""
+    return f"Assignment #{assignment.id} queued for {target.slug}{effort}. {state}{split}{repair}{risky}"
 
 
 @tool("list_assignments", "List work orders, optionally by ticket, agent or status.", ListAssignmentsArgs)

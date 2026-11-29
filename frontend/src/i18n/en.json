@@ -359,6 +359,7 @@
       "waiting": "waits for check run",
       "checking": "check run",
       "approval": "waits for approval",
+      "review": "waits for review",
       "repairing": "repairing",
       "held": "held"
     },
@@ -366,6 +367,7 @@
       "waiting": "Finished: the branch waits to land",
       "checking": "Finished: the branch is being checked before it lands",
       "approval": "Finished: the branch passed its checks and waits for the required reviewers' approval on GitHub",
+      "review": "Finished: the branch is risky and waits for the review of its area's reviewer before it lands",
       "repairing": "Finished: the branch is being repaired before it lands",
       "held": "Finished, but the branch is held: it does not land until its author hands it over again or the manager releases it"
     },
@@ -840,6 +842,10 @@
     "areaHint": "The part of the project that is this agent's. The manager decides by it who gets which work.",
     "instructions": "Rules it always follows",
     "instructionsHint": "Anything this agent should always do or never do. It reads them on every turn, so keep them short.",
+    "reviews": "Reviews (area)",
+    "reviewsHint": "Path globs of the area this member reviews, one per line, e.g. app/plainboard/auth/**. A branch delegated as risky that touches them waits for its review.",
+    "reviewsRisky": "Risky paths",
+    "reviewsRiskyHint": "Path globs that make any branch risky, e.g. **/migrations/**: it waits for this member's review before it lands. Never for the member's own branches.",
     "modelSection": "Model",
     "provider": "Runs on",
     "account": "Subscription",
@@ -1890,7 +1896,8 @@
       "waiting": "goes on the next train",
       "repairing": "back with its author ({{count}}×)",
       "stuck": "with the manager",
-      "held": "does not land yet"
+      "held": "does not land yet",
+      "review": "waits for review by {{who}}"
     },
     "noneHanded": "Nothing handed over",
     "train": "Train #{{n}}",
@@ -1956,7 +1963,8 @@
     "held": {
       "label": "held",
       "message": "Held: its author got a message after handing it over. It lands once they hand it over again or confirm it.",
-      "manager": "Held by the manager: it lands once released."
+      "manager": "Held by the manager: it lands once released.",
+      "review": "Risky: it waits for the review of its area's reviewer. It lands once they approve, or after the one repair of their findings."
     },
     "side": {
       "title": "Landing",

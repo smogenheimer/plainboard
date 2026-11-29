@@ -490,6 +490,8 @@ async def in_flight(session: AsyncSession, project_id: int, now: datetime | None
             lands = f"held by you{why}: it does not land until release_branch"
         elif landing.hold == "message":
             lands = f"held{why}, {age(landing.held_at or now)}: it lands once {author} hands it over again or confirms it"
+        elif landing.hold == "review":
+            lands = f"{landing.hold_reason or 'waits for its area review'} (#29), {age(landing.held_at or now)}: it lands with their verdict (review_verdict) or when the owner lets it land anyway"
         elif landing.hold == "next":
             lands = "handed over again: it lands with the next train, not this one"
         else:
@@ -567,7 +569,7 @@ async def list_tasks(
 
 
 LANDING_PHASE = {LandingStatus.WAITING: "waiting", LandingStatus.TRAIN: "checking", LandingStatus.BACK: "repairing"}
-LANDING_ORDER = ["waiting", "checking", "approval", "repairing", "held"]  # the one shown when a ticket has several branches: the furthest from done
+LANDING_ORDER = ["waiting", "checking", "approval", "review", "repairing", "held"]  # the one shown when a ticket has several branches: the furthest from done
 
 
 async def carried(session: AsyncSession, task_ids: list[int] | None = None, project_id: int | None = None) -> list[tuple[int, str, str]]:
@@ -673,7 +675,7 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
     landing: dict[int, str] = {}
     own = (await session.execute(select(Landing.task_id, Landing.status, Landing.hold).where(Landing.task_id.in_(ids), Landing.status.in_(LANDING_IN_FLIGHT)))).all()
     for task_id, status, hold in (*own, *await carried(session, ids)):  # a branch a repair branch carries shows that one's way
-        phase = "held" if hold in ("message", "manager") else LANDING_PHASE[status]
+        phase = "review" if hold == "review" else "held" if hold in ("message", "manager") else LANDING_PHASE[status]
         landing[task_id] = max(landing.get(task_id, "waiting"), phase, key=LANDING_ORDER.index)
     if landing:  # passed its checks, waits for required approvers on GitHub (#28)
         on_trains = select(Landing.task_id, Train.approval_waits).join(Train, Train.id == Landing.train_id)

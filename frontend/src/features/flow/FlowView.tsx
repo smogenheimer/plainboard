@@ -2,7 +2,7 @@ import clsx from "clsx";
 import { ArrowRight, ArrowUpRight, ChevronRight, Radio } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { useFlowHistory, useLandAnyway } from "../../api/queries";
+import { useFlowHistory, useLandAnyway, useLandWithoutReview } from "../../api/queries";
 import type { FlowHistoryItem, FlowTrain } from "../../api/types";
 import { Badge, Button, EmptyState, PageHead, Segmented, Spinner } from "../../components/ui";
 import { formatDateTime } from "../../lib/format";
@@ -71,6 +71,21 @@ function ApprovalWait({ train }: { train: FlowTrain }) {
           {t("flow.landAnyway")}
         </Button>
       )}
+    </div>
+  );
+}
+
+/** A risky branch that waits for its area review (#29); its project's owner can let it land without it. */
+function ReviewWait({ landingId }: { landingId: number }) {
+  const { t } = useTranslation();
+  const { project, isOwner } = useShell();
+  const land = useLandWithoutReview(project.id);
+  if (!isOwner) return null;
+  return (
+    <div className="px-2.5 pb-2" data-part="flow-review">
+      <Button size="sm" onClick={() => land.mutate(landingId)} disabled={land.isPending}>
+        {t("flow.landAnyway")}
+      </Button>
     </div>
   );
 }
@@ -176,20 +191,27 @@ export function FlowView() {
 
                 <Lane title={t("flow.handed")} count={handed.length}>
                   {handed.map((l) => (
-                    <button key={l.id} type="button" onClick={() => l.task_id && openTask(l.task_id)} className={clsx(ROW, "w-full text-left", l.status === "waiting" ? "hover:bg-sunk" : "bg-sunk")}>
-                      {l.status === "waiting" && !l.held ? <Mark kind="plan" /> : <Mark kind="you" />}
-                      <span className="min-w-0">
-                        <Branch name={l.branch} />
-                        <span className="flex min-w-0 items-center gap-1.5 text-fg-2">
-                          <Held branch={l} />
-                          <span className="truncate">
-                            {l.task_number ? `#${l.task_number} · ` : ""}
-                            {l.held ? t("flow.state.held") : t(`flow.state.${l.status}`, { count: l.failures })}
+                    <div key={l.id}>
+                      <button type="button" onClick={() => l.task_id && openTask(l.task_id)} className={clsx(ROW, "w-full text-left", l.status === "waiting" ? "hover:bg-sunk" : "bg-sunk")}>
+                        {l.status === "waiting" && !l.held ? <Mark kind="plan" /> : <Mark kind="you" />}
+                        <span className="min-w-0">
+                          <Branch name={l.branch} />
+                          <span className="flex min-w-0 items-center gap-1.5 text-fg-2">
+                            <Held branch={l} />
+                            <span className="truncate">
+                              {l.task_number ? `#${l.task_number} · ` : ""}
+                              {l.held === "review"
+                                ? t("flow.state.review", { who: (l.review_waits ?? []).join(", ") })
+                                : l.held
+                                  ? t("flow.state.held")
+                                  : t(`flow.state.${l.status}`, { count: l.failures })}
+                            </span>
                           </span>
                         </span>
-                      </span>
-                      <span className="text-fg-3">{since(l.since)}</span>
-                    </button>
+                        <span className="text-fg-3">{since(l.since)}</span>
+                      </button>
+                      {l.held === "review" && <ReviewWait landingId={l.id} />}
+                    </div>
                   ))}
                   {handed.length === 0 && <Empty>{t("flow.noneHanded")}</Empty>}
                 </Lane>
