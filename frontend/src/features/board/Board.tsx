@@ -377,7 +377,11 @@ function NewTicket({ status, onDone }: { status: TaskStatus; onDone: () => void 
   };
 
   return (
-    <div data-part="new-ticket" className="border-b border-line bg-sunk px-4 py-2.5 ring-2 ring-fg ring-inset md:px-2.5">
+    <div
+      data-part="new-ticket"
+      // Closes when focus leaves the row with no title, not when it moves to the member picker.
+      onBlur={(e) => !title.trim() && !e.currentTarget.contains(e.relatedTarget) && onDone()}
+      className="border-b border-line bg-sunk px-4 py-2.5 ring-2 ring-fg ring-inset md:px-2.5">
       <textarea
         ref={field}
         autoFocus
@@ -385,7 +389,6 @@ function NewTicket({ status, onDone }: { status: TaskStatus; onDone: () => void 
         value={title}
         onChange={(e) => setTitle(e.target.value)}
         onKeyDown={onKey}
-        onBlur={() => !title.trim() && onDone()}
         placeholder={t("board.newTicketPlaceholder")}
         aria-label={t("board.newTicketPlaceholder")}
         className="scroll-thin block max-h-48 w-full resize-none bg-transparent outline-none"
