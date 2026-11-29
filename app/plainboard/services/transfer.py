@@ -77,7 +77,8 @@ TABLES: tuple[Table, ...] = (
     Table("notes", refs=AGENT),
     Table("todos", refs={"agent_id": "agents", **AGENT}),
     Table("schedules", refs={"agent_id": "agents", **AGENT}, reset={"last_run_id": None}),
-    Table("tasks", refs=AGENT),
+    Table("board_columns"),
+    Table("tasks", refs={**AGENT, "column_id": "board_columns"}),
     Table("task_transitions"),
     # Doc sites (#118): slug and domain are the installation's, so a copy gets free ones (and verifies its domain again).
     Table("doc_sites", sealed=("cloudflare_token_enc", "deepl_key_enc", "google_key_enc"), reset={"domain_verified_at": None}),

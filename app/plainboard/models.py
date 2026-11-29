@@ -503,6 +503,20 @@ class Task(Timestamps, Base):
     # When it last went to the manager for lying in review unchanged (projects.review_days).
     review_handed_at: Mapped[datetime | None] = mapped_column(DateTime)
     created_by_agent_id: Mapped[int | None] = mapped_column(ForeignKey("agents.id", ondelete="SET NULL"))
+    # A custom column of its status (#26, services/columns.py); None: the status's plain part. A status change clears it.
+    column_id: Mapped[int | None] = mapped_column(ForeignKey("board_columns.id", ondelete="SET NULL"), index=True)
+
+
+class BoardColumn(Base):
+    """A project's own column inside one of the five statuses (#26), e.g. "Testing" under in_progress. Only the
+    statuses drive agents, landing and automation; a column only sorts tickets of its status on the board."""
+
+    __tablename__ = "board_columns"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    status: Mapped[str] = mapped_column(String(20))
+    name: Mapped[str] = mapped_column(String(60))
+    position: Mapped[int] = mapped_column(Integer, default=0)
 
 
 class IdeaStatus(StrEnum):
@@ -968,6 +982,8 @@ class Decision(Timestamps, Base):
     answered_at: Mapped[datetime | None] = mapped_column(DateTime)
     # A train's review (#31): one request per ticket on it, answered together (services/decisions.answer).
     train_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    # The manager's proposal of board column changes (#26, services/columns.CHANGE): applied when the user accepts.
+    column_changes: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON)
 
 
 class Proposal(Timestamps, Base):

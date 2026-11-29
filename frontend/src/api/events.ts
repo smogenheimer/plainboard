@@ -215,6 +215,9 @@ function handle(qc: QueryClient, pid: number, event: ServerEvent) {
       invalidateSoon(qc, ["task"]);
       if (entity === "attachment") invalidateSoon(qc, ["docs", pid, "files"]);
       break;
+    case "columns":
+      qc.setQueryData(qk.columns(pid), data.columns);
+      break;
     case "todo":
       invalidateSoon(qc, ["todos"]);
       invalidateSoon(qc, qk.agents(pid));

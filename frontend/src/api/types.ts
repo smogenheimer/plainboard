@@ -196,6 +196,14 @@ export interface Agent {
   total_output_tokens: number;
 }
 
+/** A project's own board column inside one of the five statuses (#26). */
+export interface BoardColumn {
+  id: number;
+  status: TaskStatus;
+  name: string;
+  position: number;
+}
+
 export interface Task {
   id: number;
   project_id: number;
@@ -211,6 +219,8 @@ export interface Task {
   priority: Priority;
   labels: string[];
   user_action: string;
+  /** A custom column of its status (#26); null: the status's plain part. */
+  column_id?: number | null;
   archived_at: string | null;
   /** When it last moved to done; null outside done. */
   done_at?: string | null;

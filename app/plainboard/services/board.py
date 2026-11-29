@@ -168,8 +168,20 @@ async def _apply_update(session: AsyncSession, task: Task, fields: dict, agent_i
     if given := fields.pop("customer_texts", None):
         project = await session.get(Project, task.project_id)
         customer_texts.apply(task, project, given)
+    # A custom column (#26) belongs to a status: a status change takes the ticket out of it, unless the same
+    # change puts it into a column of its new status.
+    column_given = "column_id" in fields
+    column_id = fields.pop("column_id", None)
+    if column_id is not None:
+        from . import columns as column_service
+
+        await column_service.check_for(session, task.project_id, fields.get("status", task.status), column_id)
     for key, value in fields.items():
         setattr(task, key, value)
+    if column_given:
+        task.column_id = column_id
+    elif task.status != previous:
+        task.column_id = None
     if task.status != previous:
         session.add(TaskTransition(project_id=task.project_id, task_number=task.number, from_status=previous, status=task.status))
     return previous
@@ -1109,7 +1121,14 @@ async def ticket_text(session: AsyncSession, task: Task, comment_limit: int = CO
     comments = await recent_comments(session, task.id, comment_limit)
     total = await count_comments(session, task.id)
     project = await session.get(Project, task.project_id)
-    brief = ticket_brief(task, await list_attachments(session, task.id), comments, names, path or runner_path, decisions, comment_total=total, project=project)
+    column = ""
+    if task.column_id:
+        from . import columns as column_service
+
+        column = (await column_service.names(session, task.project_id)).get(task.column_id, "")
+    brief = ticket_brief(
+        task, await list_attachments(session, task.id), comments, names, path or runner_path, decisions, comment_total=total, project=project, column=column
+    )
     stands = ticket_state.lines(await ticket_state.get(session, task.id))
     work = await work_lines(session, task, names)
     return "\n\n".join(part for part in (brief, "\n".join(stands), "\n".join(work)) if part)

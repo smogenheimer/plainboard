@@ -336,6 +336,18 @@
     },
     "hint": "Move a ticket to In Progress (or open it and click “Hand to manager”) to let the manager plan and delegate it.",
     "addTicket": "Add ticket",
+    "columns": {
+      "title": "Columns",
+      "hint": "Add your own columns inside the five steps, e.g. “Testing” under In Progress. They only sort tickets on the board: a ticket that moves to another step leaves its column, and deleting a column puts its tickets back into the step.",
+      "plain": "Not sorted",
+      "name": "Column name",
+      "newPlaceholder": "New column in {{status}}",
+      "add": "Add",
+      "left": "Move earlier",
+      "right": "Move later",
+      "delete": "Delete column",
+      "deleteConfirm": "Delete the column “{{name}}”? Its tickets stay in their step."
+    },
     "newTicketPlaceholder": "Ticket title",
     "newTicketKeys": "Enter to add · Ctrl+Enter to add and open · Esc to cancel",
     "managerPlanning": "Manager is working on this ticket",

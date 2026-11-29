@@ -1,0 +1,117 @@
+"""Custom board columns inside the five statuses (#26), and the manager's proposals of column changes."""
+
+from conftest import agents_by_slug, idle, wait_for
+from test_orchestration import chat
+from test_users import as_admin, new_user, sign_in
+
+
+def column(client, pid: int, status: str, name: str) -> dict:
+    resp = client.post(f"/api/projects/{pid}/columns", json={"status": status, "name": name})
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+def task_row(client, task_id: int) -> dict:
+    return client.get(f"/api/tasks/{task_id}").json()
+
+
+def test_a_ticket_sits_in_a_column_of_its_status_and_leaves_it_with_a_status_change(client, project):
+    pid = project["id"]
+    testing = column(client, pid, "in_progress", "Testing")
+    backlog_col = column(client, pid, "backlog", "Later")
+    task = client.post(f"/api/projects/{pid}/tasks", json={"title": "Build it", "status": "in_progress"}).json()
+    assert task["column_id"] is None
+
+    # Only a column of its own status, or of the status it moves to in the same change.
+    assert client.patch(f"/api/tasks/{task['id']}", json={"column_id": backlog_col["id"]}).status_code == 400
+    assert client.patch(f"/api/tasks/{task['id']}", json={"column_id": testing["id"]}).json()["column_id"] == testing["id"]
+    assert client.patch(f"/api/tasks/{task['id']}", json={"title": "Build it well"}).json()["column_id"] == testing["id"]
+
+    # A status change (by anyone) puts it into the plain part of its new status.
+    moved = client.patch(f"/api/tasks/{task['id']}", json={"status": "review"}).json()
+    assert (moved["status"], moved["column_id"]) == ("review", None)
+    both = client.patch(f"/api/tasks/{task['id']}", json={"status": "backlog", "column_id": backlog_col["id"]}).json()
+    assert (both["status"], both["column_id"]) == ("backlog", backlog_col["id"])
+
+    # Renaming and reordering keep the tickets; deleting puts them back into the plain part.
+    second = column(client, pid, "backlog", "Someday")
+    assert client.patch(f"/api/projects/{pid}/columns/{backlog_col['id']}", json={"name": "Next up"}).json()["name"] == "Next up"
+    order = client.put(f"/api/projects/{pid}/columns/order", json={"status": "backlog", "ids": [second["id"], backlog_col["id"]]})
+    assert [c["name"] for c in order.json() if c["status"] == "backlog"] == ["Someday", "Next up"]
+    assert task_row(client, task["id"])["column_id"] == backlog_col["id"]
+    assert client.put(f"/api/projects/{pid}/columns/order", json={"status": "backlog", "ids": [second["id"]]}).status_code == 400
+    assert client.post(f"/api/projects/{pid}/columns", json={"status": "todo", "name": "next UP"}).status_code == 409
+    assert client.delete(f"/api/projects/{pid}/columns/{backlog_col['id']}").status_code == 204
+    assert task_row(client, task["id"])["column_id"] is None
+    assert [c["name"] for c in client.get(f"/api/projects/{pid}/columns").json()] == ["Someday", "Testing"]
+
+
+def test_owners_change_columns_and_members_move_tickets_into_them(client, project):
+    pid = project["id"]
+    testing = column(client, pid, "todo", "Ready")
+    task = client.post(f"/api/projects/{pid}/tasks", json={"title": "Build it", "status": "todo"}).json()
+    member, viewer = new_user(client, "max"), new_user(client, "vera")
+    client.put(f"/api/projects/{pid}/members/{member['id']}", json={"role": "member"})
+    client.put(f"/api/projects/{pid}/members/{viewer['id']}", json={"role": "viewer"})
+
+    sign_in(client, "max", "max-password")
+    assert client.get(f"/api/projects/{pid}/columns").status_code == 200
+    assert client.post(f"/api/projects/{pid}/columns", json={"status": "todo", "name": "Mine"}).status_code == 403
+    assert client.patch(f"/api/projects/{pid}/columns/{testing['id']}", json={"name": "x"}).status_code == 403
+    assert client.delete(f"/api/projects/{pid}/columns/{testing['id']}").status_code == 403
+    assert client.put(f"/api/projects/{pid}/columns/order", json={"status": "todo", "ids": [testing["id"]]}).status_code == 403
+    assert client.patch(f"/api/tasks/{task['id']}", json={"column_id": testing["id"]}).status_code == 200
+
+    sign_in(client, "vera", "vera-password")
+    assert client.get(f"/api/projects/{pid}/columns").status_code == 200
+    assert client.patch(f"/api/tasks/{task['id']}", json={"column_id": None}).status_code == 403
+    as_admin(client)
+
+
+def test_the_manager_proposes_columns_and_only_the_users_apply_changes_them(client, project):
+    pid = project["id"]
+    manager = agents_by_slug(client, pid)["manager"]
+    old = column(client, pid, "review", "Old")
+    task = client.post(f"/api/projects/{pid}/tasks", json={"title": "Board structure", "status": "review"}).json()
+    client.patch(f"/api/tasks/{task['id']}", json={"column_id": old["id"]})
+    changes = [
+        {"action": "add", "name": "Testing", "status": "in_progress", "reason": "tickets wait for the tester"},
+        {"action": "remove", "name": "Old"},
+    ]
+    chat(client, manager["id"], "TOOL propose_board_columns " + __import__("json").dumps({"task_number": 1, "changes": changes, "reason": "Make testing visible"}))
+    wait_for(lambda: idle(client, pid))
+    (proposal,) = [d for d in task_row(client, task["id"])["decisions"] if d["status"] == "open"]
+    assert [o["label"] for o in proposal["options"]] == ["Apply", "Decline"] and 'Add "Testing" under in_progress' in proposal["details"]
+    assert [c["name"] for c in client.get(f"/api/projects/{pid}/columns").json()] == ["Old"]  # nothing changed yet
+
+    # The manager cannot accept it for the user.
+    chat(client, manager["id"], f'TOOL resolve_decision {{"decision_id": {proposal["id"]}, "option": 1}}')
+    wait_for(lambda: idle(client, pid))
+    assert [c["name"] for c in client.get(f"/api/projects/{pid}/columns").json()] == ["Old"]
+
+    answered = client.post(f"/api/decisions/{proposal['id']}/answer", json={"option_index": 0})
+    assert answered.status_code == 200, answered.text
+    assert [(c["status"], c["name"]) for c in client.get(f"/api/projects/{pid}/columns").json()] == [("in_progress", "Testing")]
+    assert task_row(client, task["id"])["column_id"] is None
+
+    # Declined: nothing changes.
+    chat(client, manager["id"], 'TOOL propose_board_columns {"task_number": 1, "changes": [{"action": "rename", "name": "Testing", "new_name": "QA"}], "reason": "Shorter"}')
+    wait_for(lambda: idle(client, pid))
+    (second,) = [d for d in task_row(client, task["id"])["decisions"] if d["status"] == "open"]
+    assert client.post(f"/api/decisions/{second['id']}/answer", json={"option_index": 1}).status_code == 200
+    assert [c["name"] for c in client.get(f"/api/projects/{pid}/columns").json()] == ["Testing"]
+
+
+def test_agents_see_and_set_a_tickets_column_by_name(client, project):
+    pid = project["id"]
+    manager = agents_by_slug(client, pid)["manager"]
+    column(client, pid, "in_progress", "Testing")
+    task = client.post(f"/api/projects/{pid}/tasks", json={"title": "Build it", "status": "in_progress"}).json()
+    chat(client, manager["id"], 'TOOL update_task {"number": 1, "column": "testing"}')
+    wait_for(lambda: idle(client, pid))
+    testing = client.get(f"/api/projects/{pid}/columns").json()[0]
+    assert task_row(client, task["id"])["column_id"] == testing["id"]
+    chat(client, manager["id"], "TOOL get_board_summary {}")
+    wait_for(lambda: idle(client, pid))
+    messages = client.get(f"/api/agents/{manager['id']}/conversation").json()["messages"]
+    assert any("#1 [in_progress/Testing]" in (m["content"] or "") for m in messages)
