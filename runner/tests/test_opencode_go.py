@@ -788,7 +788,8 @@ async def test_max_turns_stops_run_at_budget(monkeypatch):
         ],
         prompt_results=[],
     )
-    hung_events = [e async for e in TurnRunner(hung_srv, EventMapper("s1"), spec(max_turns=1), "Go").run()]
+    async with asyncio.timeout(1):
+        hung_events = [e async for e in TurnRunner(hung_srv, EventMapper("s1"), spec(max_turns=1), "Go").run()]
     assert any(m == "session/cancel" for m, _ in hung_srv.notifications)
     assert hung_events[-1].type == "result" and hung_events[-1].is_error
     assert "did not stop" in (hung_events[-1].error or "") and hung_events[-1].num_turns == 1
@@ -822,7 +823,8 @@ async def test_max_turns_stops_run_at_budget(monkeypatch):
         ],
         prompt_results=[],
     )
-    stalled_events = [e async for e in TurnRunner(stalled_srv, EventMapper("s1"), spec(max_turns=1), "Go").run()]
+    async with asyncio.timeout(1):
+        stalled_events = [e async for e in TurnRunner(stalled_srv, EventMapper("s1"), spec(max_turns=1), "Go").run()]
     assert any(m == "session/cancel" for m, _ in stalled_srv.notifications)
     assert stalled_events[-1].type == "result" and stalled_events[-1].is_error
     assert "did not stop" in (stalled_events[-1].error or "")
@@ -858,7 +860,8 @@ async def test_max_turns_stops_run_at_budget(monkeypatch):
         ],
         prompt_results=[],
     )
-    stalled_respond_events = [e async for e in TurnRunner(stalled_respond_srv, EventMapper("s1"), spec(max_turns=1), "Go").run()]
+    async with asyncio.timeout(1):
+        stalled_respond_events = [e async for e in TurnRunner(stalled_respond_srv, EventMapper("s1"), spec(max_turns=1), "Go").run()]
     assert stalled_respond_srv.responses == [(43, {"outcome": {"outcome": "cancelled"}}, None)]
     assert stalled_respond_events[-1].type == "result" and stalled_respond_events[-1].is_error
     assert "did not stop" in (stalled_respond_events[-1].error or "") and stalled_respond_events[-1].num_turns == 1
