@@ -129,9 +129,11 @@ def test_the_review_shows_the_diff_summary_and_asks_on_every_ticket_of_the_train
     for task in (menu, hud):  # both wait for the user, not for the check
         assert client.get(f"/api/tasks/{task['id']}").json()["waiting_on"] == "you"
 
-    # Answered on one ticket, answered on both: it lands once.
+    # Answered on one ticket, answered on both: it lands once. Only the answered request keeps the reviewed
+    # snapshot; the sibling did not show its evidence to this answer, so it closes without one.
     assert client.post(f"/api/decisions/{second['id']}/answer", json={"option_index": 0, "attachment_ids": [shot]}).status_code == 200
-    assert review_of(client, menu["id"])["status"] == "answered"
+    assert review_of(client, menu["id"])["status"] == "answered" and review_of(client, menu["id"])["attachment_ids"] == []
+    assert review_of(client, hud["id"])["attachment_ids"] == [shot]
     land_tick(client)
     wait_for(lambda: idle(client, pid_of(client)))
     (landed,) = fake.land_specs
@@ -208,3 +210,40 @@ def test_review_group_is_atomic_and_recovers_an_old_partial_group(client, projec
     assert restored["status"] == "answered" and restored["attachment_ids"] == []
     land_tick(client)
     assert len(fake.land_specs) == 1
+
+
+def test_a_second_answer_to_a_train_cannot_overwrite_the_first(client, project):
+    from plainboard.db import sessionmaker
+    from plainboard.models import Decision
+    from plainboard.services import decisions
+    from plainboard.services.errors import ServiceError
+
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a", "feat-b"])
+    gate(client, pid)
+    first, second = [
+        client.post(f"/api/projects/{pid}/tasks", json={"title": branch, "status": "in_progress"}).json()["id"]
+        for branch in ("feat-a", "feat-b")
+    ]
+    tie(client, "feat-a", first)
+    tie(client, "feat-b", second)
+    land_tick(client)
+    finish_check(client, fake)
+    send_back, approve = review_of(client, first)["id"], review_of(client, second)["id"]
+
+    async def race() -> str:
+        async with sessionmaker()() as a, sessionmaker()() as b:
+            # Both read the group as open, then the send-back commits before the approval tries to.
+            one, two = await a.get(Decision, send_back), await b.get(Decision, approve)
+            await decisions.answer(a, one, option_index=1, text="The button is too small")
+            try:
+                await decisions.answer(b, two, option_index=0)
+            except ServiceError as exc:
+                return str(exc)
+            return ""
+
+    assert client.portal.call(race) == "This decision is already closed"
+    assert review_of(client, first)["status"] == "answered" and review_of(client, second)["status"] == "answered"
+    land_tick(client)
+    wait_for(lambda: idle(client, pid_of(client)))
+    assert fake.land_specs == []  # the send-back stands; a late approval changed nothing

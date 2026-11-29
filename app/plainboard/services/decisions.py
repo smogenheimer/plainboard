@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..events import bus
@@ -138,15 +138,22 @@ async def answer(
         others = select(Decision).where(Decision.train_id == decision.train_id, Decision.id != decision.id, Decision.status == DecisionStatus.OPEN).order_by(Decision.id)
         together += list(await session.scalars(others))
     viewed = await viewed_evidence(session, decision, attachment_ids)
-    decision.attachment_ids = viewed.attachment_ids
-    decision.options = [o.model_dump() for o in viewed.options]
-    for one in together:
-        # The other tickets share the outcome; their evidence was not shown by this answer.
-        one.status = DecisionStatus.ANSWERED
-        one.answer_option = option_index
-        one.answer_text = text
-        one.answered_by = by
-        one.answered_at = utcnow()
+    # Close the group in id order, each row only while it is still open: two answers that raced must not
+    # overwrite each other, and a train answer writes no decision someone else already answered.
+    answered_at = utcnow()
+    for one in sorted(together, key=lambda d: d.id):
+        values = dict(status=DecisionStatus.ANSWERED, answer_option=option_index, answer_text=text, answered_by=by, answered_at=answered_at)
+        if one.id == decision.id:
+            # The validated snapshot belongs to the request this answer was given on.
+            values.update(attachment_ids=viewed.attachment_ids, options=[o.model_dump() for o in viewed.options])
+        else:
+            # The other tickets share the outcome, but their evidence was not shown by this answer: clear it
+            # rather than present creation-time files (possibly replaced since) as what was decided on.
+            values.update(attachment_ids=[], options=[{**option, "attachment_ids": []} for option in one.options])
+        closed = await session.execute(update(Decision).where(Decision.id == one.id, Decision.status == DecisionStatus.OPEN).values(**values))
+        if not closed.rowcount:
+            await session.rollback()
+            raise ServiceError("This decision is already closed", 409)
     await session.commit()
     for one in together:
         task = await board_service.get_task(session, one.task_id)

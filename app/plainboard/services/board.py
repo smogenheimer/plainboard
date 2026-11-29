@@ -279,7 +279,8 @@ async def finish_user_action(
 ) -> Decision:
     """The user did what the ticket waited for: its open request of kind action (or ``decision``) is answered. Returns it."""
     decision = decision or await session.scalar(
-        select(Decision).where(Decision.task_id == task.id, Decision.kind == DecisionKind.ACTION, Decision.status == DecisionStatus.OPEN).order_by(Decision.id)
+        # Same rule as open_actions: the ticket shows its newest open action, so finishing takes that one.
+        select(Decision).where(Decision.task_id == task.id, Decision.kind == DecisionKind.ACTION, Decision.status == DecisionStatus.OPEN).order_by(Decision.id.desc())
     )
     # Taken by whoever closes it: a second click while the first one is on its way tells the manager nothing twice.
     taken = None
