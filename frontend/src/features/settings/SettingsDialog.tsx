@@ -195,6 +195,12 @@ export function SettingsDialog({ open, onClose, section }: { open: boolean; onCl
           <AccountsEditor provider="gemini_cli" own />
         </div>
       )}
+      {providers.some((p) => p.name === "opencode_go") && (
+        <div className="space-y-2">
+          <h3 className="font-semibold">{t("settings.opencodeGo")}</h3>
+          <AccountsEditor provider="opencode_go" own />
+        </div>
+      )}
       {!!meta.data?.endpoints?.length && (!me.is_admin || ownEndpoints) && (
         <div className="space-y-2">
           <h3 className="font-semibold">{t("endpoints.title")}</h3>
@@ -256,6 +262,13 @@ export function SettingsDialog({ open, onClose, section }: { open: boolean; onCl
                   <h3 className="font-semibold">{t("settings.gemini")}</h3>
                   <p className="text-fg-3">{t("settings.geminiHint")}</p>
                   <AccountsEditor provider="gemini_cli" />
+                </div>
+              )}
+              {providers.some((p) => p.name === "opencode_go") && (
+                <div className="space-y-2">
+                  <h3 className="font-semibold">{t("settings.opencodeGo")}</h3>
+                  <p className="text-fg-3">{t("settings.opencodeGoHint")}</p>
+                  <AccountsEditor provider="opencode_go" />
                 </div>
               )}
               {!!meta.data?.endpoints?.length && (

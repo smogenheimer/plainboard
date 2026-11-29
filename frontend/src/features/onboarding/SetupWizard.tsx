@@ -17,7 +17,7 @@ import { Advice, Wizard, type WizardStep } from "./Wizard";
 
 type Values = Record<string, any>;
 
-const SUBSCRIPTIONS = ["claude_code", "codex", "antigravity", "gemini_cli"];
+const SUBSCRIPTIONS = ["claude_code", "codex", "antigravity", "gemini_cli", "opencode_go"];
 /** An account agents can work with: it has its secret, or is signed in on the runner itself. An
     endpoint may need no key (a model server of one's own); whether it answers, the check says. */
 export const usable = (a: Account) =>
@@ -118,6 +118,12 @@ export function SetupWizard() {
             <div className="space-y-2">
               <h2 className="font-semibold">{t("settings.gemini")}</h2>
               <AccountsEditor provider="gemini_cli" />
+            </div>
+          )}
+          {providers.some((p) => p.name === "opencode_go") && (
+            <div className="space-y-2">
+              <h2 className="font-semibold">{t("settings.opencodeGo")}</h2>
+              <AccountsEditor provider="opencode_go" />
             </div>
           )}
           {!!meta.data?.endpoints?.length && (
