@@ -14,7 +14,8 @@ from plainboard_protocol import CheckResult, Credentials, JobTiming, PullRequest
 
 from .workspace import WorkspaceError, git_env, run_cmd
 
-FIELDS = "state,mergeable,headRefOid,headRefName,url,title,statusCheckRollup"
+BASIC_FIELDS = "state,mergeable,headRefOid,headRefName,url,title"
+FIELDS = BASIC_FIELDS + ",statusCheckRollup"
 PASSED = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 MERGE_METHODS = ("merge", "rebase", "squash")  # tried in this order: a repository may allow only some
 PULL_URL = re.compile(r"https://\S+/pull/(\d+)")
@@ -59,8 +60,23 @@ def parse_state(data: dict[str, Any]) -> PullRequestState:
 
 
 async def pull_request(credentials: Credentials, repo: str, number: int) -> PullRequestState:
-    out = await run_cmd(["gh", "pr", "view", str(number), "--repo", repo, "--json", FIELDS], cwd=None, env=git_env(credentials), timeout=60)
-    return parse_state(json.loads(out))
+    """State and checks of a pull request. Not every token may read the checks' roll-up (seen with a
+    fine-grained token, #50), and then the whole query fails: a green pull request was never merged, and
+    not even a merge by hand was noticed. So it is read again without the roll-up, and the checks of
+    its head commit are asked as for a base branch (``commit_checks``, which needs less). A pull request
+    that is merged or closed needs no checks at all."""
+    env = git_env(credentials)
+    view = ["gh", "pr", "view", str(number), "--repo", repo, "--json"]
+    try:
+        return parse_state(json.loads(await run_cmd([*view, FIELDS], cwd=None, env=env, timeout=60)))
+    except WorkspaceError:
+        state = parse_state(json.loads(await run_cmd([*view, BASIC_FIELDS], cwd=None, env=env, timeout=60)))
+    if state.state != "open" or not state.head_sha:
+        return state
+    checks = await commit_checks(credentials, repo, state.head_sha)
+    # A cancelled check counts as failed here, as in the roll-up: no result will come for this commit.
+    state.checks = [c.model_copy(update={"state": "fail"}) if c.state == "cancelled" else c for c in checks]
+    return state
 
 
 async def open_pull_request(credentials: Credentials, repo: str, base: str, head: str, title: str, body: str) -> tuple[int, str]:

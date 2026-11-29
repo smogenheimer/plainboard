@@ -149,6 +149,7 @@ class FakeRunner:
         self.merged: list[tuple[str, int, dict]] = []
         self.closed: list[int] = []
         self.merge_error = ""
+        self.pull_error = ""  # the git host does not let the pull requests be read
         # Newer versions of PlainBoard itself: what GitHub would say.
         self.upstream_state = None
         self.upstream_error = ""
@@ -365,6 +366,8 @@ class FakeRunner:
         return CheckResult(ok=not self.land_error, detail=self.land_error or "pushed")
 
     async def pull_request(self, credentials, repo: str, number: int) -> PullRequestState:
+        if self.pull_error:
+            raise RunnerError(self.pull_error)
         if (repo, number) not in self.pulls:
             raise RunnerError("no such pull request")
         return self.pulls[(repo, number)]

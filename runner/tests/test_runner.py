@@ -826,6 +826,44 @@ def test_pull_request_state_is_read_from_githubs_roll_up():
     assert parse_state({"state": "OPEN", "mergeable": "CONFLICTING"}).mergeable == "conflict"
 
 
+async def test_a_pull_request_is_read_without_the_roll_up_when_the_token_may_not_read_it(monkeypatch):
+    """Issue #50: with a fine-grained token `gh pr view --json statusCheckRollup` fails as a whole. Green train
+    pull requests stayed open for hours, and one merged by hand was still listed as being checked."""
+    from plainboard_runner import github
+
+    calls = []
+    answers = {"state": "OPEN", "mergeable": "MERGEABLE", "headRefOid": "abc", "url": "u"}
+    actions = True
+
+    async def fake_run(args, cwd, env, timeout=600):
+        calls.append(" ".join(args[:3]) + " " + args[-1] if args[1] == "pr" else args[2])
+        if args[1] == "pr":
+            if "statusCheckRollup" in args[-1]:
+                raise WorkspaceError("gh pr failed: GraphQL: Resource not accessible by personal access token (node.statusCheckRollup.nodes.0.commit.statusCheckRollup.contexts.nodes.0)")
+            return json.dumps(answers)
+        if "/check-runs" in args[2] or ("/actions/runs" in args[2] and not actions):
+            raise WorkspaceError("gh api failed: Resource not accessible by personal access token (HTTP 403)")
+        if "/actions/runs" in args[2]:
+            return '{"name": "ci", "status": "completed", "conclusion": "success", "html_url": "l1"}\n{"name": "lint", "status": "completed", "conclusion": "cancelled", "html_url": "l2"}'
+        return '{"context": "deploy", "state": "pending", "target_url": "l3"}'
+
+    monkeypatch.setattr(github, "run_cmd", fake_run)
+    state = await github.pull_request(Credentials(github_token="t"), "acme/api", 7)
+    assert (state.state, state.mergeable, state.head_sha) == ("open", "yes", "abc")
+    assert [(c.name, c.state) for c in state.checks] == [("ci", "pass"), ("lint", "fail"), ("deploy", "pending")]
+    assert "abc" in calls[2] and "check-runs" in calls[2]  # the checks of the head commit
+
+    # Merged by hand: noticed without a single check being read.
+    answers["state"], calls[:] = "MERGED", []
+    state = await github.pull_request(Credentials(github_token="t"), "acme/api", 7)
+    assert state.state == "merged" and len(calls) == 2
+
+    # Open, and its checks cannot be read any way: that is said, so the app can tell someone.
+    answers["state"], actions = "OPEN", False
+    with pytest.raises(WorkspaceError, match="the runs of Actions neither"):
+        await github.pull_request(Credentials(github_token="t"), "acme/api", 7)
+
+
 async def test_merge_tries_the_methods_a_repository_allows(monkeypatch):
     from plainboard_runner import github
 

@@ -200,6 +200,13 @@ def is_guard(train: Train) -> bool:
     return train.direct and train.size == 0
 
 
+def stuck(train: Train) -> bool:
+    """A train of branches that does not go on by itself: it passed but could not be merged, or the git host
+    cannot be read for long (the manager was told, ``UNREADABLE_GRACE_SECONDS``). Its branches are not "being
+    checked": one of them can be taken off the list (#50)."""
+    return not train.direct and train.status in RUNNING_TRAINS and (train.status == TrainStatus.BLOCKED or train.escalated)
+
+
 async def members(session: AsyncSession, train: Train) -> list[Landing]:
     q = select(Landing).where(Landing.train_id == train.id, Landing.status == LandingStatus.TRAIN).order_by(Landing.id)
     return list((await session.scalars(q)).all())

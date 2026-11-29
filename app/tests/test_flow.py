@@ -631,6 +631,38 @@ def test_on_github_a_pull_request_for_the_whole_train_is_checked_and_merged(clie
     assert (repo, merged) == ("acme/api", number) and options["methods"][0] == "merge" and options["delete_branches"] == {"feat-a": "sha-feat-a", "feat-b": "sha-feat-b"}
 
 
+def test_a_branch_on_a_train_that_cannot_be_read_can_be_taken_off_the_list(client, project):
+    """Issue #50: the token could not read the train's pull request. The train waited for hours, its branches stayed
+    "being checked", and forget_branch refused them for that reason, so nothing could clear them from the board."""
+    from plainboard.models import utcnow
+
+    pid = project["id"]
+    manager = agents_by_slug(client, pid)["manager"]
+    fake = team_with_branches(client, pid, ["feat-a", "feat-b"], url="https://github.com/acme/api.git", check_command="")
+    land_tick(client)
+    number = fake.train_results[-1].number
+    forget = "TOOL forget_branch " + json.dumps({"repository": "api", "branch": "feat-a"})
+    fake.pull_error = "gh pr failed: GraphQL: Resource not accessible by personal access token"
+    land_tick_at(client, utcnow() + timedelta(minutes=1))
+    chat(client, manager["id"], forget)
+    wait_for(lambda: idle(client, pid) and tool_results(client, manager["id"]))
+    assert "feat-a is being checked right now" in tool_results(client, manager["id"])[-1]  # a short failure is waited out
+
+    # It lasts: the manager hears it once, and from then on a branch can be taken off the train.
+    land_tick_at(client, utcnow() + timedelta(minutes=11))
+    wait_for(lambda: idle(client, pid) and "cannot be read from the git host" in last_update(fake))
+    chat(client, manager["id"], forget)
+    wait_for(lambda: idle(client, pid) and "off the list" in tool_results(client, manager["id"])[-1])
+    assert "Branch feat-a is off the list (it was on a train that does not go on)" in tool_results(client, manager["id"])[-1]
+
+    # Someone merged the pull request by hand, and it can be read again: the rest of the train has landed.
+    fake.pull_error = ""
+    fake.pulls[("acme/api", number)] = fake.pulls[("acme/api", number)].model_copy(update={"state": "merged"})
+    land_tick(client)
+    wait_for(lambda: idle(client, pid) and "Landed on main in api: feat-b (Dev2)" in last_update(fake))
+    assert [(b["branch"], b["status"]) for b in client.get(f"/api/projects/{pid}/flow").json()["branches"]] == [("feat-b", "merged")]
+
+
 def test_on_github_failed_checks_of_a_single_branch_go_back_with_their_names(client, project):
     pid = project["id"]
     fake = team_with_branches(client, pid, ["feat-a"], url="https://github.com/acme/api.git", check_command="")

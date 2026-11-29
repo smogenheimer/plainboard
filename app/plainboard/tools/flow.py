@@ -8,7 +8,7 @@ import shlex
 
 from pydantic import BaseModel, Field
 
-from ..models import Assignment, JobStatus, Landing, LandingStatus, Repository, Run, utcnow
+from ..models import Assignment, JobStatus, Landing, LandingStatus, Repository, Run, Train, utcnow
 from ..orchestration import prompts
 from ..orchestration.runner_client import RunnerError
 from ..services import flow_check as flow_check_service
@@ -235,9 +235,10 @@ async def forget_branch(ctx: ToolContext, args: MergeWhenGreenArgs) -> str:
     landing = await landing_service.find(ctx.session, repo.id, branch)
     if landing is None or landing.status in (LandingStatus.MERGED, LandingStatus.CLOSED):
         raise ToolError(f"{branch} is not on PlainBoard's list.")
-    if landing.status == LandingStatus.TRAIN:
+    train = await ctx.session.get(Train, landing.train_id) if landing.status == LandingStatus.TRAIN and landing.train_id else None
+    if landing.status == LandingStatus.TRAIN and not (train is not None and landing_service.stuck(train)):
         raise ToolError(f"{branch} is being checked right now: wait for the result.")
-    was = str(landing.status)
+    was = "on a train that does not go on" if train is not None else str(landing.status)
     landing.status, landing.train_id, landing.group_no = LandingStatus.CLOSED, None, None
     await ctx.session.commit()
     timing_service.forget_cache()
