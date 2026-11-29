@@ -1327,12 +1327,12 @@ class RunManager:
             await self._end_stops(s, project.id, since, prompts.PAUSE_OVER)
         self._wake.set()
 
-    async def pause_for_limits(self, s: AsyncSession, project: Project, until: datetime | None) -> None:
+    async def pause_for_limits(self, s: AsyncSession, project: Project, until: datetime | None, budget: dict | None = None) -> None:
         """Every subscription of the project is nearly used up (services/limit_pause.py): no new turn of
         it starts but a chat with the user, and its running turns wrap up. On this instance's own runner its
         background jobs are stopped too (#187): those of a turn when it ends, the job a chat started during
         the pause stays. On an external runner they go on. Its manager is told, without a turn."""
-        project.limit_paused_at, project.limit_resumes_at = utcnow(), until
+        project.limit_paused_at, project.limit_resumes_at, project.limit_budget = utcnow(), until, budget  # budget: held by a Plain Budget (#24)
         await s.commit()
         await flow_log.record(s, project.id, "project.limit_paused", resumes_at=until.isoformat() if until else None)
         bus.publish(project.id, "project.updated", project_service.to_out(project))
@@ -1357,9 +1357,9 @@ class RunManager:
             jobs = {names.get(owner, "?"): len(labels) for owner, labels in stopped.items()}
             await inbox.push(s, manager_id, prompts.limit_paused(until.strftime("%Y-%m-%d %H:%M") if until else "", jobs if here else None))
 
-    async def limit_resumes_at(self, s: AsyncSession, project: Project, until: datetime | None) -> None:
-        """A new reading moved the time the project's limit pause is expected to end."""
-        project.limit_resumes_at = until
+    async def limit_resumes_at(self, s: AsyncSession, project: Project, until: datetime | None, budget: dict | None = None) -> None:
+        """A new reading moved the time the project's limit pause is expected to end, or what holds it."""
+        project.limit_resumes_at, project.limit_budget = until, budget
         await s.commit()
         bus.publish(project.id, "project.updated", project_service.to_out(project))
 
@@ -1367,7 +1367,7 @@ class RunManager:
         """A subscription of the project has room again: what waited starts, and its manager is told.
         The turns the pause told to wrap up are no longer being stopped (#181)."""
         since = project.limit_paused_at
-        project.limit_paused_at, project.limit_resumes_at = None, None
+        project.limit_paused_at, project.limit_resumes_at, project.limit_budget = None, None, None
         await s.commit()
         if since is not None and project.paused_at is None and not self.paused:
             await self._end_stops(s, project.id, since, prompts.LIMIT_PAUSE_OVER)

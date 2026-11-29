@@ -83,13 +83,13 @@ class LimitPauseWatcher:
         async with self._sm() as s:
             found = await limits_service.windows(s)
             for project in list(await s.scalars(select(Project).order_by(Project.id))):
-                near, until = await limit_pause.nearly_used_up(s, project, found)
+                near, until, budget = await limit_pause.check(s, project, found)
                 if near and project.limit_paused_at is None:
-                    await self._runs.pause_for_limits(s, project, until)
+                    await self._runs.pause_for_limits(s, project, until, budget)
                     paused += 1
                 elif not near and project.limit_paused_at is not None:
                     await self._runs.resume_after_limits(s, project)
                     resumed += 1
-                elif near and project.limit_resumes_at != until:
-                    await self._runs.limit_resumes_at(s, project, until)
+                elif near and (project.limit_resumes_at != until or project.limit_budget != budget):
+                    await self._runs.limit_resumes_at(s, project, until, budget)
         return paused, resumed

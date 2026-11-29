@@ -127,13 +127,24 @@
     "reason": {
       "overload": "provider overloaded",
       "limit": "usage limit",
-      "model": "model limit"
+      "model": "model limit",
+      "budget": "{{window}}: Plain Budget {{percent}} % reached"
     },
     "overload": "Waiting ({{who}}): retrying at {{time}}",
     "overloadNow": "Waiting ({{who}}): retrying now",
     "limit": "Waiting ({{who}}): goes on around {{time}}",
     "limitNow": "Waiting ({{who}}): goes on with another subscription",
     "retry": " · retry {{tries}} of {{of}}"
+  },
+  "budget": {
+    "label": "Plain Budget",
+    "hint": "How much of each usage window PlainBoard may use, in percent. At that line agents start no new work on this subscription: they switch to another one, or the project pauses and goes on by itself when the window resets. Empty or 100: no budget. The supervisor is not bound by it.",
+    "project": "Plain Budget of this project",
+    "projectHint": "This project's own share of each usage window of its subscriptions, in percent. It lowers a subscription's budget, never raises it: give several projects that share one subscription a part each. Empty: the subscription's budget.",
+    "field": "Plain Budget for {{window}}, in percent",
+    "now": "now {{percent}} %",
+    "invalid": "A budget is a percentage above 0 and up to 100.",
+    "noWindows": "No usage windows reported yet: the fields appear with the first read of the limits."
   },
   "assignment": {
     "queued": "Queued",
@@ -231,6 +242,8 @@
     "limitCheck": "Check again",
     "limitChecking": "Checking…",
     "limitStill": "Checked just now: still nearly used up.",
+    "budgetPaused": "Paused by PlainBoard: {{budget}} on every subscription of this project. It should go on by itself {{when}}; open work stays open.",
+    "budgetPausedUnknown": "Paused by PlainBoard: {{budget}} on every subscription of this project. It goes on by itself as soon as one has room again; open work stays open.",
     "limitPausedUnknown": "Paused by PlainBoard: every subscription of this project is nearly used up. It goes on by itself as soon as one has room again; open work stays open.",
     "parallelHint": "How many members of this project work at once. Empty: the number from the PlainBoard settings ({{count}}). 0 pauses them; the manager still answers.",
     "reviewDays": "Hand review tickets to the manager after (days)",
@@ -651,6 +664,9 @@
       "unknown": "No usage known yet. It appears after the next agent turn at the latest.",
       "noPlan": "You are signed in with an API key, which has no plan limits. Add a subscription under PlainBoard settings → Subscriptions to see them here.",
       "fiveHourShort": "5h {{percent}}%",
+      "budgetShort": "/ {{percent}}%",
+      "budgetMark": "Plain Budget {{percent}} %",
+      "budgetReached": "Plain Budget {{percent}} % reached: no new work here until it resets",
       "api": "API",
       "apiLine": "API · no limits known",
       "apiExplain": "This is an API access: it is billed per use and has no plan limits PlainBoard could read, so there are no values to show.",

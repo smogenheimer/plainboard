@@ -191,6 +191,10 @@ class LimitForecast(BaseModel):
     basis_days: int = 0  # complete days behind `daily`; 0: the pace of this week so far
 
 
+# Plain Budget (#24): the share of each usage window (by name) PlainBoard may use; 1 or null: no budget.
+Budgets = dict[Annotated[str, Field(min_length=1, max_length=100)], Annotated[float, Field(gt=0, le=1)] | None]
+
+
 class AccountLimits(BaseModel):
     account_id: int
     provider: str
@@ -201,6 +205,7 @@ class AccountLimits(BaseModel):
     updated_at: int | None = None  # unix seconds, like the windows' resets_at
     plan: str | None = None  # the plan as the provider names it, where it can tell
     plan_size: float | None = None  # its size as the provider says (Account.plan_size: as the user gave it)
+    budgets: dict[str, float] = Field(default_factory=dict)  # its Plain Budget per window (Account.budgets)
 
 
 class LimitsOut(BaseModel):
@@ -444,6 +449,7 @@ class AccountUpdate(BaseModel):
     # Of a person's own subscription: who else may use it (services/permissions.may_use).
     share: Literal["private", "people", "everyone"] | None = None
     shared_with: list[int] | None = Field(default=None, max_length=1000)
+    budgets: Budgets | None = Field(default=None, max_length=50)  # replaces all; {}: none
 
 
 class AccountOut(ORM):
@@ -465,6 +471,7 @@ class AccountOut(ORM):
     can_manage: bool = False  # the viewer may change, test, share and delete it
     home_login: bool = False  # the installation's sign-in is still in the built-in runner's home (accounts.take_over)
     project_ids: list[int] | None = None  # the projects its owner gave it to (#93); to its managers only
+    budgets: dict[str, float] | None = None  # Plain Budget per window (#24)
 
 
 class ProjectAccountOut(BaseModel):
@@ -546,6 +553,7 @@ class ProjectUpdate(BaseModel):
     fast_checks: bool | None = None
     semantic_search: bool | None = None
     limit_pause: bool | None = None
+    budgets: Budgets | None = Field(default=None, max_length=50)  # Plain Budget (#24): lowers its subscriptions'; replaces all
     parallel_agents: int | None = Field(default=None, ge=0, le=20)  # null: the number from the settings again
     account_id: int | None = None  # null: the subscription with the most room again
     auto_archive_days: int | None = Field(default=None, ge=0, le=3650)
@@ -579,6 +587,8 @@ class ProjectOut(ORM):
     limit_paused_at: UTCDateTime | None = None  # paused by PlainBoard: its subscriptions are nearly used up
     limit_resumes_at: UTCDateTime | None = None  # expected to go on then; None: unknown
     limit_pause: bool = True  # off: it never pauses before its limits
+    budgets: dict[str, float] | None = None  # its own Plain Budget per window (#24)
+    limit_budget: dict | None = None  # limit-paused by a budget: {"window", "budget"}
     workspace_path: str | None
     has_github_token: bool = False
     auto_wake_manager: bool

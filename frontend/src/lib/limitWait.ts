@@ -8,7 +8,7 @@ export function limitReason(t: TFunction, reason: string): string {
 
 /** One line: "Waiting (Sub A · 5-hour limit): goes on around Sat 19:45 · retry 1 of 3". */
 export function limitWaitText(t: TFunction, wait: LimitWait): string {
-  const reason = limitReason(t, wait.reason);
+  const reason = wait.budget ? t("limitWait.reason.budget", { window: limitReason(t, wait.reason), percent: Math.round(wait.budget * 100) }) : limitReason(t, wait.reason);
   const who = wait.account ? `${wait.account} · ${reason}` : reason;
   const time = wait.until ? new Date(wait.until * 1000).toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit" }) : null;
   const key = wait.reason === "overload" ? (time ? "overload" : "overloadNow") : time ? "limit" : "limitNow";
