@@ -1092,6 +1092,6 @@ def test_a_member_suggests_ideas_from_its_work_marked_with_its_name_and_ticket(c
     assert [(i["title"], i["author"]) for i in ideas] == [("Cache the build", "Dev"), ("Faster tests", "Dev")]
     assert ideas[0]["text"] == "Builds take long.\n\nSuggested by Dev during #1."
     # Every member is told when to suggest one, and how to drive a UI with scripts instead of screenshots (#39).
-    prompt = client.app_ref.state.runner.specs[-1].system_prompt
+    prompt = next(s.system_prompt for s in reversed(client.app_ref.state.runner.specs) if s.system_prompt.startswith("You are Dev,"))
     assert "suggest_idea puts it into the project's Ideas" in prompt and "the user hands ideas over" in prompt
     assert "script in your scratch folder (ui-scripts/)" in prompt and "Read text,\n  not pixels" in prompt
