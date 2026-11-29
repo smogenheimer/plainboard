@@ -326,6 +326,13 @@
   },
   "board": {
     "filter": "Search tickets…",
+    "labelFilter": {
+      "title": "Labels",
+      "none": "No ticket on the board has a label.",
+      "add": "Show only tickets labelled {{label}}",
+      "remove": "Remove {{label}} from the filter",
+      "clear": "Clear labels"
+    },
     "hint": "Move a ticket to In Progress (or open it and click “Hand to manager”) to let the manager plan and delegate it.",
     "addTicket": "Add ticket",
     "newTicketPlaceholder": "Ticket title",

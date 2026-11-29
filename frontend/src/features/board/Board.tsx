@@ -15,7 +15,7 @@ import { arrayMove, SortableContext, sortableKeyboardCoordinates, verticalListSo
 import { useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
 import { Archive, Check, ChevronDown, Plus, Search } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../../api/client";
 import { qk, useTasks } from "../../api/queries";
@@ -24,8 +24,9 @@ import { Button, ChatPanelToggle, IconButton, Input, Spinner } from "../../compo
 import { useAutoGrow, useMediaQuery, useStored } from "../../lib/hooks";
 import { useShell } from "../layout/shell-context";
 import { ArchiveDialog } from "./ArchiveDialog";
-import { TaskCard } from "./TaskCard";
+import { LabelFilterContext, TaskCard } from "./TaskCard";
 import { TicketRequestDialog } from "./TicketRequestDialog";
+import { LabelChips, LabelFilter } from "./LabelFilter";
 import { useTicketFilter } from "./ticketFilter";
 
 export const STATUSES: TaskStatus[] = ["backlog", "todo", "in_progress", "review", "done"];
@@ -51,6 +52,8 @@ export function Board() {
   const columnsLayout = useMediaQuery("(min-width: 768px)");
   const [shut, setShut] = useStored<TaskStatus[]>("plainboard.boardShut", ["backlog", "done"]);
   const [filter, setFilter] = useState("");
+  // The label filter (#38), kept per project in this browser.
+  const [labelFilter, setLabelFilter] = useStored<string[]>(`plainboard.boardLabels.${project.id}`, []);
   const [activeId, setActiveId] = useState<number | null>(null);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [adding, setAdding] = useState<TaskStatus | null>(null);
@@ -61,7 +64,10 @@ export function Board() {
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
 
-  const { matches: visible } = useTicketFilter(project.id, filter, tasks.data);
+  const { matches } = useTicketFilter(project.id, filter, tasks.data);
+  const boardLabels = useMemo(() => [...new Set([...(tasks.data ?? []).flatMap((task) => task.labels), ...labelFilter])].sort((a, b) => a.localeCompare(b)), [tasks.data, labelFilter]);
+  const visible = useMemo(() => (labelFilter.length ? matches.filter((task) => task.labels.some((l) => labelFilter.includes(l))) : matches), [matches, labelFilter]);
+  const addLabel = useCallback((label: string) => setLabelFilter((old) => (old.includes(label) ? old : [...old, label])), [setLabelFilter]);
   const columns = useMemo(() => {
     const byStatus = Object.fromEntries(STATUSES.map((s) => [s, [] as Task[]])) as Record<TaskStatus, Task[]>;
     for (const task of visible) byStatus[task.status]?.push(task);
@@ -114,7 +120,7 @@ export function Board() {
   const active = activeId !== null ? tasks.data?.find((x) => x.id === activeId) : undefined;
   const empty = (tasks.data ?? []).length === 0;
   // While filtering, or while dragging, every status stays open: nothing matching may hide.
-  const folded = (status: TaskStatus) => !columnsLayout && !filter.trim() && activeId === null && adding !== status && shut.includes(status);
+  const folded = (status: TaskStatus) => !columnsLayout && !filter.trim() && labelFilter.length === 0 && activeId === null && adding !== status && shut.includes(status);
   const toggle = (status: TaskStatus) => setShut(shut.includes(status) ? shut.filter((s) => s !== status) : [...shut, status]);
 
   return (
@@ -125,6 +131,7 @@ export function Board() {
           <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-fg-3" />
           <Input type="search" className="pl-8" placeholder={t("board.filter")} aria-label={t("board.filter")} value={filter} onChange={(e) => setFilter(e.target.value)} />
         </div>
+        <LabelFilter labels={boardLabels} colors={project.label_colors} selected={labelFilter} onChange={setLabelFilter} />
         <div className="hidden flex-1 sm:block" />
         <Button variant="ghost" className="max-sm:w-11 max-sm:px-0" icon={<Archive className="size-4" />} aria-label={t("archive.title")} onClick={() => setArchiveOpen(true)}>
           <span className="label-line max-sm:hidden">{t("archive.title")}</span>
@@ -136,6 +143,7 @@ export function Board() {
         )}
         <ChatPanelToggle where="view" divider />
       </div>
+      <LabelChips colors={project.label_colors} selected={labelFilter} onChange={setLabelFilter} />
       {archiveOpen && <ArchiveDialog onClose={() => setArchiveOpen(false)} />}
       {requesting && manager && (
         <TicketRequestDialog
@@ -156,6 +164,7 @@ export function Board() {
         </div>
       )}
       {empty && adding === null && <p className="mx-4 mb-3 max-w-prose text-fg-2">{t("board.hint")}</p>}
+      <LabelFilterContext.Provider value={addLabel}>
       <DndContext sensors={sensors} collisionDetection={closestCorners} onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={() => setActiveId(null)}>
         <div data-part="board" className="scroll-thin min-h-0 flex-1 overflow-y-auto border-t border-line md:grid md:auto-cols-[minmax(172px,1fr)] md:grid-flow-col md:grid-rows-[minmax(0,1fr)] md:overflow-x-auto md:overflow-y-hidden md:border-t md:border-line">
           {STATUSES.map((status) => (
@@ -173,6 +182,7 @@ export function Board() {
         </div>
         <DragOverlay dropAnimation={null}>{active ? <TaskCard task={active} overlay /> : null}</DragOverlay>
       </DndContext>
+      </LabelFilterContext.Provider>
     </div>
   );
 }
