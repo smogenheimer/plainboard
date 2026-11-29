@@ -4,6 +4,7 @@ projects that may use what the installation holds for itself (``permissions.shar
 from __future__ import annotations
 
 import json
+from urllib.parse import urlsplit
 
 from plainboard_protocol import McpServerSpec
 from sqlalchemy import or_, select
@@ -33,13 +34,25 @@ def _merge_secrets(new: dict[str, str], old: dict[str, str]) -> dict[str, str]:
     return {k: (old.get(k, "") if v == MASK else v) for k, v in new.items()}
 
 
-def _validate(server: McpServer) -> None:
+def _validate(server: McpServer, *, disabling: bool = False) -> None:
     if server.name in RESERVED_NAMES:
         raise ServiceError(f"'{server.name}' is reserved")
     if server.transport == "stdio" and not server.command:
         raise ServiceError("stdio servers need a command")
-    if server.transport in ("http", "sse") and not server.url:
-        raise ServiceError(f"{server.transport} servers need a url")
+    if server.transport in ("http", "sse"):
+        if not server.url:
+            raise ServiceError(f"{server.transport} servers need a url")
+        if disabling:
+            return  # An existing malformed or insecure URL may be disabled without editing it.
+        try:
+            url = urlsplit(server.url.strip())
+            _ = url.port  # urllib checks the port only when accessed.
+        except ValueError as exc:
+            raise ServiceError(f"{server.transport} servers need a valid URL") from exc
+        if url.scheme not in ("http", "https") or not url.hostname:
+            raise ServiceError(f"{server.transport} servers need a valid URL with an HTTP(S) scheme and a hostname")
+        if _load(server.headers_enc) and url.scheme != "https":
+            raise ServiceError(f"{server.transport} servers with headers must use an https:// url")
 
 
 async def _check_unique(session: AsyncSession, project_id: int | None, name: str, exclude_id: int | None = None) -> None:
@@ -94,12 +107,28 @@ def _keeps_secrets(server: McpServer, fields: dict) -> bool:
     )
 
 
+def _disable_only(server: McpServer, fields: dict) -> bool:
+    if fields.get("enabled") is not False:
+        return False
+    for key, value in fields.items():
+        if key in ("env", "headers"):
+            stored = _load(getattr(server, f"{key}_enc"))
+            if _merge_secrets(value or {}, stored) != stored:
+                return False
+        elif key != "enabled" and value != getattr(server, key):
+            return False
+    return True
+
+
 async def update(session: AsyncSession, server: McpServer, data: McpServerUpdate, project_id: int, *, keep_secrets: bool = True) -> McpServer:
     """``keep_secrets``: may stored values go along to another command or address (for a project's server its
     owner or an admin, for an installation's an admin)? Else such a change needs them entered again."""
     fields = data.model_dump(exclude_unset=True)
     if not keep_secrets and _keeps_secrets(server, fields):
         raise ServiceError("Only the project's owner or an admin can point this MCP server at another command or address while it keeps its stored values. Enter them again along with it.", 403)
+    disabling = _disable_only(server, fields)
+    if disabling:
+        fields = {"enabled": False}
     if "name" in fields:
         await _check_unique(session, server.project_id, fields["name"], exclude_id=server.id)
     if "env" in fields:
@@ -108,7 +137,7 @@ async def update(session: AsyncSession, server: McpServer, data: McpServerUpdate
         server.headers_enc = _store(_merge_secrets(fields.pop("headers") or {}, _load(server.headers_enc)))
     for key, value in fields.items():
         setattr(server, key, value)
-    _validate(server)
+    _validate(server, disabling=disabling)
     await session.commit()
     await _publish(session, server, project_id)
     return server

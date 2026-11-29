@@ -35,7 +35,9 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
+from collections.abc import Collection
 from pathlib import Path
 
 from plainboard_protocol import SCRATCH, CandidatesSpec, CleanedItem, CleanupCandidate, CleanupFolder, CleanupResult, CleanupSpec, DeleteSpec, TrimSpec, UnpushedSpec, UnpushedWork
@@ -406,8 +408,10 @@ TOOL_CACHES = {
 SIZES_TTL = 3600  # sizes of candidates are measured again after this; what a cleanup touched at once
 _sizes: dict[str, tuple[int, float]] = {}  # path → bytes, newest change in it
 _measured: dict[str, float] = {}  # path → when its size was measured
-_mentions: dict[tuple[str, ...], dict[str, list[str]]] = {}
-_sized_at = 0.0
+_greps: dict[str, tuple[float, list[str]]] = {}  # clone → when it was searched, the home paths its files name
+_forgot_at = 0.0  # what was measured or searched before this is measured again
+_lock = threading.Lock()  # the caches above, filled by background threads
+_work: dict[str, threading.Thread] = {}  # what is measured or searched in the background now
 
 
 def _survey(paths: list[Path]) -> dict[Path, tuple[int, float]]:
@@ -430,17 +434,53 @@ def _layers(paths: list[Path]) -> list[list[Path]]:
     return batches
 
 
-def _measure(paths: list[Path]) -> dict[str, tuple[int, float]]:
-    global _sizes, _measured, _mentions, _sized_at
-    if time.time() - _sized_at > SIZES_TTL:
-        _sizes, _measured, _mentions, _sized_at = {}, {}, {}, time.time()
-    missing = [p for p in paths if str(p) not in _sizes]
-    now = time.time()
-    for batch in _layers(missing):
-        for p, n in _survey(batch).items():
-            if str(p) not in _sizes or p in batch:
-                _sizes[str(p)], _measured[str(p)] = n, now
-    return _sizes
+def _due(at: float | None, now: float) -> bool:
+    return at is None or now - at > SIZES_TTL or at < _forgot_at
+
+
+def _in_background(name: str, work, wait: float | None) -> bool:
+    """Run ``work`` in a thread of its own, unless one of that name runs already, and wait for it up to ``wait``
+    seconds (None: until it is done). True when it is done. A list_cleanup must answer in time while du and git
+    over millions of files take many minutes: what is not done goes on and counts for the next call."""
+    with _lock:
+        thread = _work.get(name)
+        if thread is None or not thread.is_alive():
+            thread = threading.Thread(target=work, name=f"cleanup-{name}", daemon=True)
+            _work[name] = thread
+            thread.start()
+    thread.join(wait)
+    return not thread.is_alive()
+
+
+def _until(deadline: float | None) -> float | None:
+    return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+
+def _measure(paths: list[Path], wait: float | None = None) -> dict[str, tuple[int, float]]:
+    """Sizes of the paths, measured again where due. ``wait``: seconds to wait for that; what is not measured by then
+    keeps its earlier size (``_measured`` says when) or has none yet."""
+    deadline = None if wait is None else time.monotonic() + wait
+
+    def due() -> list[Path]:
+        now = time.time()
+        return [p for p in dict.fromkeys(paths) if str(p) not in _sizes or _due(_measured.get(str(p)), now)]
+
+    for _ in range(2):  # a measurement for other paths may run already: then once more for these
+        missing = due()
+        if not missing or not _in_background("sizes", lambda m=missing: _refresh(m), _until(deadline)):
+            break
+    with _lock:
+        return dict(_sizes)
+
+
+def _refresh(paths: list[Path]) -> None:
+    for batch in _layers(paths):
+        found = _survey(batch)
+        now = time.time()
+        with _lock:
+            for p, n in found.items():
+                if p in batch or str(p) not in _sizes or _due(_measured.get(str(p)), now):
+                    _sizes[str(p)], _measured[str(p)] = n, now
 
 
 _ERE_SPECIAL = set(".[]()*+?{}|^$\\")
@@ -460,34 +500,50 @@ def _named(mention: str, rels: dict[str, str], home: str) -> list[str]:
     return [rel for i in range(1, len(parts) + 1) if (rel := "/".join(parts[:i])) in rels]
 
 
-def mentions(folders: list[Path], targets: list[Path], home: Path) -> dict[str, list[str]]:
+def _grep(repo: Path, home: Path) -> list[str]:
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(repo), "grep", "-I", "-h", "-o", "--untracked", "-E", "-e", mention_pattern(str(home))],
+            capture_output=True,
+            timeout=GIT_TIMEOUT,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"},
+        ).stdout.decode(errors="replace")
+    except (subprocess.SubprocessError, OSError):
+        return []
+    return sorted(set(out.splitlines()))
+
+
+def _search(clones: list[Path], home: Path) -> None:
+    for repo in clones:
+        if _due(_greps.get(str(repo), (None, []))[0], time.time()):
+            found = _grep(repo, home)
+            with _lock:
+                _greps[str(repo)] = (time.time(), found)
+
+
+def mentions(folders: list[Path], targets: list[Path], home: Path, wait: float | None = None) -> dict[str, list[str]]:
     """Path of each target → the agent folders whose clones' files (tracked or untracked, never ignored) name it.
+    Each clone is searched again after ``SIZES_TTL``; ``wait``: seconds to wait for that, else its last search counts.
 
     git prints only the paths it finds (-o), not the lines: clones hold bundles and lock files with lines of megabytes,
     and matching those here holds the interpreter's lock, and with it the runner's event loop, for seconds."""
     if not targets or not folders:
         return {}
-    key = tuple(sorted(map(str, folders + targets)))
-    if key in _mentions:
-        return _mentions[key]
+    deadline = None if wait is None else time.monotonic() + wait
+    clones = {folder: repos(folder) for folder in folders}
+    for _ in range(2):
+        now = time.time()
+        due = [r for rs in clones.values() for r in rs if _due(_greps.get(str(r), (None, []))[0], now)]
+        if not due or not _in_background("mentions", lambda d=due: _search(d, home), _until(deadline)):
+            break
     rels = {t.relative_to(home).as_posix(): str(t) for t in targets}
     found: dict[str, list[str]] = {}
-    for folder in folders:
-        for repo in repos(folder):
-            try:
-                out = subprocess.run(
-                    ["git", "-C", str(repo), "grep", "-I", "-h", "-o", "--untracked", "-E", "-e", mention_pattern(str(home))],
-                    capture_output=True,
-                    timeout=GIT_TIMEOUT,
-                    env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"},
-                ).stdout.decode(errors="replace")
-            except (subprocess.SubprocessError, OSError):
-                continue
-            for mention in sorted(set(out.splitlines())):
+    for folder, rs in clones.items():
+        for repo in rs:
+            for mention in _greps.get(str(repo), (0.0, []))[1]:
                 for rel in _named(mention, rels, str(home)):
                     if str(folder) not in found.setdefault(rels[rel], []):
                         found[rels[rel]].append(str(folder))
-    _mentions[key] = found
     return found
 
 
@@ -498,13 +554,14 @@ def users(folders: list[Path], markers: tuple[str, ...]) -> list[str]:
 
 def forget_sizes(paths: list[str] | None = None) -> None:
     """Measure again: all, or what is in these paths or holds them."""
-    global _sized_at
+    global _forgot_at
     if paths is None:
-        _sized_at = 0.0
+        _forgot_at = time.time()
         return
-    for key in [k for k in _sizes if any(_within(k, p) or _within(p, k) for p in paths)]:
-        _sizes.pop(key, None)
-        _measured.pop(key, None)
+    with _lock:
+        for key in [k for k in _sizes if any(_within(k, p) or _within(p, k) for p in paths)]:
+            _sizes.pop(key, None)
+            _measured.pop(key, None)
 
 
 def home_folders(home: Path | None = None) -> list[tuple[Path, str]]:
@@ -540,7 +597,7 @@ def _on_path(folder: Path, home: Path) -> bool:
     return re.search(rf"(?:{prefix})/{re.escape(folder.name)}(?=[/:\s\"']|$)", text, re.M) is not None
 
 
-def _clone_state(repo: Path, name: str) -> tuple[str, str]:
+def _clone_state(repo: Path, name: str, cwds: Collection[str]) -> tuple[str, str]:
     """keep: work that would be lost with the folder. A worktree (``.git`` is a file) shares branches and
     stashes with its main clone, which keeps them: only its uncommitted changes and commits on no branch
     (detached HEAD) are its own."""
@@ -556,6 +613,20 @@ def _clone_state(repo: Path, name: str) -> tuple[str, str]:
             return "keep", f"{name} has a stash"
         if _git(repo, "rev-list", "-n1", "HEAD", "--branches", "--not", "--remotes").strip():
             return "keep", f"{name} has unpushed commits"
+        busy = None
+        # Linked worktrees rely on this clone for their index and repository data.
+        for line in _git(repo, "worktree", "list", "--porcelain", "-z").split("\0")[1:]:
+            if not line.startswith("worktree "):
+                continue
+            linked = Path(line[len("worktree ") :])
+            if not (linked / ".git").is_file():
+                continue
+            if _clone_state(linked, linked.name, cwds)[0] != "safe":
+                return "keep", f"{name} has a worktree with work: {linked}"
+            if busy is None and any(_within(c, str(linked)) for c in cwds):
+                busy = linked
+        if busy is not None:
+            return "busy", f"a process works in a worktree of {name}: {busy}"
     except (subprocess.SubprocessError, OSError) as exc:
         return "unsure", f"{name}: git could not tell ({type(exc).__name__})"
     return "safe", ""
@@ -563,22 +634,27 @@ def _clone_state(repo: Path, name: str) -> tuple[str, str]:
 
 def extra_folders(folder: Path, clones: list[str]) -> list[Path]:
     """Folders at the top of an agent's folder besides its clones of the project's repositories: worktrees,
-    more clones, scratch folders (its ``SCRATCH`` too). Never other hidden ones (tool settings) nor build outputs (listed as such)."""
+    more clones, scratch folders, and the folders in its ``SCRATCH`` (that one itself stays, the runner made it). Never
+    other hidden ones (tool settings) nor build outputs (listed as such)."""
     try:
         children = sorted(p for p in folder.iterdir() if p.is_dir() and not p.is_symlink())
     except OSError:
         return []
-    return [
-        p
-        for p in children
-        if p.name not in clones and (not p.name.startswith(".") or p.name == SCRATCH) and not (p.name in HARD_BUILD and _marked(p)) and not _tagged(p)
-    ]
+    found = []
+    for p in children:
+        if p.name in clones or (p.name.startswith(".") and p.name != SCRATCH) or (p.name in HARD_BUILD and _marked(p)) or _tagged(p):
+            continue
+        if p.name == SCRATCH:
+            found += extra_folders(p, [])
+        else:
+            found.append(p)
+    return found
 
 
 def _work_state(folder: Path, busy: bool, cwds: set[str]) -> tuple[str, str]:
     """How safe an extra work folder is to delete: kept with work that is nowhere else; busy while its agent
     works or a process works in it; unsure if something in it is not in a clone."""
-    safety, why = assess(folder)
+    safety, why = assess(folder, cwds=cwds)
     if safety == "keep":
         return safety, why
     if any(_within(c, str(folder)) for c in cwds):
@@ -604,13 +680,14 @@ def _remove_workdir(path: Path, result: CleanupResult) -> None:
             log.warning("git worktree prune in %s failed: %s", common, exc)
 
 
-def assess(folder: Path, top: Path | None = None, depth: int = SEARCH_DEPTH) -> tuple[str, str]:
+def assess(folder: Path, top: Path | None = None, depth: int = SEARCH_DEPTH, *, cwds: Collection[str] = ()) -> tuple[str, str]:
     """How safe a folder outside the workspaces is to delete: safe if it holds only clones without own
-    work and build outputs; keep if a clone in it has work that is nowhere else; else unsure."""
+    work and build outputs; keep if a clone in it has work that is nowhere else; busy if a linked
+    worktree is in use; else unsure."""
     top = top or folder
     name = folder.relative_to(top).as_posix() if folder != top else folder.name
     if _is_repo(folder):
-        return _clone_state(folder, name)
+        return _clone_state(folder, name, cwds)
     if (folder / "CACHEDIR.TAG").exists() or (folder.name in MARKERS and _marked(folder)):
         return "safe", ""
     try:
@@ -628,7 +705,7 @@ def assess(folder: Path, top: Path | None = None, depth: int = SEARCH_DEPTH) -> 
         elif depth == 0:
             state = ("unsure", f"{entry.relative_to(top.parent).as_posix()} was not looked into")
         else:
-            state = assess(entry, top, depth - 1)
+            state = assess(entry, top, depth - 1, cwds=cwds)
         if _RANK[state[0]] > _RANK[worst[0]]:
             worst = state
         if worst[0] == "keep":
@@ -673,9 +750,10 @@ def _home_agents(home: Path, proc: Path = Path("/proc")) -> list[tuple[str, int]
 def _home_state(path: Path, home: Path, cwds: set[str]) -> tuple[str, str]:
     if _on_path(path, home):
         return "keep", "holds tools on PATH"
-    if any(_within(c, str(path)) for c in cwds):
+    safety, why = assess(path, cwds=cwds)
+    if safety != "keep" and any(_within(c, str(path)) for c in cwds):
         return "busy", "a process works in it"
-    return assess(path)
+    return safety, why
 
 
 def _remotes(folder: Path) -> list[str]:
@@ -693,7 +771,9 @@ def _within(path: str, folder: str) -> bool:
 
 
 def candidates(spec: CandidatesSpec, only: set[str] | None = None, sizes: bool = True) -> list[CleanupCandidate]:
-    """What the manager may delete, with its size and how safe that is. ``only``: just what these paths are in."""
+    """What the manager may delete, with its size and how safe that is. ``only``: just what these paths are in.
+    ``spec.wait``: answer within about that many seconds, with sizes measured earlier where new ones take longer."""
+    deadline = None if spec.wait is None else time.monotonic() + spec.wait
     found: list[CleanupCandidate] = []
     cwds = _cwds()
     in_use = {folder_of(c) for c in cwds}
@@ -756,15 +836,15 @@ def candidates(spec: CandidatesSpec, only: set[str] | None = None, sizes: bool =
                     found.append(CleanupCandidate(path=str(out), what="build", safety="busy" if busy else "safe", why="a process works in it" if busy else "", parent=str(path)))
 
     if sizes:
-        measured = _measure([Path(c.path) for c in found])
+        measured = _measure([Path(c.path) for c in found], _until(deadline))
         for c in found:
             c.bytes, c.modified = measured.get(c.path, (0, 0.0))
-            c.measured = _measured.get(c.path, 0.0)
+            c.measured = _measured.get(c.path, 0.0) if c.path in measured else 0.0
             if c.what in ("home", "cache"):
                 inside = sorted(((Path(p).name, n) for p, (n, _) in measured.items() if os.path.dirname(p) == c.path), key=lambda e: -e[1])
                 c.entries = dict(inside[:6])
         agent_folders = [f for e in spec.folders if (f := _valid(e)) is not None]
-        named = mentions(agent_folders, [Path(c.path) for c in found if c.what in ("home", "cache") and not c.tool], home)
+        named = mentions(agent_folders, [Path(c.path) for c in found if c.what in ("home", "cache") and not c.tool], home, _until(deadline))
         for c in found:
             c.mentioned = named.get(c.path, [])
     return found

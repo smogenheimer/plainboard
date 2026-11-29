@@ -61,6 +61,11 @@ RUN if [ "$PLAINBOARD_BROWSER" = "1" ]; then \
 ARG GEMINI_CLI_VERSION=0.71.1
 RUN npm install -g --no-audit --no-fund @google/gemini-cli@${GEMINI_CLI_VERSION} && gemini --version
 
+# OpenCode CLI for the OpenCode Go provider (providers/opencode_go.py, ACP over stdio).
+# Pinned; a newer one comes by opencode_cli.py.
+ARG OPENCODE_VERSION=2.4.2
+RUN npm install -g --no-audit --no-fund @opencode/cli@${OPENCODE_VERSION} && opencode --version
+
 # Git talks to GitHub through the gh credential helper (uses GH_TOKEN from each run).
 RUN git config --system credential.https://github.com.helper '!gh auth git-credential' \
     && git config --system init.defaultBranch main \

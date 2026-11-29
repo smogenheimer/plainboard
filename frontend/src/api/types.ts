@@ -53,6 +53,7 @@ export interface Project {
   /** What cleans up the project's disk space; "" : the manager's provider, its small model. */
   cleanup_provider: string;
   cleanup_model: string;
+  cleanup_effort: string;
   label_colors: Record<string, string>;
   created_at: string;
 }
@@ -224,6 +225,12 @@ export interface Task {
   waiting_reason?: string;
   /** Requests said ahead of time (#18): needed from the user later, not yet. */
   announced_requests?: number;
+  /** Real work on the ticket (all turns of everyone, without waiting for jobs or queueing): this plus,
+   * for each turn working now, the time since its anchor in working_since. */
+  work_seconds: number;
+  working_since: string[];
+  /** The running job its open assignments wait for while no turn works. */
+  waiting_job: string | null;
 }
 
 export interface Comment {
@@ -1403,8 +1410,18 @@ export interface DocApiKey {
   created_at: string;
   expires_at: string | null;
   last_used_at: string | null;
+  /** its own limits (#194); null: the default in `defaults` */
+  rate_limit: number | null;
+  meaning_limit: number | null;
+  daily_searches: number | null;
+  defaults: Record<DocApiLimit, number>;
+  /** today (UTC) */
+  requests_today: number;
+  searches_today: number;
   key?: string;
 }
+
+export type DocApiLimit = "rate_limit" | "meaning_limit" | "daily_searches";
 
 export interface DocCustomPage {
   id: number;

@@ -246,6 +246,7 @@ class Project(Timestamps, Base):
     # What cleans up its disk space (orchestration/cleanup_run.py). Empty: the manager's provider, its small model.
     cleanup_provider: Mapped[str] = mapped_column(String(50), default="", server_default="")
     cleanup_model: Mapped[str] = mapped_column(String(100), default="", server_default="")
+    cleanup_effort: Mapped[str] = mapped_column(String(20), default="", server_default="")
 
     agents: Mapped[list[Agent]] = relationship(back_populates="project", cascade="all, delete-orphan", passive_deletes=True)
 
@@ -897,6 +898,13 @@ class DocApiKey(Timestamps, Base):
     created_by: Mapped[str] = mapped_column(String(100), default="")
     expires_at: Mapped[datetime | None] = mapped_column(DateTime)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # its own limits (#194; None: services/docs_api.DEFAULTS) and today's use (written with "last used")
+    rate_limit: Mapped[int | None] = mapped_column(Integer)  # requests a minute
+    meaning_limit: Mapped[int | None] = mapped_column(Integer)  # searches by meaning a minute
+    daily_searches: Mapped[int | None] = mapped_column(Integer)  # searches a day (UTC)
+    usage_day: Mapped[str] = mapped_column(String(10), default="", server_default="")
+    requests_today: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    searches_today: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class DocWatch(Base):

@@ -157,6 +157,66 @@ def test_an_assignment_turn_ended_for_a_question_stays_open_and_goes_on_after_th
     assert len(reports) == 1 and "done after" in reports[0] and "first the question" not in reports[0]
 
 
+async def test_cancelling_job_wait_during_ticket_publish_clears_it(monkeypatch):
+    from plainboard.orchestration.run_manager import RunManager
+    from plainboard.services import timing
+
+    monkeypatch.setattr(timing, "turn_job_waits", {})
+
+    runs = RunManager(None, FakeRunner(""))
+    publishing = asyncio.Event()
+
+    async def publish(run_id, job_wait=None):
+        if job_wait is None:
+            publishing.set()
+            await asyncio.Future()
+
+    monkeypatch.setattr(runs, "_publish_run_ticket", publish)
+    waiter = asyncio.create_task(runs.wait_job(1, 600, 1))
+    await publishing.wait()
+    assert 1 in timing.turn_job_waits
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert 1 not in timing.turn_job_waits
+    assert not runs._job_waiters and not runs._job_waiter_runs
+
+
+async def test_overlapping_job_waits_keep_the_ticket_paused(monkeypatch):
+    from types import SimpleNamespace
+
+    from plainboard.orchestration import run_manager
+    from plainboard.services import timing
+
+    monkeypatch.setattr(timing, "turn_job_waits", {})
+
+    runs = run_manager.RunManager(None, FakeRunner(""))
+    now = 100
+    monkeypatch.setattr(run_manager, "time", SimpleNamespace(monotonic=lambda: now))
+    publications = []
+
+    async def publish(run_id, job_wait=None):
+        publications.append((run_id, job_wait))
+
+    monkeypatch.setattr(runs, "_publish_run_ticket", publish)
+    first = asyncio.create_task(runs.wait_job(1, 600, 1))
+    await asyncio.sleep(0)
+    since = timing.turn_job_waits[1]
+    now = 102
+    second = asyncio.create_task(runs.wait_job(2, 600, 1))
+    await asyncio.sleep(0)
+    now = 105
+    runs._job_waiters[1].set_result("first done")
+    assert await first == "first done"
+    still_paused = timing.turn_job_waits.get(1)
+    now = 108
+    runs._job_waiters[2].set_result("second done")
+    assert await second == "second done"
+    assert still_paused == since
+    assert 1 not in timing.turn_job_waits
+    assert publications == [(1, None), (1, 8)]
+
+
 def test_a_job_whose_waiting_tool_call_outlived_its_turn_still_continues_the_assignment(client, project):
     pid = project["id"]
     make_member(client, pid)
@@ -1973,3 +2033,58 @@ def test_the_manager_holds_a_branch_by_hand_and_releases_it(client, project):
     chat(client, manager["id"], release)
     wait_for(lambda: idle(client, pid))
     assert "feat-a is not held" in tool_results(client, manager["id"])[-1]
+
+
+def test_a_ticket_shows_the_real_work_of_all_its_turns(client, project):
+    from plainboard.models import Assignment, Job, JobStatus, Run, Task, utcnow
+    from plainboard.services import board as board_service
+    from plainboard.services import timing
+
+    pid = project["id"]
+    dev, other = make_member(client, pid), make_member(client, pid, "Ops")
+    tid = client.post(f"/api/projects/{pid}/tasks", json={"title": "Timed", "status": "backlog"}).json()["id"]
+    now = utcnow()
+
+    def ago(minutes: float):
+        return now - timedelta(minutes=minutes)
+
+    async def scenario():
+        async with client.app_ref.state.runs._sm() as s:
+            task = await s.get(Task, tid)
+            first = Assignment(project_id=pid, agent_id=dev["id"], task_id=tid, title="Fix", instructions="x", status="done")
+            second = Assignment(project_id=pid, agent_id=other["id"], task_id=tid, title="Check", instructions="x", status="running")
+            s.add_all([first, second])
+            await s.flush()
+            turn = {"project_id": pid, "trigger": "assignment", "task_id": tid}
+            s.add_all(
+                [
+                    # 30 min turn, 20 of them waiting for a job: 10 min of work; queued 15 min before
+                    Run(agent_id=dev["id"], assignment_id=first.id, status="succeeded", created_at=ago(75), started_at=ago(60), finished_at=ago(30), job_wait_seconds=1200, **turn),
+                    Run(agent_id=dev["id"], assignment_id=first.id, status="succeeded", created_at=ago(25), started_at=ago(25), finished_at=ago(20), **turn),
+                    Run(agent_id=other["id"], trigger="chat", project_id=pid, status="succeeded", started_at=ago(50), finished_at=ago(10)),  # no ticket
+                    Run(agent_id=other["id"], assignment_id=second.id, status="queued", created_at=ago(5), **turn),
+                ]
+            )
+            await s.commit()
+            (idle_card,) = await board_service.task_outs(s, [task])
+            working = Run(agent_id=other["id"], assignment_id=second.id, status="running", created_at=ago(8), started_at=ago(8), job_wait_seconds=60, **turn)
+            s.add(working)
+            await s.commit()
+            (busy,) = await board_service.task_outs(s, [task])
+            timing.turn_job_waits[working.id] = ago(2)
+            s.add(Job(project_id=pid, agent_id=other["id"], assignment_id=second.id, runner_id="t195", command="cd app && make test", status=JobStatus.RUNNING, created_at=ago(2)))
+            await s.commit()
+            try:
+                (waiting,) = await board_service.task_outs(s, [task])
+            finally:
+                timing.turn_job_waits.pop(working.id)
+            working.status, working.finished_at = "succeeded", ago(1)
+            await s.commit()
+            (between,) = await board_service.task_outs(s, [task])
+            return idle_card, busy, waiting, between
+
+    idle_card, busy, waiting, between = client.portal.call(scenario)
+    assert (idle_card.work_seconds, idle_card.working_since, idle_card.waiting_job) == (900, [], None)
+    assert busy.work_seconds == 900 and busy.working_since == [ago(7)] and busy.waiting_job is None
+    assert (waiting.work_seconds, waiting.working_since, waiting.waiting_job) == (900 + 300, [], "make test")
+    assert (between.work_seconds, between.working_since, between.waiting_job) == (900 + 360, [], "make test")

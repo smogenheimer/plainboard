@@ -2,9 +2,10 @@
 
 Disk: it reads how full the agents' volume is (statvfs in the runner, no folder is measured for it),
 every few minutes when it is high or grows fast, else once an hour, and keeps the samples in memory
-for the trend. At the target, or when the forecast crosses it soon, the manager of the project that
+for the trend. At the target, or when the forecast crosses it soon (fast growth), the project that
 causes it gets a cleanup run of its own (orchestration/cleanup_run.py: a small model decides on the
-project's candidates, the manager hears the result in his updates without a turn). Nothing of a project
+project's candidates, the manager hears the result in his updates without a turn, also when it fails:
+then it is tried again; a turn only to ask a member or the user about work only they can free). Nothing of a project
 goes otherwise, except at the emergency level: then what is made again when needed, and the manager
 hears exactly what. Above the target the big shared tool caches are trimmed,
 oldest entries first, and the managers of the projects that use them hear it. Memory: servers nobody opened for long are stopped.
@@ -25,7 +26,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Any
 
-from plainboard_protocol import CandidatesSpec, CleanedItem, CleanupResult, CleanupSpec, DeleteSpec, MachineUsage, TrimSpec
+from plainboard_protocol import SCRATCH, CandidatesSpec, CleanedItem, CleanupResult, CleanupSpec, DeleteSpec, MachineUsage, TrimSpec
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -41,6 +42,7 @@ from ..services import scratchpad as scratchpad_service
 from ..services import settings as settings_service
 from ..services import storage
 from ..services import tool_details
+from ..services.util import format_bytes
 from . import inbox
 from .cleanup_run import CleanupRuns, Order, need
 from .run_manager import RunManager
@@ -180,7 +182,9 @@ class CleanupWatcher:
     async def _disk(self, runner_id: int | None, client: Any, f: storage.Forecast, machine: MachineUsage, settings: dict, now: datetime) -> None:
         self._keep_measure(runner_id, machine)
         target = storage.limit(settings, "storage_notify_percent")
-        if f.percent >= target - storage.WATCH_BELOW and machine.measured_at is not None and now.timestamp() - machine.measured_at > MEASURE_EVERY:
+        soon = f.hours_to(target)
+        watching = f.percent >= target - storage.WATCH_BELOW or (soon is not None and soon <= storage.WATCH_HOURS)
+        if watching and machine.measured_at is not None and now.timestamp() - machine.measured_at > MEASURE_EVERY:
             with contextlib.suppress(RunnerError):
                 await client.usage(measure=True)  # fresh folder sizes for the next notice: who grows
         emergency = storage.limit(settings, "storage_emergency_percent")
@@ -204,6 +208,21 @@ class CleanupWatcher:
         if reason is not None:
             first = not last or bool(last.get("closed"))
             await self._notify(runner_id, client, reason, f, machine, settings, now, others=first)
+        elif settings["cleanup"] and last and not last.get("closed") and (due := self.cleanups.retry_due(now)):
+            await self._retry(runner_id, client, due, f, machine, settings)
+
+    async def _retry(self, runner_id: int | None, client: Any, due: list[int], f: storage.Forecast, machine: MachineUsage, settings: dict) -> None:
+        """The disk is still short and these projects' last cleanup run failed: another one."""
+        async with self._sm() as s:
+            try:
+                found = await storage.listing(s, client, machine, runner_id=runner_id)
+            except RunnerError as exc:
+                log.warning("Cleanup candidates not listed: %s", exc)
+                return
+            for project in found.projects:
+                if project.id in due:
+                    growing = storage.growers(found, self._measures.get(runner_id, []), project.id)
+                    await self._clean(s, project, "", growing, found, f, settings, first=False)
 
     async def _notify(self, runner_id: int | None, client: Any, reason: str, f: storage.Forecast, machine: MachineUsage, settings: dict, now: datetime, others: bool, before: str = "") -> None:
         async with self._sm() as s:
@@ -216,33 +235,41 @@ class CleanupWatcher:
             if main is None:
                 return
             told = [main.name]
-            text = storage.notice_text(reason, f, settings, found, main, why)
-            await self._clean(s, main, f"{before}\n\n{text}" if before else text, found, f, settings, first=others or bool(before), before=before)
+            measures = self._measures.get(runner_id, [])
+            await self._clean(s, main, why, storage.growers(found, measures, main.id), found, f, settings, first=others or bool(before), before=before)
             if others:
                 for project in found.projects:
                     size = storage.freeable(found, project.id)
                     if project.id != main.id and size >= storage.OTHERS_FROM:
-                        await self._clean(s, project, storage.others_text(f, settings, main, size), found, f, settings, first=True)
+                        context = f"Most of it comes from {main.name}; {format_bytes(size)} of your project could go."
+                        await self._clean(s, project, context, storage.growers(found, measures, project.id), found, f, settings, first=True)
                         told.append(project.name)
             await storage.remember(s, "storage_notices", storage.notice_record(reason if not before else "emergency", f, now, told, settings, runner_id))
 
-    async def _clean(self, s: AsyncSession, project: Project, text: str, found: storage.Listing, f: storage.Forecast, settings: dict, first: bool, before: str = "") -> None:
+    async def _clean(self, s: AsyncSession, project: Project, context: str, growing: str, found: storage.Listing, f: storage.Forecast, settings: dict, first: bool, before: str = "") -> None:
         """A cleanup run of its own decides on the project's candidates; the manager hears the result without a turn.
-        One at a time per project, and none when nothing new can go: then the manager hears it once, also without a turn."""
+        One at a time per project, and none when nothing new can go: then the manager hears it once, also without a turn,
+        unless the disk is above the target and only a person can free the rest: then whom to ask about what, with a turn."""
         manager = await s.scalar(select(Agent).where(Agent.project_id == project.id, Agent.is_manager))
         if manager is None or self.cleanups.running(project.id):
             return
         items = self.cleanups.offer(found, project.id)
-        unsure = [i for i in found.visible(project.id) if i.candidate.safety == "unsure" and i.candidate.bytes >= storage.SMALL]
+        visible = found.visible(project.id)
+        unsure = [i for i in visible if i.candidate.safety == "unsure" and i.candidate.bytes >= storage.SMALL]
+        asks = [i for i in visible if i.candidate.safety in ("unsure", "keep") and i.candidate.bytes >= storage.UNSURE_FROM]
         high = f.percent >= storage.limit(settings, "storage_notify_percent")
+        head = f"Disk space: {storage.forecast_text(f, settings)}."
         if items:
-            head = f"Disk space: {storage.forecast_text(f, settings)}."
-            self.cleanups.start(Order(project.id, text, items, head, need(f, settings), found.busy, unsure, high))
+            self.cleanups.start(Order(project.id, items, head, need(f, settings), found.busy, unsure, high, context, growing, asks[:10], found.machine))
         elif first:
-            lines = [f"{before}\n" if before else "", f"Disk space: {storage.forecast_text(f, settings)}. Nothing of your project can go now by the safety rules: no cleanup run."]
-            lines += storage.grouped(found.visible(project.id), project.id, found.busy, ("unsure", "keep"))
+            lines = [f"{before}\n" if before else "", f"{head} Nothing of your project can go now by the safety rules: no cleanup run.", context, growing]
+            lines += storage.grouped(visible, project.id, found.busy, ("unsure", "keep"))
+            new = self.cleanups.new_asks(project.id, asks[:10]) if high else []
+            if new:
+                lines.append("The disk is above the target and only a person can free the rest. Ask, nothing else to do (no cleanup by you):")
+                lines += storage.ask_lines(new, project.id, found.busy)
             await inbox.push(s, manager.id, "\n".join(x for x in lines if x))
-            if high and unsure:  # only the manager can judge them, and the disk is above the target
+            if new:
                 await self._runs.request_wake(s, manager.id)
 
     # --- the regular cleanup: the disk is kept small all the time, the target is only the ceiling -----------------
@@ -283,7 +310,8 @@ class CleanupWatcher:
 
     async def _after(self, runner_id: int | None, client: Any, agent_ids: set[int], now: datetime) -> None:
         """Agents whose assignment ended and that are idle now: their extra work folders without own work go (worktrees,
-        more clones); the manager hears it without a turn. Only their folders are looked at, not the shared home."""
+        more clones, what is in the scratch folder); not the scratch folder itself, nor what is below ``storage.TINY``. The
+        manager hears it without a turn from ``storage.SMALL`` freed, less only goes into the storage log. Only their folders are looked at, not the shared home."""
         root = get_config().workspaces_root.rstrip("/")
         async with self._sm() as s:
             projects = list(await s.scalars(select(Project).where(_on(runner_id)).order_by(Project.id)))
@@ -298,7 +326,12 @@ class CleanupWatcher:
             return
         found = await client.cleanup_candidates(CandidatesSpec(folders=folders, home=False))
         mine = [f.path.rstrip("/") + "/" for f in folders]
-        paths = [c.path for c in found if c.what == "workdir" and c.safety == "safe" and any(c.path.startswith(m) for m in mine)]
+        kept = {m + SCRATCH for m in mine}  # the scratch folder itself stays (older runners offer it whole)
+        paths = [
+            c.path
+            for c in found
+            if c.what == "workdir" and c.safety == "safe" and c.bytes >= storage.TINY and c.path.rstrip("/") not in kept and any(c.path.startswith(m) for m in mine)
+        ]
         if not paths:
             return
         result = await client.cleanup_delete(DeleteSpec(paths=paths, folders=folders))
@@ -314,6 +347,8 @@ class CleanupWatcher:
                 freed = sum(i.bytes for i in went)
                 await flow_log.record(s, project.id, "storage.cleaned", agent_id=agent.id, level="after", freed=freed, items=[i.model_dump() for i in went[:40]])
                 await storage.remember(s, "storage_cleanups", cleanup_service.record("after", now, 0, 0, CleanupResult(freed=freed, items=went), by=agent.name, project=project.name))
+                if freed < storage.SMALL:  # only in the storage log
+                    continue
                 if (manager := await s.scalar(select(Agent).where(Agent.project_id == project.id, Agent.is_manager))) is not None:
                     await inbox.push(s, manager.id, storage.after_text(agent.name, went))
         log.info("Cleaned up after assignments: %d bytes", result.freed)

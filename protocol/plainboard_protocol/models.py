@@ -63,6 +63,9 @@ class Credentials(BaseModel):
     # Gemini CLI: "own_login" a Google sign-in kept by the app (login_files); "api_key": gemini_api_key.
     gemini_auth_mode: Literal["own_login", "api_key"] = "own_login"
     gemini_api_key: str | None = None
+    # OpenCode Go subscription: API key from opencode.ai/console (flat-rate Go plan with rolling/weekly/monthly limits).
+    opencode_auth_mode: Literal["go_key"] = "go_key"
+    opencode_api_key: str | None = None
     login_account: str = Field(default=DEFAULT_ACCOUNT, pattern=ACCOUNT_KEY_PATTERN)
     login_files: dict[str, str] | None = None  # file name -> content; None: no own sign-in
     # A provider that is an endpoint (ProviderInfo.endpoint): the account's address, empty for the usual one, and its key.
@@ -393,6 +396,7 @@ class CleanupCandidate(BaseModel):
 class CandidatesSpec(BaseModel):
     folders: list[CleanupFolder] = Field(default_factory=list)  # every agent folder of the projects without a folder of their own
     home: bool = True  # False: only what is in these folders, not the shared home
+    wait: float | None = None  # seconds to wait for sizes measured again; None: until all are
 
 
 class UnpushedSpec(BaseModel):

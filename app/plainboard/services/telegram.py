@@ -334,7 +334,13 @@ def _local(at: datetime | int | None, zone: ZoneInfo, now: datetime) -> str:
     return f"{local:%H:%M}" if local.date() == now.astimezone(zone).date() else f"{local:%a %H:%M}"
 
 
-WINDOWS = {"five_hour": "5h", "seven_day": "7d"}
+WINDOWS = {
+    "five_hour": "5h",
+    "seven_day": "7d",
+    "opencode_go_five_hour": "5h",
+    "opencode_go_seven_day": "7d",
+    "opencode_go_monthly": "30d",
+}
 
 
 async def status_body(session: AsyncSession, runners) -> str:

@@ -1,18 +1,19 @@
 """review gate: a train's diff summary per branch, and one review request per ticket of the train (#31)
 
-Revision ID: fork_0007
-Revises: fork_0006
+Revision ID: fork_0008
+Revises: fork_0007
 
 Was fork_0006 on the agents branch until the supervisor migration from main took fork_0005 and the limit wait
 moved to fork_0006 (#382). Databases stamped with the old agents numbering (old fork_0005 = limit wait, old
 fork_0006 = this migration) never ran the supervisor migration, though Alembic counts it as done. This step
 runs on every path to the head, so it adds each part of this and of the supervisor schema only when missing.
+It moved once more, from fork_0007 to fork_0008, when main's merge of upstream 0106 took fork_0006.
 """
 from alembic import op
 import sqlalchemy as sa
 
-revision = "fork_0007"
-down_revision = "fork_0006"
+revision = "fork_0008"
+down_revision = "fork_0007"
 branch_labels = None
 depends_on = None
 

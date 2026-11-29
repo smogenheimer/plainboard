@@ -249,10 +249,13 @@ class FakeRunner:
             windows = [w for w in self.limit_windows if w.name.startswith("codex_")]
         elif provider == "antigravity":
             windows = [w for w in self.limit_windows if w.name.startswith("antigravity_")]
+        elif provider == "opencode_go":
+            windows = [w for w in self.limit_windows if w.name.startswith("opencode_go_")]
         else:
-            windows = [w for w in self.limit_windows if not w.name.startswith(("codex_", "antigravity_"))]
+            windows = [w for w in self.limit_windows if not w.name.startswith(("codex_", "antigravity_", "opencode_go_"))]
         models = self.limit_models.get(credentials.codex_auth_mode) if provider == "codex" else None
-        return LimitsEvent(windows=windows, complete=provider in ("codex", "antigravity"), plan=plan, plan_size=size, models=models)
+        complete = provider in ("codex", "antigravity") or (provider == "opencode_go" and len(windows) == 3)
+        return LimitsEvent(windows=windows, complete=complete, plan=plan, plan_size=size, models=models)
 
     async def notify_run(self, run_id: int, text: str, urgent: bool = False) -> bool:
         self.notices.append((run_id, text))
@@ -406,6 +409,17 @@ class FakeRunner:
                 efforts=["minimal", "low", "medium", "high", "xhigh", "max"],
             ),
             ProviderInfo(name="gemini_cli", label="Gemini", models=[ModelInfo(id="gemini-2.5-pro", label="Gemini 2.5 Pro", tier="large"), ModelInfo(id="gemini-2.5-flash", label="Gemini 2.5 Flash", tier="medium")]),
+            ProviderInfo(
+                name="opencode_go",
+                label="OpenCode Go",
+                models=[
+                    ModelInfo(id="deepseek-v4-pro", label="DeepSeek V4 Pro", tier="xlarge"),
+                    ModelInfo(id="glm-5.3", label="GLM-5.3", tier="large"),
+                    ModelInfo(id="minimax-m3", label="MiniMax-M3", tier="medium"),
+                    ModelInfo(id="deepseek-v4.1-flash", label="DeepSeek V4.1 Flash", tier="small"),
+                ],
+                efforts=["minimal", "low", "medium", "high", "xhigh", "max"],
+            ),
             # Providers that are an address. Agents can be given them once an account names a model.
             ProviderInfo(name="ollama", label="Ollama", models=[], endpoint=EndpointInfo(url="http://host.docker.internal:11434", key=False, hint="A model server of your own.")),
             ProviderInfo(name="gemini", label="Gemini (Google)", models=[], endpoint=EndpointInfo(url="https://generativelanguage.googleapis.com/v1beta/openai")),

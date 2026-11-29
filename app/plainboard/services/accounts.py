@@ -38,6 +38,7 @@ AUTH_MODES = {
     "codex": ("chatgpt", "api_key"),
     "antigravity": ("google", "api_key"),
     "gemini_cli": ("google", "api_key"),
+    "opencode_go": ("go_key",),
 }
 # Every other provider is an endpoint (ProviderInfo.endpoint): which ones exist is the runner's list, not the app's.
 ENDPOINT_MODES = ("api_key",)
@@ -47,16 +48,23 @@ ENDPOINT_MODES = ("api_key",)
 # (``take_sign_ins``). The installation's from before (#84) are copied over once from the built-in runner's home
 # (``Account.home_login``, ``take_over``); until then they work on the built-in runner only, as before.
 LOGIN_MODES = ("runner_login", "chatgpt", "google")
-LABELS = {"claude_code": "Claude", "codex": "Codex", "antigravity": "Antigravity", "gemini_cli": "Gemini"}
+LABELS = {"claude_code": "Claude", "codex": "Codex", "antigravity": "Antigravity", "gemini_cli": "Gemini", "opencode_go": "OpenCode Go"}
 ENV_SECRETS = {
     ("claude_code", "oauth_token"): "CLAUDE_CODE_OAUTH_TOKEN",
     ("claude_code", "api_key"): "ANTHROPIC_API_KEY",
     ("codex", "api_key"): "OPENAI_API_KEY",
     ("antigravity", "api_key"): "GEMINI_API_KEY",
     ("gemini_cli", "api_key"): "GEMINI_API_KEY",
+    ("opencode_go", "go_key"): "OPENCODE_API_KEY",
 }
 # The field of Credentials that says how an account of the provider signs in.
-MODE_FIELDS = {"claude_code": "claude_auth_mode", "codex": "codex_auth_mode", "antigravity": "antigravity_auth_mode", "gemini_cli": "gemini_auth_mode"}
+MODE_FIELDS = {
+    "claude_code": "claude_auth_mode",
+    "codex": "codex_auth_mode",
+    "antigravity": "antigravity_auth_mode",
+    "gemini_cli": "gemini_auth_mode",
+    "opencode_go": "opencode_auth_mode",
+}
 SWITCH_AT = 0.95  # an account this full hands new turns to one with more room; its rest is used last
 # From here a subscription runs only the supervisor (#27): the last share is kept for it, so it still answers
 # when the projects have used up the rest. Every other turn counts such a subscription as used up.
@@ -685,7 +693,7 @@ def fields(account: Account | None) -> dict[str, Any]:
         return {}
     if kept_login(account):  # its files only, never a token field: a runner that does not know "own_login" refuses the run
         own = {MODE_FIELDS[account.provider]: "own_login", "login_account": account.key, "login_files": login_files(account)}
-        own |= {"claude_oauth_token": None, "anthropic_api_key": None, "openai_api_key": None, "gemini_api_key": None}
+        own |= {"claude_oauth_token": None, "anthropic_api_key": None, "openai_api_key": None, "gemini_api_key": None, "opencode_api_key": None}
         if account.provider == "codex":
             own["codex_account"] = account.key
         elif account.provider == "antigravity":
@@ -700,6 +708,8 @@ def fields(account: Account | None) -> dict[str, Any]:
         return {"antigravity_auth_mode": account.auth_mode, "antigravity_account": account.key, "gemini_api_key": value, "login_files": None}
     if account.provider == "gemini_cli":
         return {"gemini_auth_mode": account.auth_mode, "gemini_api_key": value, "login_files": None}
+    if account.provider == "opencode_go":
+        return {"opencode_auth_mode": account.auth_mode, "opencode_api_key": value, "login_files": None}
     return {"endpoint_url": account.endpoint_url, "endpoint_key": value, "endpoint_context": account.context_tokens}
 
 
