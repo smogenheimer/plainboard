@@ -2241,6 +2241,7 @@ class ProposalOut(ORM):
     created_at: UTCDateTime
     decided_at: UTCDateTime | None
     attachment_ids: list[int] = []  # the evidence of the request an answer is about (#20, #31)
+    attachments: list[AttachmentOut] = []  # those files, to show before their IDs are sent as what was seen
 
 
 class SupervisorOut(BaseModel):

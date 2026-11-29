@@ -369,8 +369,13 @@ def test_a_request_from_before_evidence_was_tracked_is_shown_again(client, proje
 
     client.portal.call(forget)
     new = client.post(f"/api/tasks/{task['id']}/attachments", files={"files": ("menu.png", b"\x89PNG two", "image/png")}).json()[0]
-    client.portal.call(watcher.handle, {"update_id": 2, "callback_query": {"id": "q1", "from": ADMIN_TG, "data": f"a:{decision_id}:0"}})
+    press = {"update_id": 2, "callback_query": {"id": "q1", "from": ADMIN_TG, "data": f"a:{decision_id}:0"}}
+    client.portal.call(watcher.handle, press)
     assert len(fake.sent("sendPhoto")) == 2  # shown again, now with the current picture
+    (decision,) = [d for d in client.get(f"/api/tasks/{task['id']}").json()["decisions"] if d["id"] == decision_id]
+    assert decision["status"] == "open"  # the old press did not confirm evidence it never saw
+
+    client.portal.call(watcher.handle, press)  # now the evidence in the chat is the one the answer matches
     (answered,) = [d for d in client.get(f"/api/tasks/{task['id']}").json()["decisions"] if d["id"] == decision_id]
     assert (answered["status"], answered["attachment_ids"]) == ("answered", [new["id"]])
 

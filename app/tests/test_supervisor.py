@@ -135,7 +135,7 @@ def test_an_answer_proposal_carries_the_evidence_it_was_shown(client, project):
     (action,) = client.get(f"/api/tasks/{task['id']}").json()["decisions"]
     _say(client, _tool("propose_answer", id=action["id"], option=0))
     (proposal,) = client.get("/api/supervisor/proposals", params={"open": True}).json()
-    assert proposal["attachment_ids"] == [shot["id"]]
+    assert proposal["attachment_ids"] == [shot["id"]] and [a["id"] for a in proposal["attachments"]] == [shot["id"]]
     done = client.post(f"/api/supervisor/proposals/{proposal['id']}", json={"action": "yes", "attachment_ids": [shot["id"]]}).json()["proposal"]
     assert done["status"] == "done"
     (decision,) = client.get(f"/api/tasks/{task['id']}").json()["decisions"]

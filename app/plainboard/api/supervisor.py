@@ -10,7 +10,7 @@ from __future__ import annotations
 from fastapi import APIRouter
 from sqlalchemy import select
 
-from ..models import Decision, Proposal, ProposalStatus
+from ..models import Attachment, Decision, Proposal, ProposalStatus
 from ..schemas import ProposalDecided, ProposalDecision, ProposalOut, SupervisorMessageIn, SupervisorOut, SupervisorSent, SupervisorUpdate
 from ..services import accounts as account_service
 from ..services import agents as agent_service
@@ -35,6 +35,9 @@ async def _proposal_out(session: Session, proposal: Proposal) -> ProposalOut:
         decision = await session.get(Decision, int(request_id))
         if decision is not None:
             out.attachment_ids = decision_service.evidence_ids(await board_service.decision_out(session, decision))
+            order = {attachment_id: n for n, attachment_id in enumerate(out.attachment_ids)}
+            found = await session.scalars(select(Attachment).where(Attachment.id.in_(out.attachment_ids)))
+            out.attachments = [await board_service.attachment_out(session, a) for a in sorted(found, key=lambda a: order[a.id])]
     return out
 
 

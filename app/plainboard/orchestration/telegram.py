@@ -188,6 +188,8 @@ class TelegramWatcher:
             author = await user_service.author(s, user, decision.project_id)
             try:
                 shown = await self._shown_files(s, bot, decision)
+                if shown is None:  # sent before we tracked it: shown again, this press confirms it
+                    return "Evidence sent again. Press the button again to answer."
                 await decision_service.respond(s, self._runs, decision, option_index=option, text=text, author=author, attachment_ids=shown, shown_only=True)
             except ServiceError as exc:
                 return str(exc)[:190]
@@ -333,6 +335,8 @@ class TelegramWatcher:
             decision = await s.get(Decision, int(proposal.data["request_id"]))
             if decision is not None:
                 shown = await self._shown_files(s, bot, decision)
+                if shown is None:  # shown again with its current evidence: ask for a fresh press
+                    return "Evidence sent again. Press again to send the answer."
         proposal, _, _ = await supervisor_service.decide(
             s, self._runs, proposal, "yes" if action == "y" else "no", await self._user(s), channel="telegram", attachment_ids=shown, shown_only=True,
         )
@@ -479,9 +483,10 @@ class TelegramWatcher:
         st["asked"], st["open"], st["request_files"] = asked[-KEEP:], opened, request_files
         await tg.save_state(s, st)
 
-    async def _shown_files(self, s: AsyncSession, bot: Bot, decision: Decision) -> list[int]:
+    async def _shown_files(self, s: AsyncSession, bot: Bot, decision: Decision) -> list[int] | None:
         """The evidence this chat showed for the request. One sent before we tracked it is shown again with
-        its current evidence, so the answer is checked against what is now in the chat, not against nothing."""
+        its current evidence and ``None`` comes back: that press does not count, the user must confirm the
+        evidence now in the chat with a fresh one."""
         tracked = (await tg.state(s)).get("request_files", {})
         if str(decision.id) in tracked:
             return tracked[str(decision.id)]
@@ -493,7 +498,7 @@ class TelegramWatcher:
         st["request_files"] = dict(list({**st.get("request_files", {}), str(decision.id): sent}.items())[-KEEP:])
         st["open"] = dict(list({**st.get("open", {}), str(decision.id): message_id}.items())[-KEEP:])
         await tg.save_state(s, st)
-        return sent
+        return None
 
     async def _photos(self, bot: Bot, chat_id: int, pictures) -> list[int]:
         sent = [(a.id, f) for a in pictures if (f := tg.photo_file(a))]
