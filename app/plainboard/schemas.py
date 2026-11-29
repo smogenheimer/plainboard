@@ -968,8 +968,15 @@ class CommentOut(ORM):
     author_kind: str
     author_agent_id: int | None
     author_name: str | None = None
+    author_user_id: int | None = None
     body: str
     created_at: UTCDateTime
+    edited_at: UTCDateTime | None = None
+    edited_by: str | None = None
+
+
+class CommentUpdate(BaseModel):
+    body: str = Field(min_length=1)
 
 
 class AttachmentOut(ORM):

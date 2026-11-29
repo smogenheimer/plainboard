@@ -160,6 +160,8 @@ RULES: tuple[Rule, ...] = (
     _of("/api/agents/{agent_id}", "agent_id", Agent),
     _of("/api/agent-notes/{note_id}", "note_id", AgentNote),
     _of("/api/tasks/{task_id}", "task_id", Task),
+    # Editing a comment: members pass here, board.may_edit_comment lets its author or an owner do it (#35).
+    _of("/api/tasks/{task_id}/comments", "task_id", Task),
     _of("/api/todos/{todo_id}", "todo_id", Todo),
     _of("/api/runs/{run_id}", "run_id", Run),
     _of("/api/assignments/{assignment_id}", "assignment_id", Assignment),

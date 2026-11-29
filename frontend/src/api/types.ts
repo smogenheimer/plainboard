@@ -242,8 +242,13 @@ export interface Comment {
   task_id: number;
   author_kind: "user" | "agent" | "system";
   author_agent_id: number | null;
+  author_name: string | null;
+  /** The person who wrote it; null for agents, the system and older comments. */
+  author_user_id: number | null;
   body: string;
   created_at: string;
+  edited_at: string | null;
+  edited_by: string | null;
 }
 
 /** A team member's own note: always in that member's prompt. */

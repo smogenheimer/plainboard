@@ -32,6 +32,7 @@ from ..models import (
     Landing,
     LandingStatus,
     Project,
+    ProjectRole,
     Repository,
     Run,
     RunStatus,
@@ -46,6 +47,7 @@ from ..models import (
 from ..schemas import AssignmentOut, AttachmentOut, CommentOut, DecisionOut, PublicBoard, PublicTask, TaskCreate, TaskDetail, TaskOut, TaskUpdate
 from . import customer_texts, flow_log, ticket_state
 from . import mentions as mention_service
+from . import users as user_service
 from .errors import NotFound, ServiceError
 from .timing import duration, ticket_times
 from .util import truncate
@@ -763,7 +765,9 @@ async def add_comment(
     mention_text: str | None = None,
 ) -> Comment:
     """``by``: the person who wrote it; ``mention_text``: where to look for @mentions (default: the body)."""
-    comment = Comment(task_id=task.id, body=body, author_kind=author_kind, author_agent_id=agent_id, author_name=author_name)
+    comment = Comment(
+        task_id=task.id, body=body, author_kind=author_kind, author_agent_id=agent_id, author_name=author_name, author_user_id=by.id if by and author_kind == "user" else None
+    )
     session.add(comment)
     await session.commit()
     bus.publish(task.project_id, "comment.created", CommentOut.model_validate(comment))
@@ -773,6 +777,36 @@ async def add_comment(
         await mention_service.record(
             session, task.project_id, body if mention_text is None else mention_text, kind="comment", author=author, author_user_id=by.id if by else None, task_id=task.id
         )
+    return comment
+
+
+async def may_edit_comment(session: AsyncSession, user: User, task: Task, comment: Comment) -> bool:
+    """Who may edit a comment (#35): the person who wrote it, and an owner of the project (or an admin) any,
+    also those of agents and the system. A comment from before authors were stored is the person's of its name."""
+    if await user_service.role_in(session, user, task.project_id) == ProjectRole.OWNER:
+        return True
+    if comment.author_kind != "user":
+        return False
+    if comment.author_user_id is not None:
+        return comment.author_user_id == user.id
+    return bool(comment.author_name) and comment.author_name == user.name
+
+
+async def edit_comment(session: AsyncSession, task: Task, comment_id: int, body: str, *, by: User) -> Comment:
+    """Changes a comment's text and marks it edited. Sends no mention or push again: the edit is no new comment."""
+    comment = await session.get(Comment, comment_id)
+    if comment is None or comment.task_id != task.id:
+        raise NotFound("Comment not found")
+    if not await may_edit_comment(session, by, task, comment):
+        raise ServiceError("Only its author or an owner of the project can edit this comment.", 403)
+    if not body.strip():
+        raise ServiceError("A comment needs text.")
+    if body != comment.body:
+        comment.body = body
+        comment.edited_at = utcnow()
+        comment.edited_by = by.name
+        await session.commit()
+        bus.publish(task.project_id, "comment.updated", CommentOut.model_validate(comment))
     return comment
 
 
