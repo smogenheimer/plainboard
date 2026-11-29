@@ -1006,12 +1006,17 @@ async def answer_server_request(
     *,
     toolset: str = "full",
     deny_all: bool = False,
+    cancelled: bool = False,
 ) -> None:
     """Answer agent-initiated JSON-RPC requests (permissions, elicitations) according to ``toolset``."""
     method = message.get("method")
     req_id = message.get("id")
     params = message.get("params") or {}
     if method == "session/request_permission":
+        if cancelled:
+            # ACP requires pending permission requests to be answered with the cancelled outcome.
+            await server.respond(req_id, {"outcome": {"outcome": "cancelled"}})
+            return
         tool_call = params.get("toolCall") or {}
         options = params.get("options") or []
         if deny_all:
@@ -1474,8 +1479,12 @@ class TurnRunner:
             return
         self._max_turns_hit = True
         self._max_turns_deadline = time.monotonic() + MAX_TURNS_CANCEL_SECONDS
+        # A stalled stdin write must not stop the deadline from ending the run.
         with contextlib.suppress(Exception):
-            await self.server.notify("session/cancel", {"sessionId": self.mapper.session_id})
+            await asyncio.wait_for(
+                self.server.notify("session/cancel", {"sessionId": self.mapper.session_id}),
+                timeout=MAX_TURNS_CANCEL_SECONDS,
+            )
 
     async def _deliver_notices(self) -> None:
         run_id = self.spec.run_id
@@ -1575,7 +1584,7 @@ class TurnRunner:
                     if msg is None:
                         raise OpenCodeError(f"OpenCode exited during the turn\n{self.server.stderr()}".strip())
                     if "id" in msg:
-                        await answer_server_request(self.server, msg, toolset=self.spec.toolset)
+                        await answer_server_request(self.server, msg, toolset=self.spec.toolset, cancelled=self._max_turns_hit)
                     else:
                         method, payload = msg.get("method", ""), msg.get("params") or {}
                         async for event in self._dispatch(method, payload):
@@ -1601,7 +1610,7 @@ class TurnRunner:
             if msg is None:
                 continue
             if "id" in msg:
-                await answer_server_request(self.server, msg, toolset=self.spec.toolset)
+                await answer_server_request(self.server, msg, toolset=self.spec.toolset, cancelled=self._max_turns_hit)
             else:
                 async for event in self._dispatch(msg.get("method", ""), msg.get("params") or {}):
                     yield event

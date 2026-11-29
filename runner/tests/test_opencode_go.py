@@ -722,10 +722,14 @@ async def test_max_turns_stops_run_at_budget(monkeypatch):
     assert two_turn_events[-1].type == "result" and not two_turn_events[-1].is_error
     assert two_turn_events[-1].text == "Answer." and two_turn_events[-1].num_turns == 2
 
-    # 4. The drained tool update applies the same budget rule as the live loop.
+    # 4. The drained tool update applies the same budget rule as the live loop, and a permission
+    # request drained after the cancel is answered with the cancelled outcome.
     class DrainAtCapServer(FakeAcpServer):
         def drain_nowait(self) -> list:
-            return [update("tool_call_update", toolCallId="c1", status="completed")]
+            return [
+                update("tool_call_update", toolCallId="c1", status="completed"),
+                {"id": 7, "method": "session/request_permission", "params": {"toolCall": {"name": "shell", "kind": "execute", "rawInput": {"command": "ls"}}, "options": [{"optionId": "once", "kind": "allow_once"}]}},
+            ]
 
     drain_srv = DrainAtCapServer(
         script=[update("tool_call", toolCallId="c1", name="shell", kind="execute", status="in_progress", rawInput={"command": "ls"}), "finish_prompt"],
@@ -735,6 +739,7 @@ async def test_max_turns_stops_run_at_budget(monkeypatch):
     assert any(m == "session/cancel" for m, _ in drain_srv.notifications)
     assert drain_events[-1].type == "result" and drain_events[-1].is_error
     assert drain_events[-1].error == "Reached maximum turns (1)"
+    assert drain_srv.responses == [(7, {"outcome": {"outcome": "cancelled"}}, None)]
 
     # 5. A pending notice cannot start a follow-up prompt once the budget is spent.
     notices.push("oc1", "One more thing")
@@ -802,6 +807,41 @@ async def test_max_turns_stops_run_at_budget(monkeypatch):
     assert fail_events[-1].type == "result" and fail_events[-1].is_error
     assert "provider exploded" in (fail_events[-1].error or "") and fail_events[-1].num_turns == 2
     notices.drain("oc1")
+
+    # 9. A stalled session/cancel write is bounded by the same deadline.
+    class StalledCancelServer(IgnoredCancelServer):
+        async def notify(self, method: str, params=None) -> None:
+            self.notifications.append((method, params or {}))
+            await asyncio.sleep(10)  # stdin.drain() never completes
+
+    monkeypatch.setattr(opencode_go, "MAX_TURNS_CANCEL_SECONDS", 0.05)
+    stalled_srv = StalledCancelServer(
+        script=[
+            update("tool_call", toolCallId="c1", name="shell", kind="execute", status="in_progress", rawInput={"command": "ls"}),
+            update("tool_call_update", toolCallId="c1", status="completed"),
+        ],
+        prompt_results=[],
+    )
+    stalled_events = [e async for e in TurnRunner(stalled_srv, EventMapper("s1"), spec(max_turns=1), "Go").run()]
+    assert any(m == "session/cancel" for m, _ in stalled_srv.notifications)
+    assert stalled_events[-1].type == "result" and stalled_events[-1].is_error
+    assert "did not stop" in (stalled_events[-1].error or "")
+
+    # 10. A permission request that arrives after the budget cancel is answered as cancelled.
+    monkeypatch.setattr(opencode_go, "MAX_TURNS_CANCEL_SECONDS", 5)
+    perm_srv = IgnoredCancelServer(
+        script=[
+            update("tool_call", toolCallId="c1", name="shell", kind="execute", status="in_progress", rawInput={"command": "ls"}),
+            update("tool_call_update", toolCallId="c1", status="completed"),
+            {"id": 42, "method": "session/request_permission", "params": {"toolCall": {"name": "shell", "kind": "execute", "rawInput": {"command": "rm -rf /tmp/x"}}, "options": [{"optionId": "once", "kind": "allow_once"}, {"optionId": "reject", "kind": "reject_once"}]}},
+            "finish_prompt",
+        ],
+        prompt_results=[{"stopReason": "cancelled"}],
+    )
+    perm_events = [e async for e in TurnRunner(perm_srv, EventMapper("s1"), spec(max_turns=1), "Go").run()]
+    assert perm_srv.responses == [(42, {"outcome": {"outcome": "cancelled"}}, None)]
+    assert perm_events[-1].type == "result" and perm_events[-1].is_error
+    assert perm_events[-1].error == "Reached maximum turns (1)"
 
 
 async def test_end_to_end_fake_acp_subprocess_run_resume_complete_and_check(tmp_path, monkeypatch):
