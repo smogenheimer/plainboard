@@ -8,7 +8,7 @@ import time
 from collections.abc import AsyncIterator
 
 import httpx
-from plainboard_protocol import GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, ProjectFiles, TidyResult, TidySpec, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CompletionResult, CompletionSpec, Credentials, DeleteSpec, JobPort, JobSpec, JobState, LeftoverResult, LeftoverSpec, JobTiming, LimitsEvent, MachineUsage, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, PullRequestCheck, PullRequestState, RepoSpec, RunEvent, RunSpec, SkillFetch, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamState, parse_event
+from plainboard_protocol import GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, ProjectFiles, TidyResult, TidySpec, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CompletionResult, CompletionSpec, Credentials, DeleteSpec, JobPort, JobSpec, JobState, LeftoverResult, LeftoverSpec, JobTiming, LimitsEvent, MachineUsage, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, PullRequestCheck, PullRequestComment, PullRequestState, RepoSpec, RunEvent, RunSpec, SkillFetch, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamState, parse_event
 
 from ..services.errors import ServiceError
 
@@ -473,10 +473,15 @@ class RunnerClient:
             raise RunnerError(resp.text[:600])
         return resp
 
-    async def pull_request(self, credentials: Credentials, repo: str, number: int) -> PullRequestState:
-        """State and checks of a GitHub pull request (``repo`` is owner/name)."""
-        body = {"credentials": credentials.model_dump(mode="json"), "repo": repo, "number": number}
+    async def pull_request(self, credentials: Credentials, repo: str, number: int, reviews: bool = False) -> PullRequestState:
+        """State and checks of a GitHub pull request (``repo`` is owner/name); with ``reviews`` also its reviews."""
+        body = {"credentials": credentials.model_dump(mode="json"), "repo": repo, "number": number, "reviews": reviews}
         return PullRequestState.model_validate((await self._github("/github/pull-request", body, 90)).json())
+
+    async def review_comments(self, credentials: Credentials, repo: str, number: int) -> list[PullRequestComment]:
+        """The inline review comments of a GitHub pull request."""
+        body = {"credentials": credentials.model_dump(mode="json"), "repo": repo, "number": number}
+        return [PullRequestComment.model_validate(c) for c in (await self._github("/github/pull-request/comments", body, 120)).json()]
 
     async def commit_checks(self, credentials: Credentials, repo: str, sha: str) -> list[PullRequestCheck]:
         """The checks GitHub ran for a commit that was pushed to a branch."""

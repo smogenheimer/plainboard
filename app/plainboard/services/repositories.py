@@ -16,12 +16,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..events import bus
-from ..models import Agent, Repository, agent_repositories, utcnow
+from ..models import Agent, Project, Repository, agent_repositories, utcnow
 from ..schemas import RepositoryCreate, RepositoryOut, RepositoryUpdate
 from ..security import decrypt, encrypt
 from .errors import NotFound, ServiceError
 
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+GITHUB_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$")  # a user, or an app such as coderabbitai[bot]
 
 
 def name_from_url(url: str) -> str:
@@ -92,6 +93,35 @@ def _apply_access(repo: Repository, *, token: str | None, token_user: str | None
         repo.token_enc, repo.token_user, repo.ssh_key_enc, repo.ssh_public_key = None, "", None, ""
 
 
+def _approvers(logins: list[str]) -> list[str]:
+    """Required approvers (#28) as GitHub logins, without "@" and duplicates."""
+    out: list[str] = []
+    for login in logins:
+        login = login.strip().removeprefix("@")
+        if not login:
+            continue
+        if not GITHUB_LOGIN.match(login):
+            raise ServiceError(f"'{login}' is not a GitHub login (letters, digits and '-', e.g. octocat or coderabbitai[bot])")
+        if login.lower() not in {o.lower() for o in out}:
+            out.append(login)
+    return out
+
+
+async def _check_approvers(session: AsyncSession, repo: Repository) -> None:
+    """Required approvers need reviews PlainBoard can read on GitHub, and branches that wait before they land."""
+    if not repo.required_approvers:
+        return
+    if repo.land_first:
+        raise ServiceError("Required approvers can't be combined with landing first: there, branches land before anything could wait for an approval. Switch landing first off, or leave the approvers empty.")
+    from . import landings as landing_service  # it imports this module
+    from . import permissions
+
+    if landing_service.github_slug(repo) is None:
+        raise ServiceError("Required approvers work only for a repository on GitHub that is reached with the GitHub token: PlainBoard reads their reviews of the pull request there.")
+    if not (await permissions.credentials(session, await session.get(Project, repo.project_id))).github_token:
+        raise ServiceError("Required approvers need a GitHub token to read the reviews: add one in the project settings first.")
+
+
 async def _check_unique(session: AsyncSession, project_id: int, name: str, exclude_id: int | None = None) -> None:
     q = select(Repository.id).where(Repository.project_id == project_id, Repository.name == name)
     if exclude_id:
@@ -111,9 +141,10 @@ async def create(session: AsyncSession, project_id: int, data: RepositoryCreate)
     name = _validate_name((data.name or name_from_url(url)).strip())
     await _check_unique(session, project_id, name)
     repo = Repository(
-        project_id=project_id, name=name, url=url, default_branch=data.default_branch or None, description=data.description, check_command=data.check_command.strip(), quick_check_command=data.quick_check_command.strip(), land_first=data.land_first, review_gate=data.review_gate, release_branch=data.release_branch.strip(), tidy_branches=data.tidy_branches, check_target_seconds=data.check_target_seconds, auth=data.auth
+        project_id=project_id, name=name, url=url, default_branch=data.default_branch or None, description=data.description, check_command=data.check_command.strip(), quick_check_command=data.quick_check_command.strip(), land_first=data.land_first, review_gate=data.review_gate, required_approvers=_approvers(data.required_approvers), release_branch=data.release_branch.strip(), tidy_branches=data.tidy_branches, check_target_seconds=data.check_target_seconds, auth=data.auth
     )
     _apply_access(repo, token=data.token, token_user=data.token_user, ssh_private_key=data.ssh_private_key, new_ssh_key=False)
+    await _check_approvers(session, repo)
     session.add(repo)
     await session.flush()
     if data.agent_ids is not None:
@@ -151,11 +182,19 @@ async def update(session: AsyncSession, repo: Repository, data: RepositoryUpdate
             value = value or None
         elif key == "release_branch" and value is not None:
             value = value.strip()
+        elif key == "required_approvers" and value is not None:
+            value = _approvers(value)
         if value is not None or key == "default_branch":
             setattr(repo, key, value)
     if fields.get("checks_baseline_seconds") is not None:
         repo.checks_baseline_at = utcnow()  # growth is measured against this from now on (flow_check.slow_checks)
     _apply_access(repo, **access, new_ssh_key=new_ssh_key)
+    if {"required_approvers", "land_first", "url", "auth"} & fields.keys():
+        try:
+            await _check_approvers(session, repo)
+        except ServiceError:
+            await session.rollback()  # nothing of this change is kept
+            raise
     if agent_ids is not None:
         await set_repo_agents(session, repo, agent_ids, commit=False)
     await session.commit()

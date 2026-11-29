@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from plainboard_protocol import Credentials
 from pydantic import BaseModel, Field
 
 from ..orchestration.runner_client import RunnerError
 from ..schemas import PromoteIn, PromotionOut, PromotionPreview, RepositoryCreate, RepositoryOut, RepositoryUpdate
+from ..services import landings as landing_service
 from ..services import ownership, permissions
 from ..services import projects as project_service
 from ..services import promotions as promotion_service
@@ -105,3 +106,11 @@ async def promote(repo_id: int, body: PromoteIn, session: Session, runs: Runs, w
     except RunnerError as exc:
         raise ServiceError(f"The repository could not be read: {exc}", 502) from exc
     return promotion_service.out(promotion)
+
+
+@router.post("/trains/{train_id}/land-anyway", status_code=204)
+async def land_anyway(train_id: int, request: Request, session: Session, who: Who) -> None:
+    """A train that waits for its required approvers on GitHub (#28) lands without them."""
+    train = await landing_service.land_without_approval(session, train_id, who.name)
+    if (watcher := getattr(request.app.state, "landing", None)) is not None:
+        watcher.wake(train.repository_id)

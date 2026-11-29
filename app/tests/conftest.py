@@ -146,6 +146,8 @@ class FakeRunner:
         self.promotion_plans: list = []
         self.promotion_pushes: list = []
         self.pulls: dict[tuple[str, int], PullRequestState] = {}  # GitHub: the trains' pull requests
+        self.pull_reads: list[tuple[int, bool]] = []  # (number, with its reviews) per read of a pull request
+        self.pull_comments: dict[int, list] = {}  # pull request number -> its inline review comments (#28)
         self.merged: list[tuple[str, int, dict]] = []
         self.closed: list[int] = []
         self.merge_error = ""
@@ -364,10 +366,15 @@ class FakeRunner:
         self.land_specs.append(spec)
         return CheckResult(ok=not self.land_error, detail=self.land_error or "pushed")
 
-    async def pull_request(self, credentials, repo: str, number: int) -> PullRequestState:
+    async def pull_request(self, credentials, repo: str, number: int, reviews: bool = False) -> PullRequestState:
         if (repo, number) not in self.pulls:
             raise RunnerError("no such pull request")
-        return self.pulls[(repo, number)]
+        self.pull_reads.append((number, reviews))
+        state = self.pulls[(repo, number)]
+        return state if reviews else state.model_copy(update={"reviews": []})
+
+    async def review_comments(self, credentials, repo: str, number: int) -> list:
+        return list(self.pull_comments.get(number, []))
 
     async def merge_pull_request(self, credentials, repo: str, number: int, **options) -> CheckResult:
         if self.merge_error:

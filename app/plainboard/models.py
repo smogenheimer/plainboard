@@ -396,6 +396,8 @@ class Repository(Timestamps, Base):
     land_first: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     # A train that passed its checks waits for the user's review before it lands (#31); not with land_first.
     review_gate: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    # GitHub logins whose approving review a green train needs on its head commit before it lands (#28); empty: none.
+    required_approvers: Mapped[list[str] | None] = mapped_column(JSON, default=list)
     # Remove branches whose content is all on the base branch already, every hour (orchestration/tidy.py).
     tidy_branches: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     tidied_at: Mapped[datetime | None] = mapped_column(DateTime)
@@ -1097,6 +1099,9 @@ class Train(Timestamps, Base):
     escalated: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())  # the manager was told the base stays red
     rerun_at: Mapped[datetime | None] = mapped_column(DateTime)  # a look at the base branch (size 0): its failed jobs were run once more
     review_decision_id: Mapped[int | None] = mapped_column(Integer)  # the user's review it waits for (#31, Repository.review_gate)
+    # Passed its checks and waits for these required approvers on GitHub (#28, Repository.required_approvers); None: not waiting.
+    approval_waits: Mapped[list[str] | None] = mapped_column(JSON)
+    approval_skipped_by: Mapped[str] = mapped_column(String(200), default="", server_default="")  # who let it land without them
     # Per branch on it what it adds (BranchSummary: files with line counts, commit subjects), shown in its review (#31).
     summary: Mapped[dict[str, Any] | None] = mapped_column(JSON, default=dict)
 

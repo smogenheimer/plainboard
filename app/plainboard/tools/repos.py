@@ -36,6 +36,7 @@ class UpdateRepoArgs(BaseModel):
     check_command: str | None = Field(default=None, description="Decides whether finished branches may land; '' = on GitHub, a pull request's checks")
     quick_check_command: str | None = Field(default=None, description="Fast checks (format, lint; a minute or two), run on each branch when it is handed over; '' = none")
     land_first: bool | None = Field(default=None, description="true: finished branches are merged at once, the checks run on the base branch afterwards and a failure is repaired there. false: nothing lands before its checks passed")
+    required_approvers: list[str] | None = Field(default=None, max_length=10, description="GitHub logins (e.g. coderabbitai[bot]) whose approval a green train waits for before it lands; [] = none")
     release_branch: str | None = Field(default=None, max_length=200, description="Branch the base branch is promoted to on request (promote_branch), e.g. main; '' = none")
     checks_baseline_minutes: float | None = Field(default=None, ge=0, description="After a speed-up of the checks: what a check run takes now (the member's verdict)")
     checks_verdict: str | None = Field(default=None, max_length=300, description="e.g. 'sped up to 6 min' or 'near the limit: 14 min is what it takes'")
@@ -79,7 +80,8 @@ async def list_repositories(ctx: ToolContext, _args) -> str:
         landing = " | lands first, checked after" if repo.land_first else " | lands when its checks passed"
         verdict = f" | checks: {truncate(repo.checks_verdict, 80)}" if repo.checks_verdict else ""
         release = f" | promoted to {repo.release_branch} on request" if repo.release_branch else ""
-        lines.append(f"{repo.name}{branch}: {repo.url}{about} | agents: {', '.join(who) or 'none'}{quick}{landing}{release}{verdict}")
+        approvers = f" | waits for approval from {', '.join(repo.required_approvers)}" if repo.required_approvers else ""
+        lines.append(f"{repo.name}{branch}: {repo.url}{about} | agents: {', '.join(who) or 'none'}{quick}{landing}{approvers}{release}{verdict}")
     return "\n".join(lines)
 
 
@@ -94,7 +96,7 @@ async def add_repository(ctx: ToolContext, args: AddRepoArgs) -> str:
     return f"Repository {repo.name} added."
 
 
-@tool("update_repository", "Change a repository's URL, folder name, branch, description, check commands, how its branches land or its release branch.", UpdateRepoArgs, roles=(MANAGER,))
+@tool("update_repository", "Change a repository's URL, folder name, branch, description, check commands, how its branches land (also required approvers) or its release branch.", UpdateRepoArgs, roles=(MANAGER,))
 async def update_repository(ctx: ToolContext, args: UpdateRepoArgs) -> str:
     repo = await repo_service.resolve(ctx.session, ctx.project.id, args.repository)
     fields = args.model_dump(exclude_unset=True, exclude={"repository", "branch", "checks_baseline_minutes"})

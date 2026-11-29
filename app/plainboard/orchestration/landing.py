@@ -47,7 +47,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from plainboard_protocol import Credentials, PromotePushSpec, PullRequestCheck, PullRequestState, RepoSpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec
+from plainboard_protocol import Credentials, PromotePushSpec, PullRequestCheck, PullRequestReview, PullRequestState, RepoSpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -85,6 +85,32 @@ HOST_POLL_SECONDS = 10
 HOST_EARLY_SECONDS = 45
 HOST_LATE_SECONDS = 300
 ACTIONS_RUN = re.compile(r"/actions/runs/(\d+)")
+# A train that waits for its required approvers (#28): its reviews on GitHub are read at most this often.
+APPROVAL_POLL_SECONDS = 60
+APPROVAL_COMMENTS = 40  # review comments gathered into one repair
+
+
+def login_key(login: str) -> str:
+    """GitHub names an app "coderabbitai" in one API and "coderabbitai[bot]" in the other."""
+    return login.strip().lower().removesuffix("[bot]")
+
+
+def approval_verdict(required: list[str], reviews: list[PullRequestReview], head: str) -> tuple[list[str], list[PullRequestReview], bool]:
+    """Of the required approvers: who has not approved ``head`` yet, the objections on it (changes requested, or
+    comments without an approval), and whether all of them have reviewed it. A review of an older commit counts
+    for nothing; a later comment does not take back a verdict, a later verdict replaces the earlier one."""
+    wanted = {login_key(x) for x in required}
+    latest: dict[str, PullRequestReview] = {}
+    for review in reviews:
+        key = login_key(review.login)
+        if key not in wanted or review.commit != head or review.state not in ("APPROVED", "CHANGES_REQUESTED", "COMMENTED"):
+            continue
+        if review.state == "COMMENTED" and key in latest and latest[key].state != "COMMENTED":
+            continue
+        latest[key] = review
+    waiting = [x for x in required if (latest.get(login_key(x)) or PullRequestReview(login="", state="")).state != "APPROVED"]
+    objections = [r for r in latest.values() if r.state != "APPROVED"]
+    return waiting, objections, all(login_key(x) in latest for x in required)
 
 
 def checks_result(state: PullRequestState, age: float) -> str:
@@ -167,6 +193,7 @@ class LandingWatcher:
         # being resolved then (Busy.key). While that is the same, they are not tried again.
         self._held: dict[int, tuple] = {}
         self._looked: dict[int, datetime] = {}  # repository -> when the head of its base branch was last read
+        self._approvals_read: dict[int, datetime] = {}  # train -> when its reviews were last read (#28)
         self._task: asyncio.Task[None] | None = None
 
     def start(self) -> None:
@@ -320,6 +347,7 @@ class LandingWatcher:
             return await self._watch_pull_request(s, r, train, members, now)
         state = (await self._runs.runners.of(r.repo.project_id).job_status([train.job_id or ""])).get(train.job_id or "")
         if state is None:  # the runner restarted and the check with it: again, with the next train
+            await self._close_pull_request(r, train)
             await self._abort(s, r, train, members, now)
             return True
         if state.running:
@@ -327,12 +355,18 @@ class LandingWatcher:
         if train.finished_at is None:  # a train that waits for its review is looked at again (#31)
             self._finished(train, now)
         if state.exit_code != 0:
+            await self._close_pull_request(r, train)
             evidence = f"Check command: {r.repo.check_command.strip()}\nIt ended with exit code {state.exit_code}. Last output:\n{r.redact(state.tail)}\nFull log: {state.log_path}"  # type: ignore[operator]
             await self._failed(s, r, train, members, f"the check command ended with exit code {state.exit_code}", evidence, ["check command"])
             return True
         if await self._held_back(s, r, train, members):
+            await self._close_pull_request(r, train)
             return True
+        if (approval := await self._approval(s, r, train, members, now)) != "land":
+            return approval == "over"
         if (review := await self._review(s, r, train, members)) != "land":
+            if review == "over":
+                await self._close_pull_request(r, train)
             return review == "over"
         spec = TrainLandSpec(credentials=r.credentials, key=r.key, remote=r.remote, base=train.base, head_sha=train.head_sha, delete_branches={m.branch: m.head_sha for m in members})
         landed = await self._runs.runners.of(r.repo.project_id).land_train(spec)
@@ -346,7 +380,7 @@ class LandingWatcher:
 
     async def _watch_pull_request(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing], now: datetime) -> bool:
         assert r.slug and train.number
-        state = await self._runs.runners.of(r.repo.project_id).pull_request(r.credentials, r.slug, train.number)
+        state = await self._runs.runners.of(r.repo.project_id).pull_request(r.credentials, r.slug, train.number, reviews=bool(r.repo.required_approvers))
         if state.state == "merged":  # by PlainBoard, or by someone who merged it by hand
             await self._landed(s, r, train, members, now)
             return True
@@ -376,6 +410,8 @@ class LandingWatcher:
             await self._runs.runners.of(r.repo.project_id).close_pull_request(r.credentials, r.slug, train.number)
             await self._held_back(s, r, train, members)
             return True
+        if (approval := await self._approval(s, r, train, members, now, state)) != "land":
+            return approval == "over"
         if (review := await self._review(s, r, train, members)) != "land":
             if review == "over":
                 await self._runs.runners.of(r.repo.project_id).close_pull_request(r.credentials, r.slug, train.number)
@@ -403,6 +439,84 @@ class LandingWatcher:
             f"Merge pull request #{train.number} by hand or remove what blocks it; PlainBoard notices when it is merged. No further train leaves in {r.repo.name} until then.",
         )
         return False
+
+    async def _close_pull_request(self, r: Repo, train: Train) -> None:
+        """A train checked by its command that got a pull request only for its required approvers (#28): closed when it ends without landing."""
+        if train.mode == landing_service.COMMAND and train.number and r.slug:
+            await self._runs.runners.of(r.repo.project_id).close_pull_request(r.credentials, r.slug, train.number)
+
+    async def _approval(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing], now: datetime, state: PullRequestState | None = None) -> str:
+        """The approval gate (#28, ``Repository.required_approvers``): a train that passed its checks waits until every
+        required approver has approved its pull request's head commit on GitHub. Before the user's review (#31): the
+        user decides last, with the reviewers' verdict in. "land": no gate, approved, or let land without it (``approval_skipped_by``).
+        "wait": not all approved yet (read at most every APPROVAL_POLL_SECONDS; no agent and no check run waits).
+        "over": a required approver asked for changes or commented without approving: one repair with all their comments."""
+        required = list(r.repo.required_approvers or [])
+        if not required or r.repo.land_first or train.direct or train.approval_skipped_by:
+            if required and train.approval_skipped_by and train.approval_waits is not None:
+                train.approval_waits = None
+                await s.commit()
+                await flow_log.record(s, r.project.id, "train.approval_skipped", train_id=train.id, by=train.approval_skipped_by)
+            return "land"
+        if not r.slug or not train.number:
+            await self._stuck(s, r, train, members, "could not wait for its required approvers: it has no pull request on GitHub (is the repository still reached with the GitHub token?)")
+            return "over"
+        runner = self._runs.runners.of(r.repo.project_id)
+        if state is None:  # checked by its command: the pull request is read for its reviews only, and not every tick
+            read = self._approvals_read.get(train.id)
+            if train.approval_waits is not None and read is not None and (now - read).total_seconds() < APPROVAL_POLL_SECONDS:
+                return "wait"
+            self._approvals_read[train.id] = now
+            state = await runner.pull_request(r.credentials, r.slug, train.number, reviews=True)
+            if state.state == "merged":  # merged by hand
+                await self._landed(s, r, train, members, now)
+                return "over"
+            if state.state == "closed":
+                await self._stuck(s, r, train, members, f"was on a train whose pull request #{train.number} was closed while it waited for its approvers")
+                return "over"
+        head = state.head_sha or train.head_sha
+        waiting, objections, all_reviewed = approval_verdict(required, state.reviews, head)
+        if not waiting:
+            self._approvals_read.pop(train.id, None)
+            if train.approval_waits is not None:
+                train.approval_waits = None
+                await s.commit()
+            await flow_log.record(s, r.project.id, "train.approved", train_id=train.id, by=required)
+            return "land"
+        if objections and (all_reviewed or any(o.state == "CHANGES_REQUESTED" for o in objections)):
+            await self._changes_requested(s, r, train, members, objections, head)
+            return "over"
+        if train.approval_waits != waiting:
+            first = train.approval_waits is None
+            train.approval_waits = waiting
+            await s.commit()
+            if first:
+                await flow_log.record(s, r.project.id, "train.approval_waits", train_id=train.id, waits=waiting, url=train.url)
+        return "wait"
+
+    async def _changes_requested(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing], objections: list[PullRequestReview], head: str) -> None:
+        """What the required approvers said on the train's head commit, gathered into one repair: the path a failed check takes."""
+        assert r.slug and train.number
+        runner = self._runs.runners.of(r.repo.project_id)
+        who = {login_key(o.login) for o in objections}
+        try:
+            inline = [c for c in await runner.review_comments(r.credentials, r.slug, train.number) if login_key(c.login) in who and c.commit == head]
+        except RunnerError:
+            inline = []  # the reviews themselves still go
+        lines = [f"Required reviewers did not approve pull request #{train.number} ({train.url}) on its head commit {head[:12]}. Address every point, then hand the branch over again:"]
+        for o in objections:
+            said = "asked for changes" if o.state == "CHANGES_REQUESTED" else "commented without approving"
+            lines.append(f"- {o.login} {said}" + (f": {truncate(o.body.strip(), 1500)}" if o.body.strip() else ""))
+        for c in inline[:APPROVAL_COMMENTS]:
+            where = f"{c.path}:{c.line}" if c.line else c.path
+            lines.append(f"- {c.login} on {where}: {truncate(c.body.strip(), 600)}")
+        if len(inline) > APPROVAL_COMMENTS:
+            lines.append(f"- and {len(inline) - APPROVAL_COMMENTS} more comments on the pull request")
+        await runner.close_pull_request(r.credentials, r.slug, train.number)
+        self._approvals_read.pop(train.id, None)
+        train.approval_waits = None
+        names = ", ".join(dict.fromkeys(o.login for o in objections))
+        await self._failed(s, r, train, members, f"changes requested in review by {names}", "\n".join(lines), [f"review by {o.login}" for o in objections])
 
     async def _review(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing]) -> str:
         """The review gate (#31, ``Repository.review_gate``): a train that passed asks the user before it lands.
@@ -732,7 +846,9 @@ class LandingWatcher:
             # A group failed together: a branch of it that needed no change still belongs on the train.
             skip_unchanged={p.branch: p.failed_sha for p in pick if p.failed_sha} if group is None else {},
             busy_files=list(busy.files),
-            github=r.slug if r.mode == landing_service.GITHUB else None,
+            # Required approvers (#28) review a pull request: a train checked by its command gets one too, from the start, so
+            # the reviewers work while the check runs. It lands by the push of its checked commit; GitHub marks the pull request merged.
+            github=r.slug if r.mode == landing_service.GITHUB or (r.slug and r.repo.required_approvers and not r.repo.land_first) else None,
             title="Land " + truncate(", ".join(p.branch for p in pick), 200),
             body=body,
         )
@@ -797,8 +913,8 @@ class LandingWatcher:
     async def _again(self, s: AsyncSession, r: Repo, train: Train, now: datetime) -> None:
         """When a train that is not over is looked at again before the next tick. A check command is a job
         on the runner: looked at every few seconds. Checks on a git host: around the time they usually end."""
-        if self.quick <= 0 or train.status != TrainStatus.CHECKING:
-            return
+        if self.quick <= 0 or train.status != TrainStatus.CHECKING or train.approval_waits is not None:
+            return  # a train that waits for its approvers is read with the tick (APPROVAL_POLL_SECONDS)
         if train.job_id:
             self._due[r.repo.id] = now + timedelta(seconds=self.quick)
             return

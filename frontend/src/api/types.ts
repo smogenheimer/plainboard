@@ -110,6 +110,8 @@ export interface Repository {
   quick_check_command: string;
   land_first: boolean;
   review_gate?: boolean;
+  /** GitHub logins whose approval a green train waits for (#28); empty: none. */
+  required_approvers?: string[];
   /** The branch the base branch is promoted to on request (#129); empty: no promotion step. */
   release_branch: string;
   check_target_seconds?: number;
@@ -235,7 +237,7 @@ export interface Task {
   /** Kinds of its open requests, each once (the action among them is user_action). */
   open_kinds?: ("decision" | "review" | "action")[];
   /** Work is finished and only waits to land: its branch waits for a train, is checked, or is repaired. */
-  landing: "waiting" | "checking" | "repairing" | "held" | null;
+  landing: "waiting" | "checking" | "approval" | "repairing" | "held" | null;
   /** Who it waits on (#19), derived on the server; with the pause or the landing phase as reason. */
   waiting_on?: "you" | "agent" | "check" | "landing" | "paused" | null;
   waiting_reason?: string;
@@ -1105,6 +1107,10 @@ export interface FlowTrain {
   repaired_group: boolean;
   escalated: boolean;
   branches: string[];
+  /** Its pull request, if it has one. */
+  url?: string;
+  /** Passed its checks, waits for these required approvers on GitHub (#28). */
+  approval_waits?: string[];
 }
 export interface FlowLive {
   now: string;

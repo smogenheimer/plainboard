@@ -25,7 +25,7 @@ from enum import StrEnum
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models import Agent, AgentNote, Assignment, Attachment, Decision, ProjectRole, PublicApiKey, Repository, Run, Secret, Task, Todo, User
+from ..models import Agent, AgentNote, Assignment, Attachment, Decision, ProjectRole, PublicApiKey, Repository, Run, Secret, Task, Todo, Train, User
 from ..security import read_session_cookie
 from . import access_keys as access_key_service
 from . import permissions
@@ -170,6 +170,7 @@ RULES: tuple[Rule, ...] = (
     _of("/api/decisions/{decision_id}", "decision_id", Decision),
     _of("/api/repositories/{repo_id}", "repo_id", Repository, write=Need.OWNER),
     _of("/api/repositories/{repo_id}/promotion", "repo_id", Repository, write=Need.MEMBER),  # its preview, and promoting it (#129): a member can ask the manager anyway
+    _of("/api/trains/{train_id}", "train_id", Train, read=Need.MEMBER, write=Need.OWNER),  # letting a train land without its approvers (#28)
     _of("/api/public-api-keys/{key_id}", "key_id", PublicApiKey, read=Need.OWNER, write=Need.OWNER),
     _of("/api/secrets/{secret_id}", "secret_id", Secret, read=Need.OWNER, write=Need.OWNER),  # a secret of no project: admins
 )
