@@ -1852,7 +1852,9 @@ class RunManager:
                     bus.publish(project.id, "run.deleted", {"id": run_id, "agent_id": agent.id})
                     return None
             if held is not None:
-                run.assignment_id, run.task_id = held.id, held.task_id
+                # With the assignment's own effort, also when this wake-up was queued for something else
+                # (a job's result, an update) before it took the assignment up.
+                run.assignment_id, run.task_id, run.effort = held.id, held.task_id, run.effort or held.effort
             conv = await agent_service.conversation_for(s, agent.id)
             run.status, run.started_at = RunStatus.RUNNING, utcnow()
             await s.commit()

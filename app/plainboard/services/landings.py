@@ -35,7 +35,7 @@ from plainboard_protocol import RepoSpec
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models import Assignment, AssignmentStatus, Landing, LandingStatus, Repository, Task, Train, TrainStatus
+from ..models import Assignment, AssignmentStatus, Decision, DecisionStatus, Landing, LandingStatus, Repository, Task, Train, TrainStatus, utcnow
 from .util import truncate
 from . import repositories as repo_service
 
@@ -205,6 +205,33 @@ def stuck(train: Train) -> bool:
     cannot be read for long (the manager was told, ``UNREADABLE_GRACE_SECONDS``). Its branches are not "being
     checked": one of them can be taken off the list (#50)."""
     return not train.direct and train.status in RUNNING_TRAINS and (train.status == TrainStatus.BLOCKED or train.escalated)
+
+
+async def take_off(session: AsyncSession, train: Train, landing: Landing) -> str:
+    """Take a branch off a train that does not go on (``stuck``) and close it; what became of the train, for the
+    manager. The train's head still holds the branch's commits, so it must not land as it is:
+
+    - on GitHub the train is blocked. PlainBoard never merges a blocked train; it ends when someone merges its
+      pull request by hand (if those commits may land after all) or closes it.
+    - a train checked by a command has no pull request to do that with. It is given up, and the branches left
+      on it go on the next train, which is assembled without the one taken off.
+    """
+    from . import decisions as decision_service  # it imports this module
+
+    landing.status, landing.train_id, landing.group_no = LandingStatus.CLOSED, None, None
+    if train.mode == GITHUB:
+        train.status = TrainStatus.BLOCKED
+        await session.commit()
+        return f"Its train's pull request #{train.number} still contains its commits, so PlainBoard does not merge it any more: merge it by hand if they may land, or close it."
+    for decision in await session.scalars(select(Decision).where(Decision.train_id == train.id, Decision.status == DecisionStatus.OPEN)):
+        await decision_service.withdraw(session, decision)  # an open review of it: the next train asks anew
+    train.status, train.finished_at = TrainStatus.ABORTED, train.finished_at or utcnow()
+    for member in await members(session, train):
+        member.status, member.train_id = LandingStatus.WAITING, None
+        if member.hold == NEXT:
+            release(member)
+    await session.commit()
+    return "Its train was given up: its head contained the branch's commits. The other branches on it leave again with the next train."
 
 
 async def members(session: AsyncSession, train: Train) -> list[Landing]:

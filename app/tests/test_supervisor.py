@@ -414,3 +414,11 @@ def test_it_shows_the_files_a_request_is_about(client, project):
     (shown,) = [m for m in messages if m["kind"] == "files"]
     assert [(f["id"], f["filename"]) for f in shown["meta"]["attachments"]] == [(picture["id"], "menu.png"), (notes["id"], "notes.txt")]
     assert client.get(f"/api/attachments/{picture['id']}").status_code == 200  # the admin's chat opens it where it is
+
+    # The picture is replaced while the request is open: the request lists the current version, not the old one.
+    (newer,) = client.post(f"/api/tasks/{task['id']}/attachments", files=[("files", ("menu.png", b"\x89PNG two", "image/png"))]).json()
+    assert newer["id"] != picture["id"]
+    _say(client, _tool("get_request", id=request))
+    messages = client.get(f"/api/agents/{me['agent_id']}/conversation").json()["messages"]
+    listed = [m["meta"]["result"] for m in messages if m["kind"] == "tool" and "result" in m["meta"]][-1]
+    assert f"Files (show_files): {newer['id']} menu.png" in listed

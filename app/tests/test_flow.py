@@ -105,7 +105,7 @@ def test_an_assignment_stays_open_while_its_job_runs_and_reports_once(client, pr
     pid = project["id"]
     make_member(client, pid)
     manager = manager_of(client, pid)
-    chat(client, manager["id"], delegate("dev", "Fix it", "TOOL start_job " + json.dumps({"command": "make test"})))
+    chat(client, manager["id"], delegate("dev", "Fix it", "TOOL start_job " + json.dumps({"command": "make test"}), effort="high"))
     wait_for(lambda: idle(client, pid) and runner(client).job_specs)
     (assignment,) = assignments(client, pid)
     assert assignment["status"] == "running" and assignment["result"] is None
@@ -123,6 +123,8 @@ def test_an_assignment_stays_open_while_its_job_runs_and_reports_once(client, pr
     assert (turn["trigger"], turn["assignment_id"]) == ("wake", assignment["id"])  # the job's result continues the assignment
     going_on = next(s.prompt for s in runner(client).specs if "Go on with assignment #1" in s.prompt)
     assert "exit code 0 after" in going_on and "So far it took" in going_on and "waiting for 1 job" in going_on
+    # The wake-up was queued for the job's result, not for the assignment: it still works with the assignment's effort.
+    assert next(s.effort for s in runner(client).specs if "Go on with assignment #1" in s.prompt) == "high"
     assert report["agent_id"] == manager["id"] and report["trigger"] == "wake"
     update = runner(client).specs[-1].prompt
     assert 'Assignment #1 "Fix it" (Dev) done after' in update and "of work in 2 turns" in update and "All green" in update
@@ -669,6 +671,34 @@ def test_a_branch_on_a_train_that_cannot_be_read_can_be_taken_off_the_list(clien
     land_tick(client)
     wait_for(lambda: idle(client, pid) and "Landed on main in api: feat-b (Dev2)" in last_update(fake))
     assert [(b["branch"], b["status"]) for b in client.get(f"/api/projects/{pid}/flow").json()["branches"]] == [("feat-b", "merged")]
+
+
+def test_a_branch_taken_off_a_train_with_a_check_command_ends_that_train(client, project):
+    """A train checked by a command has no pull request someone could merge or close by hand. Its head still holds
+    the commits of a branch that was taken off it, and the check ending green would have pushed them."""
+    from plainboard.models import utcnow
+
+    pid = project["id"]
+    manager = agents_by_slug(client, pid)["manager"]
+    fake = team_with_branches(client, pid, ["feat-a", "feat-b"])
+    land_tick(client)
+    assert sorted(fake.train_results[-1].merged) == ["feat-a", "feat-b"]
+    fake.reachable = False  # the check cannot be read for long: the manager hears it, the train does not go on
+    land_tick_at(client, utcnow() + timedelta(minutes=11))
+    fake.reachable = True
+    wait_for(lambda: idle(client, pid) and "cannot be read" in last_update(fake))
+    chat(client, manager["id"], "TOOL forget_branch " + json.dumps({"repository": "api", "branch": "feat-a"}))
+    wait_for(lambda: idle(client, pid) and "off the list" in tool_results(client, manager["id"])[-1])
+    assert "Its train was given up" in tool_results(client, manager["id"])[-1]
+
+    # The old check ends green: nothing of it lands. feat-b leaves again, alone.
+    fake.jobs[fake.check_specs[-1].id] = JobState(running=False, exit_code=0, log_path="/jobs/check.log", tail="all passed")
+    land_tick(client)
+    wait_for(lambda: idle(client, pid))
+    assert not fake.land_specs
+    assert sorted(fake.train_results[-1].merged) == ["feat-b"] and len(fake.train_results) == 2
+    finish_check(client, fake)
+    assert [spec.delete_branches for spec in fake.land_specs] == [{"feat-b": "sha-feat-b"}]
 
 
 def test_on_github_failed_checks_of_a_single_branch_go_back_with_their_names(client, project):

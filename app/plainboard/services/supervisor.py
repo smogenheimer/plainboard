@@ -174,6 +174,19 @@ async def plain_answer(session: AsyncSession, runners, until: str = "", why: str
 SHOW_LIMIT = 10  # what one Telegram media group holds
 
 
+async def request_files(session: AsyncSession, decision: Decision) -> list[tuple[int, str]]:
+    """The files of a request and of its options, as (id, name): the current versions while it is open, those it
+    was decided on afterwards (``board.decision_out``). What ``show_files`` is given to show them."""
+    from . import board as board_service
+
+    out = await board_service.decision_out(session, decision)
+    ids = list(dict.fromkeys([*out.attachment_ids, *(a for option in out.options for a in option.attachment_ids)]))
+    if not ids:
+        return []
+    names = dict((await session.execute(select(Attachment.id, Attachment.filename).where(Attachment.id.in_(ids)))).all())
+    return [(i, names[i]) for i in ids if i in names]
+
+
 async def show_files(session: AsyncSession, attachment_ids: list[int], *, run_id: int | None) -> list[Attachment]:
     """Files of any project shown with the supervisor's answer (#51), e.g. the pictures a decision is about: a
     message of their own in its conversation, as an agent's ``send_files`` makes one. The web chat shows them, and
