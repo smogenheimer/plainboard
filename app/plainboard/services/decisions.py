@@ -123,7 +123,7 @@ def answer_summary(decision: Decision) -> str:
 
 async def answer(
     session: AsyncSession, decision: Decision, *, option_index: int | None = None, text: str = "", by: str = "user", agent_id: int | None = None,
-    author_name: str | None = None, attachment_ids: list[int] | None = None,
+    author_name: str | None = None, attachment_ids: list[int] | None = None, shown_only: bool = False,
 ) -> Decision:  # fmt: skip
     """``author_name``: the person who answered, where several work in the project (``users.author``)."""
     text = text.strip()
@@ -137,7 +137,7 @@ async def answer(
     if decision.train_id is not None:  # a train's review asks on each of its tickets (#31): answered on one, answered on all
         others = select(Decision).where(Decision.train_id == decision.train_id, Decision.id != decision.id, Decision.status == DecisionStatus.OPEN).order_by(Decision.id)
         together += list(await session.scalars(others))
-    viewed = await viewed_evidence(session, decision, attachment_ids)
+    viewed = await viewed_evidence(session, decision, attachment_ids, shown_only=shown_only)
     # Close the group in id order, each row only while it is still open: two answers that raced must not
     # overwrite each other, and a train answer writes no decision someone else already answered.
     answered_at = utcnow()
@@ -168,26 +168,33 @@ def evidence_ids(decision: DecisionOut) -> list[int]:
     return list(dict.fromkeys([*decision.attachment_ids, *(i for option in decision.options for i in option.attachment_ids)]))
 
 
-async def viewed_evidence(session: AsyncSession, decision: Decision, attachment_ids: list[int] | None) -> DecisionOut:
-    """Keep the evidence snapshot supplied at answer time if it still matches the request."""
+async def viewed_evidence(
+    session: AsyncSession, decision: Decision, attachment_ids: list[int] | None, *, shown_only: bool = False
+) -> DecisionOut:
+    """Keep the evidence snapshot supplied at answer time if it still matches the request.
+
+    ``shown_only``: the channel showed only part of the evidence (Telegram cannot send every file), so the
+    supplied IDs must be among the current ones rather than cover all of them; a replaced shown file still fails."""
     out = await board_service.decision_out(session, decision)
-    if set(attachment_ids or []) != set(evidence_ids(out)):
+    current = set(evidence_ids(out))
+    shown = set(attachment_ids or [])
+    if (not shown <= current) if shown_only else (shown != current):
         raise ServiceError("The request's attachments changed or were not shown. Refresh the request in PlainBoard before answering.", 409)
     return out
 
 
 async def respond(
     session: AsyncSession, runs, decision: Decision, *, option_index: int | None = None, text: str = "", author: str | None = None,
-    attachment_ids: list[int] | None = None,
+    attachment_ids: list[int] | None = None, shown_only: bool = False,
 ) -> Decision:
     """Record the user's answer (or completed action) in the web UI or Telegram and notify the agent."""
     if decision.kind == DecisionKind.ACTION:
         task = await board_service.get_task(session, decision.task_id)
-        await board_service.finish_user_action(session, task, text, author, decision=decision, attachment_ids=attachment_ids)
+        await board_service.finish_user_action(session, task, text, author, decision=decision, attachment_ids=attachment_ids, shown_only=shown_only)
         await board_service.publish_task(session, task)
         await runs.user_action_done(session, task, decision.question, text, author)
         return decision
-    await answer(session, decision, option_index=option_index, text=text, author_name=author, attachment_ids=attachment_ids)
+    await answer(session, decision, option_index=option_index, text=text, author_name=author, attachment_ids=attachment_ids, shown_only=shown_only)
     await runs.decision_answered(session, decision, author)
     return decision
 

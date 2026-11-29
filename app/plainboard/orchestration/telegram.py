@@ -188,7 +188,7 @@ class TelegramWatcher:
             author = await user_service.author(s, user, decision.project_id)
             try:
                 shown = (await tg.state(s)).get("request_files", {}).get(str(decision_id), [])
-                await decision_service.respond(s, self._runs, decision, option_index=option, text=text, author=author, attachment_ids=shown)
+                await decision_service.respond(s, self._runs, decision, option_index=option, text=text, author=author, attachment_ids=shown, shown_only=True)
             except ServiceError as exc:
                 return str(exc)[:190]
         await self._close(s, bot, decision, by_telegram=True)
@@ -332,7 +332,7 @@ class TelegramWatcher:
         if action == "y" and proposal.kind == "answer":
             shown = (await tg.state(s)).get("request_files", {}).get(str(proposal.data["request_id"]))
         proposal, _, _ = await supervisor_service.decide(
-            s, self._runs, proposal, "yes" if action == "y" else "no", await self._user(s), channel="telegram", attachment_ids=shown,
+            s, self._runs, proposal, "yes" if action == "y" else "no", await self._user(s), channel="telegram", attachment_ids=shown, shown_only=True,
         )
         await self._proposal_closed(s, bot, proposal)
         return tg.cut(proposal.result or proposal.status, 190)

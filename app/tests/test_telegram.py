@@ -319,6 +319,30 @@ def test_a_request_shows_its_current_pictures(client, project):
     assert [b[0]["text"] for b in [p for p in fake.sent() if "Menu ok?" in p["text"]][0]["reply_markup"]["inline_keyboard"]] == ["Approve", "Request changes"]
 
 
+def test_evidence_telegram_cannot_photograph_is_still_answerable_in_the_chat(client, project):
+    from plainboard.db import sessionmaker
+    from plainboard.models import Task
+    from plainboard.services import decisions
+
+    fake, watcher = link(client)
+    pid = project["id"]
+    task = client.post(f"/api/projects/{pid}/tasks", json={"title": "Menu", "status": "review"}).json()
+    spec = client.post(f"/api/tasks/{task['id']}/attachments", files={"files": ("spec.pdf", b"%PDF-1.4", "application/pdf")}).json()[0]
+
+    async def make():
+        async with sessionmaker()() as s:
+            return (await decisions.create(s, await s.get(Task, task["id"]), "Spec ok?", kind="review", attachment_ids=[spec["id"]])).id
+
+    decision_id = client.portal.call(make)
+    client.portal.call(watcher.tick)
+    (pushed,) = [p for p in fake.sent() if "Spec ok?" in p["text"]]
+    assert not fake.sent("sendPhoto")  # a PDF is evidence, but no picture
+    approve = pushed["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    client.portal.call(watcher.handle, {"update_id": 2, "callback_query": {"id": "q1", "from": ADMIN_TG, "data": approve}})
+    (answered,) = [d for d in client.get(f"/api/tasks/{task['id']}").json()["decisions"] if d["id"] == decision_id]
+    assert answered["status"] == "answered"
+
+
 def signed(user: dict, bot_token: str = "123:abc", age: int = 0) -> str:
     """initData as Telegram signs it for a Mini App."""
     import hashlib

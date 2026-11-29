@@ -275,7 +275,7 @@ async def stale_reviews(session: AsyncSession) -> list[tuple[Project, Agent, lis
 
 async def finish_user_action(
     session: AsyncSession, task: Task, note: str = "", author_name: str | None = None, decision: Decision | None = None,
-    *, attachment_ids: list[int] | None = None,
+    *, attachment_ids: list[int] | None = None, shown_only: bool = False,
 ) -> Decision:
     """The user did what the ticket waited for: its open request of kind action (or ``decision``) is answered. Returns it."""
     decision = decision or await session.scalar(
@@ -287,7 +287,7 @@ async def finish_user_action(
     if decision is not None and decision.status == DecisionStatus.OPEN:
         from .decisions import viewed_evidence
 
-        viewed = await viewed_evidence(session, decision, attachment_ids)
+        viewed = await viewed_evidence(session, decision, attachment_ids, shown_only=shown_only)
         taken = await session.execute(
             update(Decision)
             .where(Decision.id == decision.id, Decision.status == DecisionStatus.OPEN)
