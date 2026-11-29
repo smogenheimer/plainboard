@@ -1,11 +1,11 @@
 import clsx from "clsx";
-import { memo, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { memo, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { useArchivedTasks, useTasks } from "../api/queries";
 import { AppWindow, Check, Copy } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { useShell } from "../features/layout/shell-context";
+import { ShellContext, type ShellApi } from "../features/layout/shell-context";
 import { browserAddress } from "../lib/preview";
 import { isVideoName, previewSrc } from "../lib/media";
 import { Lightbox } from "./Lightbox";
@@ -92,8 +92,14 @@ function markOpenMermaid() {
   };
 }
 
-function TicketLink({ number, children, className }: { number: number; children: ReactNode; className?: string }) {
-  const { project, openTask } = useShell();
+/** A ticket number as a link to the ticket. Markdown is also shown where no project is open (the supervisor
+ * in the settings speaks about all projects): a number is plain text there, there is no board to look it up on. */
+function TicketLink(props: { number: number; children: ReactNode; className?: string }) {
+  const shell = useContext(ShellContext);
+  return shell ? <ProjectTicketLink shell={shell} {...props} /> : <>{props.children}</>;
+}
+
+function ProjectTicketLink({ shell: { project, openTask }, number, children, className }: { shell: ShellApi; number: number; children: ReactNode; className?: string }) {
   const board = useTasks(project.id);
   const onBoard = board.data?.find((t) => t.number === number);
   // Older tickets are archived: look there only when a number isn't on the board.
@@ -154,10 +160,12 @@ function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 }
 
 /** A link to a preview, and next to it the way into the browser window, where the same page runs
- * at its real address (some pages only work there). */
+ * at its real address (some pages only work there). Without an open project there is no browser window:
+ * the link stands alone. */
 function PreviewLink({ address, children }: { address: string; children: ReactNode }) {
   const { t } = useTranslation();
-  const { openBrowser } = useShell();
+  const openBrowser = useContext(ShellContext)?.openBrowser;
+  if (!openBrowser) return <>{children}</>;
   return (
     <>
       {children}
