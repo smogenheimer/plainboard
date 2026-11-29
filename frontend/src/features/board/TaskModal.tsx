@@ -1,9 +1,9 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, CircleDashed, Hourglass, Lightbulb, Play, Send, Trash2, X } from "lucide-react";
+import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, CircleDashed, Hourglass, Lightbulb, Pencil, Play, Send, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { api, errorMessage } from "../../api/client";
-import { qk, useTask } from "../../api/queries";
+import { qk, useMe, useTask } from "../../api/queries";
 import type { Assignment, Attachment, Comment, Priority, TaskDetail, TaskStatus } from "../../api/types";
 import { AttachmentGrid } from "../../components/AttachmentGrid";
 import { Lightbox } from "../../components/Lightbox";
@@ -560,11 +560,71 @@ function mergeComments(a: Comment[], b: Comment[]) {
   return [...byId.values()].sort((x, y) => x.id - y.id);
 }
 
+// Editing a comment in place: Save, Cancel or Escape (which leaves the ticket open).
+function CommentEditor({ taskId, comment, onSaved, onCancel }: { taskId: number; comment: Comment; onSaved: (c: Comment) => void; onCancel: () => void }) {
+  const { t } = useTranslation();
+  const [text, setText] = useState(comment.body);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const field = useRef<HTMLTextAreaElement>(null);
+
+  // The modal closes on Escape at the window: catch it before, while the editor is open.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || !field.current?.contains(document.activeElement)) return;
+      e.stopImmediatePropagation();
+      onCancel();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [onCancel]);
+
+  const save = async () => {
+    if (!text.trim()) return;
+    if (text === comment.body) return onCancel();
+    setSaving(true);
+    setError(null);
+    try {
+      onSaved(await api.patch<Comment>(`/tasks/${taskId}/comments/${comment.id}`, { body: text }));
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="mt-1 space-y-1.5">
+      <Textarea
+        ref={field}
+        autoFocus
+        rows={3}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void save();
+        }}
+      />
+      <div className="flex items-center gap-2">
+        <Button size="sm" variant="primary" loading={saving} disabled={!text.trim()} onClick={save}>
+          {t("ticket.saveComment")}
+        </Button>
+        <Button size="sm" variant="ghost" onClick={onCancel}>
+          {t("ticket.cancelEdit")}
+        </Button>
+        {error && <span className="text-you-fg">{error}</span>}
+      </div>
+    </div>
+  );
+}
+
 // The ticket only carries the newest comments; older ones are paged in on demand.
 function Comments({ taskId, comments, total, canWrite }: { taskId: number; comments: Comment[]; total: number; canWrite: boolean }) {
   const { t } = useTranslation();
-  const { agentById, project } = useShell();
+  const { agentById, project, isOwner } = useShell();
+  const me = useMe();
   const qc = useQueryClient();
+  const [editing, setEditing] = useState<number | null>(null);
   const [body, setBody, clearBody] = useDraft(`comment:${taskId}`);
   const field = useRef<HTMLTextAreaElement>(null);
   const picker = useMentionPicker(project.id, body, setBody, field);
@@ -602,6 +662,17 @@ function Comments({ taskId, comments, total, canWrite }: { taskId: number; comme
     }
   };
 
+  // As board.may_edit_comment: its author, or an owner of the project (admins are owners of all).
+  const mayEdit = (c: Comment) =>
+    canWrite &&
+    (isOwner || (c.author_kind === "user" && !!me && (c.author_user_id != null ? c.author_user_id === me.id : !!c.author_name && c.author_name === me.name)));
+
+  const saved = (c: Comment) => {
+    setSeen((prev) => mergeComments(prev, [c]));
+    setEditing(null);
+    qc.invalidateQueries({ queryKey: qk.task(taskId) });
+  };
+
   return (
     <section>
       <SectionTitle>{t("ticket.comments")}</SectionTitle>
@@ -613,9 +684,16 @@ function Comments({ taskId, comments, total, canWrite }: { taskId: number; comme
         )}
         {shown.map((c) => {
           const agent = agentById(c.author_agent_id);
-          const author = c.author_kind === "agent" ? (agent?.name ?? t("ticket.agent")) : c.author_kind === "system" ? t("ticket.system") : t("ticket.you");
+          const author =
+            c.author_kind === "agent"
+              ? (agent?.name ?? t("ticket.agent"))
+              : c.author_kind === "system"
+                ? t("ticket.system")
+                : c.author_name && c.author_name !== me?.name
+                  ? c.author_name
+                  : t("ticket.you");
           return (
-            <div key={c.id} className="flex gap-2.5">
+            <div key={c.id} className="group flex gap-2.5">
               {agent ? (
                 <AgentSquare agent={agent} className="mt-px" />
               ) : (
@@ -624,10 +702,24 @@ function Comments({ taskId, comments, total, canWrite }: { taskId: number; comme
                 </span>
               )}
               <div className="min-w-0 flex-1">
-                <div className="text-fg-3">
-                  <span className="font-medium text-fg">{author}</span> · {timeAgo(c.created_at)}
+                <div className="flex items-center gap-1 text-fg-3">
+                  <span>
+                    <span className="font-medium text-fg">{author}</span> · {timeAgo(c.created_at)}
+                    {c.edited_at && (
+                      <span title={t("ticket.editedBy", { name: c.edited_by ?? "", when: formatDateTime(c.edited_at) })}> · {t("ticket.edited")}</span>
+                    )}
+                  </span>
+                  {mayEdit(c) && editing !== c.id && (
+                    <IconButton label={t("ticket.editComment")} onClick={() => setEditing(c.id)} className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100">
+                      <Pencil className="size-3.5" />
+                    </IconButton>
+                  )}
                 </div>
-                <Markdown>{c.body}</Markdown>
+                {editing === c.id ? (
+                  <CommentEditor taskId={taskId} comment={c} onSaved={saved} onCancel={() => setEditing(null)} />
+                ) : (
+                  <Markdown>{c.body}</Markdown>
+                )}
               </div>
             </div>
           );

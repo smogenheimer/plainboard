@@ -630,8 +630,13 @@ class Comment(Base):
     author_kind: Mapped[str] = mapped_column(String(10), default="user")  # user | agent | system
     author_name: Mapped[str | None] = mapped_column(String(100))  # which person, where a project has several
     author_agent_id: Mapped[int | None] = mapped_column(ForeignKey("agents.id", ondelete="SET NULL"))
+    # The person who wrote it (#35): they may edit it. Empty for agents, the system and comments from before.
+    author_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     body: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    # Its last edit (#35): when, and by whom (a person's name).
+    edited_at: Mapped[datetime | None] = mapped_column(DateTime)
+    edited_by: Mapped[str | None] = mapped_column(String(100))
 
 
 class Attachment(Base):

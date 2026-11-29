@@ -13,6 +13,7 @@ from ..schemas import (
     AttachmentOut,
     CommentCreate,
     CommentOut,
+    CommentUpdate,
     DecisionAnswer,
     DecisionOut,
     FlowFinding,
@@ -184,6 +185,15 @@ async def add_comment(task_id: int, body: CommentCreate, session: Session, runs:
     out = CommentOut.model_validate(comment)
     await runs.comment_added(session, task, comment)
     return out
+
+
+@router.patch("/tasks/{task_id}/comments/{comment_id}", response_model=CommentOut)
+async def edit_comment(task_id: int, comment_id: int, body: CommentUpdate, session: Session, who: Who) -> CommentOut:
+    """Its author, or an owner of the project, changes a comment's text (#35; board.may_edit_comment)."""
+    task = await board_service.get_task(session, task_id)
+    if who.user is None:
+        raise ServiceError("Only a person can edit a comment.", 403)
+    return CommentOut.model_validate(await board_service.edit_comment(session, task, comment_id, body.body, by=who.user))
 
 
 @router.post("/tasks/{task_id}/attachments", response_model=list[AttachmentOut], status_code=201)
