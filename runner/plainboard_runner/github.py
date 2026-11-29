@@ -63,8 +63,9 @@ async def pull_request(credentials: Credentials, repo: str, number: int) -> Pull
     """State and checks of a pull request. Not every token may read the checks' roll-up (seen with a
     fine-grained token, #50), and then the whole query fails: a green pull request was never merged, and
     not even a merge by hand was noticed. So it is read again without the roll-up, and the checks of
-    its head commit are asked as for a base branch (``commit_checks``, which needs less). A pull request
-    that is merged or closed needs no checks at all."""
+    its head commit are asked as for a base branch (``commit_checks``, which needs less), but all of them:
+    this answer decides whether the pull request is merged, so statuses that cannot be read make it unreadable
+    rather than green. A pull request that is merged or closed needs no checks at all."""
     env = git_env(credentials)
     view = ["gh", "pr", "view", str(number), "--repo", repo, "--json"]
     try:
@@ -73,7 +74,7 @@ async def pull_request(credentials: Credentials, repo: str, number: int) -> Pull
         state = parse_state(json.loads(await run_cmd([*view, BASIC_FIELDS], cwd=None, env=env, timeout=60)))
     if state.state != "open" or not state.head_sha:
         return state
-    checks = await commit_checks(credentials, repo, state.head_sha)
+    checks = await commit_checks(credentials, repo, state.head_sha, statuses_required=True)
     # A cancelled check counts as failed here, as in the roll-up: no result will come for this commit.
     state.checks = [c.model_copy(update={"state": "fail"}) if c.state == "cancelled" else c for c in checks]
     return state
@@ -148,11 +149,14 @@ async def merged_soon(credentials: Credentials, repo: str, number: int, tries: i
     return False
 
 
-async def commit_checks(credentials: Credentials, repo: str, sha: str) -> list[PullRequestCheck]:
+async def commit_checks(credentials: Credentials, repo: str, sha: str, *, statuses_required: bool = False) -> list[PullRequestCheck]:
     """The check runs of a commit (what a push to a branch started), the latest per name, and its statuses
     (what a service outside Actions reports: GitHub keeps them apart, a green check run says nothing about
     them). For a base branch that got its branches before the checks, and for a pull request whose roll-up
-    cannot be read. With a token that may not read check runs: the workflow runs of Actions for the commit."""
+    cannot be read. With a token that may not read check runs: the workflow runs of Actions for the commit.
+
+    Statuses that cannot be read are left out for a base branch (its commits have landed, the check runs are
+    what there is). ``statuses_required`` is for the answer something is merged on: then that is an error."""
     env = git_env(credentials)
     try:
         out = await run_cmd(
@@ -172,7 +176,9 @@ async def commit_checks(credentials: Credentials, repo: str, sha: str) -> list[P
     checks = {c.name: c for c in parse_check_runs([json.loads(line) for line in out.splitlines() if line.strip()])}
     try:
         out = await run_cmd(["gh", "api", f"repos/{repo}/commits/{sha}/status", "--jq", ".statuses[] | {context, state, target_url}"], cwd=None, env=env, timeout=60)
-    except WorkspaceError:
+    except WorkspaceError as refused:
+        if statuses_required:
+            raise WorkspaceError(f"the commit's statuses cannot be read (a fine-grained token needs \"Commit statuses: read\"): {str(refused)[-250:]}") from refused
         out = ""  # without "Commit statuses: read": the runs of Actions are what there is
     for item in (json.loads(line) for line in out.splitlines() if line.strip()):
         state = {"success": "pass", "pending": "pending"}.get(item.get("state") or "", "fail")

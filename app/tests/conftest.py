@@ -8,6 +8,7 @@ import re
 import os
 import shutil
 import tempfile
+import threading
 import time
 import weakref
 from collections.abc import AsyncIterator
@@ -152,6 +153,8 @@ class FakeRunner:
         self.closed: list[int] = []
         self.merge_error = ""
         self.pull_error = ""  # the git host does not let the pull requests be read
+        self.hold_reads: asyncio.Event | None = None  # a train's state is answered only once this is set ...
+        self.reading = threading.Event()  # ... and this says that someone waits for it
         # Newer versions of PlainBoard itself: what GitHub would say.
         self.upstream_state = None
         self.upstream_error = ""
@@ -275,7 +278,13 @@ class FakeRunner:
     async def job_status(self, ids: list[str]) -> dict[str, JobState]:
         if not self.reachable:
             raise RunnerError("Runner unreachable")
+        await self._held()
         return {i: self.jobs[i] for i in ids if i in self.jobs}
+
+    async def _held(self) -> None:
+        if self.hold_reads is not None:
+            self.reading.set()
+            await self.hold_reads.wait()
 
     async def job_ports(self, ids: list[str]) -> dict[str, list]:
         if not self.reachable:
@@ -375,6 +384,7 @@ class FakeRunner:
             raise RunnerError(self.pull_error)
         if (repo, number) not in self.pulls:
             raise RunnerError("no such pull request")
+        await self._held()
         return self.pulls[(repo, number)]
 
     async def merge_pull_request(self, credentials, repo: str, number: int, **options) -> CheckResult:

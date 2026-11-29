@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from plainboard_protocol import RepoSpec
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import Assignment, AssignmentStatus, Decision, DecisionStatus, Landing, LandingStatus, Repository, Task, Train, TrainStatus, utcnow
@@ -223,8 +223,11 @@ async def take_off(session: AsyncSession, train: Train, landing: Landing) -> str
         train.status = TrainStatus.BLOCKED
         await session.commit()
         return f"Its train's pull request #{train.number} still contains its commits, so PlainBoard does not merge it any more: merge it by hand if they may land, or close it."
-    for decision in await session.scalars(select(Decision).where(Decision.train_id == train.id, Decision.status == DecisionStatus.OPEN)):
-        await decision_service.withdraw(session, decision)  # an open review of it: the next train asks anew
+    # An open review of it: the next train asks anew. An older train's one request does not carry the train,
+    # the train points at it (as the watcher reads them, ``landing._reviews``).
+    asked = or_(Decision.train_id == train.id, Decision.id == train.review_decision_id)
+    for decision in list(await session.scalars(select(Decision).where(asked, Decision.status == DecisionStatus.OPEN))):
+        await decision_service.withdraw(session, decision)
     train.status, train.finished_at = TrainStatus.ABORTED, train.finished_at or utcnow()
     for member in await members(session, train):
         member.status, member.train_id = LandingStatus.WAITING, None

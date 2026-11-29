@@ -270,6 +270,7 @@ class RunManager:
         # agent -> what changes its waiting chat run (a message joining, one withdrawn): read and write back
         # the parts one after the other, so no message overwrites another. The app runs as one process.
         self._chat_locks: dict[int, asyncio.Lock] = {}
+        self._train_gates: dict[int, asyncio.Lock] = {}
         self._wake = asyncio.Event()
         self._limit_timer: asyncio.TimerHandle | None = None  # wakes the dispatcher when a used-up subscription is free again
         self._gather_timer: asyncio.TimerHandle | None = None  # ... when a manager's gathered wake-up may start (#32)
@@ -531,12 +532,15 @@ class RunManager:
                     log.exception("Could not report interrupted run %s", run.id)
             await self._adopt_orphans(s)
 
-    async def _give_back_updates(self, s: AsyncSession, run: Run) -> int:
+    async def _give_back_updates(self, s: AsyncSession, run: Run, member: bool = False) -> int:
         """A manager turn that took updates from the inbox but did not finish (a restart, a failure): they go
         back to its inbox, so that none is lost, a user's decision say (#185). Marked, so it checks what is
-        already done. Returns how many came back the first time (one back a second time wakes nobody)."""
+        already done. Returns how many came back the first time (one back a second time wakes nobody).
+
+        ``member``: also for a member's turn. Its updates are otherwise in its session; when that is lost and
+        the assignment goes on in a new one, the new one never saw them (a comment on its ticket, say)."""
         agent = await s.get(Agent, run.agent_id)
-        if agent is None or not agent.is_manager:
+        if agent is None or not (agent.is_manager or member):
             return 0
         meta = await s.scalar(select(Message.meta).where(Message.run_id == run.id, Message.role == "user", Message.kind == "text").order_by(Message.id).limit(1))
         updates = [u for u in (meta or {}).get("inbox") or [] if not u.startswith((prompts.RESTART_NOTE, prompts.LOST_NOTE))]
@@ -1010,6 +1014,12 @@ class RunManager:
         if agent and agent.enabled:
             # With the assignment's own effort, like its first turn: the agent's applies only without one.
             await self.enqueue(s, agent, RunTrigger.WAKE, "", assignment_id=held.id, task_id=held.task_id, effort=held.effort)
+
+    def train_gate(self, repository_id: int) -> asyncio.Lock:
+        """Held while the landing watcher looks at a repository's train and lands it, and while a branch is taken
+        off a train (``forget_branch``). The watcher asks the runner in between; without the gate a branch taken
+        off meanwhile would land with the members the watcher had read before."""
+        return self._train_gates.setdefault(repository_id, asyncio.Lock())
 
     async def ask(self, ctx: RunContext, caller: Agent, target: Agent, question: str) -> str:
         if caller.id == target.id:
@@ -2189,7 +2199,9 @@ class RunManager:
                     meta={"limit": True} if run.limited else {},
                 )
             bus.publish(run.project_id, "run.upserted", RunOut.model_validate(run))
-            if run.status == RunStatus.FAILED and await self._give_back_updates(s, run) and run.error != LOST:
+            # An assignment whose session is lost goes on in a new one (_after_run), which wakes the agent itself.
+            new_session = run.assignment_id is not None and _session_lost(run.error)
+            if run.status == RunStatus.FAILED and await self._give_back_updates(s, run, member=new_session) and run.error != LOST and not new_session:
                 if project := await s.get(Project, run.project_id):
                     await self._maybe_wake(s, project, run.agent_id)
             try:

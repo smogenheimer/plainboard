@@ -864,6 +864,26 @@ async def test_a_pull_request_is_read_without_the_roll_up_when_the_token_may_not
         await github.pull_request(Credentials(github_token="t"), "acme/api", 7)
 
 
+async def test_a_pull_request_whose_statuses_cannot_be_read_is_not_green(monkeypatch):
+    """Its check runs passed, but a status of a service outside Actions may be failing: what is merged on must
+    not leave that out. A base branch's checks still do (the commits have landed already)."""
+    from plainboard_runner import github
+
+    async def fake_run(args, cwd, env, timeout=600):
+        if args[1] == "pr":
+            if "statusCheckRollup" in args[-1]:
+                raise WorkspaceError("gh pr failed: GraphQL: Resource not accessible by personal access token")
+            return json.dumps({"state": "OPEN", "mergeable": "MERGEABLE", "headRefOid": "abc", "url": "u"})
+        if "/check-runs" in args[2]:
+            return '{"name": "ci", "status": "completed", "conclusion": "success", "html_url": "l1"}'
+        raise WorkspaceError("gh api failed: Resource not accessible by personal access token (HTTP 403)")
+
+    monkeypatch.setattr(github, "run_cmd", fake_run)
+    with pytest.raises(WorkspaceError, match="statuses cannot be read"):
+        await github.pull_request(Credentials(github_token="t"), "acme/api", 7)
+    assert [(c.name, c.state) for c in await github.commit_checks(Credentials(github_token="t"), "acme/api", "abc")] == [("ci", "pass")]
+
+
 async def test_merge_tries_the_methods_a_repository_allows(monkeypatch):
     from plainboard_runner import github
 

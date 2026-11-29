@@ -4,6 +4,7 @@ measured; pull requests watched and merged without any agent's turn."""
 import asyncio
 import gzip
 import json
+import time
 from datetime import timedelta
 
 import pytest
@@ -103,7 +104,8 @@ def test_the_manager_is_asked_to_split_a_ticket_that_keeps_getting_assignments(c
 
 def test_an_assignment_stays_open_while_its_job_runs_and_reports_once(client, project):
     pid = project["id"]
-    make_member(client, pid)
+    member = make_member(client, pid)
+    assert client.patch(f"/api/agents/{member['id']}", json={"effort": "low"}).status_code == 200  # the agent's own: not the assignment's
     manager = manager_of(client, pid)
     chat(client, manager["id"], delegate("dev", "Fix it", "TOOL start_job " + json.dumps({"command": "make test"}), effort="high"))
     wait_for(lambda: idle(client, pid) and runner(client).job_specs)
@@ -699,6 +701,53 @@ def test_a_branch_taken_off_a_train_with_a_check_command_ends_that_train(client,
     assert sorted(fake.train_results[-1].merged) == ["feat-b"] and len(fake.train_results) == 2
     finish_check(client, fake)
     assert [spec.delete_branches for spec in fake.land_specs] == [{"feat-b": "sha-feat-b"}]
+
+
+@pytest.mark.parametrize("github", [True, False])
+def test_a_branch_is_not_taken_off_a_train_while_the_watcher_lands_it(client, project, github):
+    """The watcher had read the train and its branches and was asking the runner for the check's result when the
+    manager took a branch off: the train then landed with the branches read before, the one taken off among them,
+    which stayed closed on the list. Now one waits for the other, and the tool sees what the watcher did."""
+    import asyncio
+
+    from plainboard.models import utcnow
+
+    pid = project["id"]
+    manager = agents_by_slug(client, pid)["manager"]
+    fake = team_with_branches(client, pid, ["feat-a", "feat-b"], **({"url": "https://github.com/acme/api.git", "check_command": ""} if github else {}))
+    land_tick(client)
+    # Not readable for long, so its branches may be taken off; then readable again, and green.
+    if github:
+        fake.pull_error = "gh pr failed: GraphQL: Resource not accessible by personal access token"
+    else:
+        fake.reachable = False
+    land_tick_at(client, utcnow() + timedelta(minutes=11))
+    fake.pull_error, fake.reachable = "", True
+    wait_for(lambda: idle(client, pid) and "cannot be read" in last_update(fake))
+    if github:
+        number = fake.train_results[-1].number
+        fake.pulls[("acme/api", number)] = fake.pulls[("acme/api", number)].model_copy(update={"checks": [PullRequestCheck(name="ci / test", state="pass")]})
+    else:
+        fake.jobs[fake.check_specs[-1].id] = JobState(running=False, exit_code=0, log_path="/jobs/check.log", tail="all passed")
+
+    # The watcher is in the middle of it: it has read the train and waits for the runner's answer.
+    fake.hold_reads = asyncio.Event()
+    watching = client.portal.start_task_soon(client.app_ref.state.landing.tick)
+    assert fake.reading.wait(10)
+    before = len(tool_results(client, manager["id"]))
+    chat(client, manager["id"], "TOOL forget_branch " + json.dumps({"repository": "api", "branch": "feat-a"}))
+    time.sleep(0.5)
+    assert len(tool_results(client, manager["id"])) == before  # the tool waits for the watcher
+    held, fake.hold_reads = fake.hold_reads, None
+    client.portal.call(held.set)
+    watching.result(30)
+    wait_for(lambda: idle(client, pid) and len(tool_results(client, manager["id"])) > before)
+
+    # The train landed whole, and the tool says so instead of closing a branch that is on the base branch.
+    assert "feat-a has landed" in tool_results(client, manager["id"])[-1]
+    landed = fake.merged[-1][2]["delete_branches"] if github else fake.land_specs[-1].delete_branches
+    assert sorted(landed) == ["feat-a", "feat-b"]
+    assert sorted((b["branch"], b["status"]) for b in client.get(f"/api/projects/{pid}/flow").json()["branches"]) == [("feat-a", "merged"), ("feat-b", "merged")]
 
 
 def test_on_github_failed_checks_of_a_single_branch_go_back_with_their_names(client, project):

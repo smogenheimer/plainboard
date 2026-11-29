@@ -232,19 +232,28 @@ async def return_branch(ctx: ToolContext, args: ReturnBranchArgs) -> str:
 async def forget_branch(ctx: ToolContext, args: MergeWhenGreenArgs) -> str:
     repo = await _repository(ctx, args.repository)
     branch = args.branch.strip().removeprefix("origin/")
-    landing = await landing_service.find(ctx.session, repo.id, branch)
-    if landing is None or landing.status in (LandingStatus.MERGED, LandingStatus.CLOSED):
-        raise ToolError(f"{branch} is not on PlainBoard's list.")
-    train = await ctx.session.get(Train, landing.train_id) if landing.status == LandingStatus.TRAIN and landing.train_id else None
-    if landing.status == LandingStatus.TRAIN and not (train is not None and landing_service.stuck(train)):
-        raise ToolError(f"{branch} is being checked right now: wait for the result.")
-    was = "on a train that does not go on" if train is not None else str(landing.status)
-    note = ""
-    if train is not None:
-        note = " " + await landing_service.take_off(ctx.session, train, landing)  # the train must not land as it is
-    else:
-        landing.status, landing.train_id, landing.group_no = LandingStatus.CLOSED, None, None
-        await ctx.session.commit()
+    # Behind the repository's gate: the watcher is not looking at its train or landing it right now. What it
+    # did until here (the train landed after all, say) is read anew.
+    async with ctx.runs.train_gate(repo.id):
+        landing = await landing_service.find(ctx.session, repo.id, branch)
+        if landing is not None:
+            await ctx.session.refresh(landing)
+        if landing is not None and landing.status == LandingStatus.MERGED:
+            raise ToolError(f"{branch} has landed: it is not on PlainBoard's list any more.")
+        if landing is None or landing.status == LandingStatus.CLOSED:
+            raise ToolError(f"{branch} is not on PlainBoard's list.")
+        train = await ctx.session.get(Train, landing.train_id) if landing.status == LandingStatus.TRAIN and landing.train_id else None
+        if train is not None:
+            await ctx.session.refresh(train)
+        if landing.status == LandingStatus.TRAIN and not (train is not None and landing_service.stuck(train)):
+            raise ToolError(f"{branch} is being checked right now: wait for the result.")
+        was = "on a train that does not go on" if train is not None else str(landing.status)
+        note = ""
+        if train is not None:
+            note = " " + await landing_service.take_off(ctx.session, train, landing)  # the train must not land as it is
+        else:
+            landing.status, landing.train_id, landing.group_no = LandingStatus.CLOSED, None, None
+            await ctx.session.commit()
     timing_service.forget_cache()
     await flow_log.record(ctx.session, ctx.project.id, "landing.forgotten", landing_id=landing.id, agent_id=ctx.agent.id, branch=branch, was=was)
     return f"Branch {branch} is off the list (it was {was}). PlainBoard does nothing more with it; the branch itself is untouched.{note}"
