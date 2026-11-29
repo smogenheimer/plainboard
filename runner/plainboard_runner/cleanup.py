@@ -97,7 +97,10 @@ def busy_folders(proc: Path = Path("/proc")) -> set[str]:
 
 
 def _is_repo(path: Path) -> bool:
-    return (path / ".git").exists()
+    try:
+        return (path / ".git").exists()
+    except OSError:  # a folder that may not be looked into (another user's, mode 700): not one to clean up
+        return False
 
 
 def repos(folder: Path, depth: int = SEARCH_DEPTH) -> list[Path]:
@@ -688,9 +691,11 @@ def assess(folder: Path, top: Path | None = None, depth: int = SEARCH_DEPTH, *, 
     name = folder.relative_to(top).as_posix() if folder != top else folder.name
     if _is_repo(folder):
         return _clone_state(folder, name, cwds)
-    if (folder / "CACHEDIR.TAG").exists() or (folder.name in MARKERS and _marked(folder)):
-        return "safe", ""
+    # A folder that may not be looked into (another user's, mode 700) is not known to be safe. Asking for a
+    # file in it raises as well as listing it, and that took the whole list of candidates with it.
     try:
+        if (folder / "CACHEDIR.TAG").exists() or (folder.name in MARKERS and _marked(folder)):
+            return "safe", ""
         entries = sorted(folder.iterdir())
     except OSError as exc:
         return "unsure", str(exc)

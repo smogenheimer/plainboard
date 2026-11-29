@@ -464,3 +464,22 @@ def test_a_slow_measurement_answers_in_time_with_earlier_sizes_and_goes_on(monke
     release.set()
     cleanup._work["sizes"].join(5)
     assert cleanup._measure([a, b], wait=0.2) == {str(a): (2, 0.0), str(b): (2, 0.0)}
+
+
+def test_a_folder_that_may_not_be_looked_into_is_unsure_not_an_error(tmp_path, monkeypatch):
+    """Seen in production: a folder of another user (mode 700) below a workspace. Asking for its ``.git`` raised
+    PermissionError, and the whole list of candidates answered with an error instead."""
+    locked = tmp_path / "scratch" / "locked"
+    locked.mkdir(parents=True)
+    (tmp_path / "scratch" / "open").mkdir()
+    stat = Path.stat
+
+    def refused(self, *args, **kwargs):  # the tests run as root, which may read everything
+        if locked in self.parents:
+            raise PermissionError(13, "Permission denied", str(self))
+        return stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", refused)
+    assert not cleanup._is_repo(locked)
+    state, why = cleanup.assess(tmp_path / "scratch")
+    assert state == "unsure" and "Permission denied" in why
