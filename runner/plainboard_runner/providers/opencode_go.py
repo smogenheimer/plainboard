@@ -93,6 +93,7 @@ STARTUP_TIMEOUT = 120
 PROMPT_INACTIVITY_TIMEOUT = 15 * 60
 NOTICE_GRACE_SECONDS = 60
 NOTICE_CHECK_SECONDS = 2
+MAX_TURNS_CANCEL_SECONDS = 30  # how long OpenCode gets to acknowledge a max_turns session/cancel
 MODELS_TTL_SECONDS = 3600
 PLAN_KEEP_SECONDS = 3600
 HTTP_TIMEOUT = 15
@@ -1463,6 +1464,7 @@ class TurnRunner:
         self._turns_used = 0
         self._tool_wave_done = False
         self._max_turns_hit = False
+        self._max_turns_deadline: float | None = None
 
     def _budget_exhausted(self) -> bool:
         return self.spec.max_turns is not None and self._turns_used >= self.spec.max_turns
@@ -1471,6 +1473,7 @@ class TurnRunner:
         if self._max_turns_hit:
             return
         self._max_turns_hit = True
+        self._max_turns_deadline = time.monotonic() + MAX_TURNS_CANCEL_SECONDS
         with contextlib.suppress(Exception):
             await self.server.notify("session/cancel", {"sessionId": self.mapper.session_id})
 
@@ -1522,6 +1525,8 @@ class TurnRunner:
         Every tool completion is dispatched here, whether it arrives in the live loop or in the
         post-prompt drain, so both paths enforce ``max_turns`` the same way.
         """
+        if method == "session/update" and payload.get("sessionId") not in (None, self.mapper.session_id):
+            return  # another session's update must not charge this run's turn budget
         upd = payload.get("update") if method == "session/update" and isinstance(payload, dict) else None
         upd_kind = upd.get("sessionUpdate") if isinstance(upd, dict) else None
         if self._tool_wave_done and upd_kind in ("agent_message_chunk", "agent_thought_chunk", "tool_call"):
@@ -1549,11 +1554,18 @@ class TurnRunner:
         next_task: asyncio.Task[dict[str, Any] | None] | None = None
         try:
             while not prompt_fut.done():
+                if self._max_turns_deadline is not None and time.monotonic() >= self._max_turns_deadline:
+                    # The cancel was ignored and the prompt would wait forever, even with a tool open.
+                    prompt_fut.cancel()
+                    raise OpenCodeError(f"OpenCode did not stop after reaching the maximum turns ({self.spec.max_turns}).")
                 if next_task is None:
                     next_task = asyncio.create_task(self.server.next())
+                wait_seconds = NOTICE_CHECK_SECONDS
+                if self._max_turns_deadline is not None:
+                    wait_seconds = max(0.0, min(wait_seconds, self._max_turns_deadline - time.monotonic()))
                 done, _ = await asyncio.wait(
                     {prompt_fut, next_task},
-                    timeout=NOTICE_CHECK_SECONDS,
+                    timeout=wait_seconds,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if next_task in done:
@@ -1640,7 +1652,8 @@ class TurnRunner:
                                 )
                             ]
                         )
-                yield self.mapper.result(is_error=True, error=failure.message)
+                res = self.mapper.result(is_error=True, error=failure.message)
+                yield res.model_copy(update={"num_turns": max(res.num_turns, self._turns_used)})
                 return
 
             self.mapper.add_prompt_usage(resp.get("usage"))

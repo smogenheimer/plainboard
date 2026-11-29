@@ -750,6 +750,59 @@ async def test_max_turns_stops_run_at_budget(monkeypatch):
     assert notice_events[-1].type == "result" and not notice_events[-1].is_error and notice_events[-1].text == "Done."
     notices.drain("oc1")
 
+    # 6. Another session's update neither clears the wave flag nor charges a turn.
+    cross_srv = FakeAcpServer(
+        script=[
+            update("tool_call", toolCallId="c1", name="shell", kind="execute", status="in_progress", rawInput={"command": "ls"}),
+            update("tool_call_update", toolCallId="c1", status="completed"),
+            {"method": "session/update", "params": {"sessionId": "s2", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Other session."}}}},
+            "finish_prompt",
+        ],
+        prompt_results=[{"stopReason": "end_turn"}],
+    )
+    cross_events = [e async for e in TurnRunner(cross_srv, EventMapper("s1"), spec(max_turns=2), "Go").run()]
+    assert cross_events[-1].type == "result" and not cross_events[-1].is_error
+    assert cross_events[-1].num_turns == 1  # the s2 chunk must not count as an s1 continuation
+
+    # 7. When OpenCode ignores the budget cancel, the wait ends at the bound instead of hanging.
+    class IgnoredCancelServer(FakeAcpServer):
+        async def notify(self, method: str, params=None) -> None:
+            self.notifications.append((method, params or {}))  # never finishes the active prompt
+
+        async def next(self, timeout=None):
+            if not self.script:
+                await asyncio.sleep(10)
+                return None
+            return await super().next(timeout)
+
+    monkeypatch.setattr(opencode_go, "MAX_TURNS_CANCEL_SECONDS", 0.05)
+    hung_srv = IgnoredCancelServer(
+        script=[
+            update("tool_call", toolCallId="c1", name="shell", kind="execute", status="in_progress", rawInput={"command": "ls"}),
+            update("tool_call_update", toolCallId="c1", status="completed"),
+        ],
+        prompt_results=[],
+    )
+    hung_events = [e async for e in TurnRunner(hung_srv, EventMapper("s1"), spec(max_turns=1), "Go").run()]
+    assert any(m == "session/cancel" for m, _ in hung_srv.notifications)
+    assert hung_events[-1].type == "result" and hung_events[-1].is_error
+    assert "did not stop" in (hung_events[-1].error or "") and hung_events[-1].num_turns == 1
+
+    # 8. A failed follow-up prompt reports the same turn count as a successful one.
+    notices.push("oc1", "Try again")
+    fail_srv = FakeAcpServer(
+        script=[
+            update("agent_message_chunk", content={"type": "text", "text": "First."}),
+            "finish_prompt",
+        ],
+        prompt_results=[{"stopReason": "end_turn", "usage": {"inputTokens": 5}}, OpenCodeError("provider exploded")],
+    )
+    fail_events = [e async for e in TurnRunner(fail_srv, EventMapper("s1"), spec(max_turns=2), "Hi").run()]
+    assert prompts(fail_srv) == ["Hi", "Try again"]
+    assert fail_events[-1].type == "result" and fail_events[-1].is_error
+    assert "provider exploded" in (fail_events[-1].error or "") and fail_events[-1].num_turns == 2
+    notices.drain("oc1")
+
 
 async def test_end_to_end_fake_acp_subprocess_run_resume_complete_and_check(tmp_path, monkeypatch):
     """Spawn a real Python subprocess implementing OpenCode's ACP protocol over stdio to verify
