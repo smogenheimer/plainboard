@@ -6,6 +6,8 @@ Revises: 0080
 import sqlalchemy as sa
 from alembic import op
 
+from plainboard.migrations.constraints import drop_foreign_keys
+
 revision = "0081"
 down_revision = "0080"
 branch_labels = None
@@ -55,7 +57,7 @@ def downgrade() -> None:
     op.drop_table("idea_changes")
     op.drop_table("idea_versions")
     with op.batch_alter_table("ideas") as batch:
-        batch.drop_constraint("fk_ideas_merged_into_id_ideas", type_="foreignkey")
+        drop_foreign_keys(batch, "ideas", "merged_into_id")
         for name in ("question_at", "question_answer", "question_status", "question_options", "question", "merged_into_id", "topic_manual"):
             batch.drop_column(name)
     with op.batch_alter_table("idea_topics") as batch:

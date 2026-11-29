@@ -6,6 +6,8 @@ Revises: 0056
 Every project stays on the built-in runner (runner_id NULL).
 """
 from alembic import op
+
+from plainboard.migrations.constraints import drop_foreign_keys
 import sqlalchemy as sa
 
 revision = "0057"
@@ -33,6 +35,6 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     with op.batch_alter_table("projects") as batch:
-        batch.drop_constraint("fk_projects_runner_id", type_="foreignkey")
+        drop_foreign_keys(batch, "projects", "runner_id")
         batch.drop_column("runner_id")
     op.drop_table("runners")

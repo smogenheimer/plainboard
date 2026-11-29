@@ -4,6 +4,8 @@ Revision ID: 0059
 Revises: 0058
 """
 from alembic import op
+
+from plainboard.migrations.constraints import drop_foreign_keys
 import sqlalchemy as sa
 
 revision = "0059"
@@ -27,7 +29,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     with op.batch_alter_table("projects") as batch:
-        batch.drop_constraint("fk_projects_owner_id", type_="foreignkey")
+        drop_foreign_keys(batch, "projects", "owner_id")
         batch.drop_column("owner_id")
     with op.batch_alter_table("users") as batch:
         for column in ("max_parallel", "runner_ids", "account_ids", "max_projects"):

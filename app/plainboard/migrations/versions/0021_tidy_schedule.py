@@ -21,7 +21,7 @@ def upgrade() -> None:
     now = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
     # Next full 4-hour mark (UTC); the scheduler computes the following ones from the cron expression.
     first = now.replace(minute=0, second=0) + timedelta(hours=4 - now.hour % 4)
-    managers = db.execute(sa.text("SELECT id, project_id FROM agents WHERE is_manager = 1")).fetchall()
+    managers = db.execute(sa.text("SELECT id, project_id FROM agents WHERE is_manager = :yes"), {"yes": True}).fetchall()
     for agent_id, project_id in managers:
         exists = db.execute(sa.text("SELECT 1 FROM schedules WHERE project_id = :p AND name = :n"), {"p": project_id, "n": TIDY_NAME}).first()
         if exists:
@@ -29,9 +29,9 @@ def upgrade() -> None:
         db.execute(
             sa.text(
                 "INSERT INTO schedules (project_id, agent_id, name, prompt, kind, cron, timezone, enabled, next_run_at, created_at, updated_at) "
-                "VALUES (:p, :a, :n, :prompt, 'cron', :cron, 'UTC', 1, :next, :now, :now)"
+                "VALUES (:p, :a, :n, :prompt, 'cron', :cron, 'UTC', :yes, :next, :now, :now)"
             ),
-            {"p": project_id, "a": agent_id, "n": TIDY_NAME, "prompt": TIDY_PROMPT, "cron": TIDY_CRON, "next": first, "now": now},
+            {"p": project_id, "a": agent_id, "n": TIDY_NAME, "prompt": TIDY_PROMPT, "cron": TIDY_CRON, "yes": True, "next": first, "now": now},
         )
 
 
