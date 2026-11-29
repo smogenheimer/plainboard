@@ -108,7 +108,9 @@ def _unknown(path: Path) -> str:
     folder, a link to nowhere readable, a read error); "" when it can. Such a folder may hold work that is
     nowhere else, so nothing may call it safe to delete."""
     try:
-        (path / ".git").exists()
+        (path / ".git").stat()  # not exists(): from Python 3.14 on it answers no for every error
+    except (FileNotFoundError, NotADirectoryError):
+        return ""  # there is none
     except OSError as exc:
         return str(exc)
     return ""
