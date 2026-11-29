@@ -21,8 +21,12 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # A new PostgreSQL database gets its tables from the models and is stamped at the head, so there the key
+    # has PostgreSQL's own name (comments_author_user_id_fkey): drop it by its column, whatever it is called.
+    names = [fk["name"] for fk in sa.inspect(op.get_bind()).get_foreign_keys("comments") if fk["constrained_columns"] == ["author_user_id"] and fk["name"]]
     with op.batch_alter_table("comments") as batch:
-        batch.drop_constraint("fk_comments_author_user_id_users", type_="foreignkey")
+        for name in names:
+            batch.drop_constraint(name, type_="foreignkey")
         batch.drop_column("edited_by")
         batch.drop_column("edited_at")
         batch.drop_column("author_user_id")
