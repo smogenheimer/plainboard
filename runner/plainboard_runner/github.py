@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Any
 
 import httpx
-from plainboard_protocol import CheckResult, Credentials, JobTiming, PullRequestCheck, PullRequestState, UpstreamState
+from plainboard_protocol import CheckResult, Credentials, JobTiming, PullRequestCheck, PullRequestComment, PullRequestReview, PullRequestState, UpstreamState
 
 from .workspace import WorkspaceError, git_env, run_cmd
 
@@ -55,12 +55,24 @@ def parse_state(data: dict[str, Any]) -> PullRequestState:
         url=data.get("url") or "",
         title=data.get("title") or "",
         checks=list(checks.values()),
+        reviews=[
+            PullRequestReview(login=(r.get("author") or {}).get("login") or "", state=(r.get("state") or "").upper(), commit=(r.get("commit") or {}).get("oid") or "", body=r.get("body") or "")
+            for r in data.get("reviews") or []
+        ],
     )
 
 
-async def pull_request(credentials: Credentials, repo: str, number: int) -> PullRequestState:
-    out = await run_cmd(["gh", "pr", "view", str(number), "--repo", repo, "--json", FIELDS], cwd=None, env=git_env(credentials), timeout=60)
+async def pull_request(credentials: Credentials, repo: str, number: int, reviews: bool = False) -> PullRequestState:
+    fields = FIELDS + (",reviews" if reviews else "")  # reviews only where a repository waits for approvers (#28)
+    out = await run_cmd(["gh", "pr", "view", str(number), "--repo", repo, "--json", fields], cwd=None, env=git_env(credentials), timeout=60)
     return parse_state(json.loads(out))
+
+
+async def review_comments(credentials: Credentials, repo: str, number: int) -> list[PullRequestComment]:
+    """The inline review comments of a pull request, oldest first."""
+    jq = ".[] | {login: .user.login, path: .path, line: (.line // .original_line), commit: .commit_id, body: .body} | tojson"
+    out = await run_cmd(["gh", "api", "--paginate", f"repos/{repo}/pulls/{number}/comments?per_page=100", "--jq", jq], cwd=None, env=git_env(credentials), timeout=90)
+    return [PullRequestComment.model_validate_json(line) for line in out.splitlines() if line.strip()]
 
 
 async def open_pull_request(credentials: Credentials, repo: str, base: str, head: str, title: str, body: str) -> tuple[int, str]:

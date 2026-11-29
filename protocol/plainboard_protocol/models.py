@@ -443,6 +443,26 @@ class PullRequestRef(BaseModel):
     credentials: Credentials
     repo: str = Field(pattern=r"^[\w.-]+/[\w.-]+$")  # owner/name
     number: int = Field(ge=1)
+    reviews: bool = False  # also its reviews (PullRequestState.reviews): for a repository that waits for approvers (#28)
+
+
+class PullRequestReview(BaseModel):
+    """A submitted review of a pull request: who, what (APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED) and on which commit."""
+
+    login: str
+    state: str
+    commit: str = ""
+    body: str = ""
+
+
+class PullRequestComment(BaseModel):
+    """An inline review comment of a pull request."""
+
+    login: str
+    path: str = ""
+    line: int | None = None
+    commit: str = ""
+    body: str = ""
 
 
 class PullRequestCheck(BaseModel):
@@ -460,6 +480,7 @@ class PullRequestState(BaseModel):
     url: str = ""
     title: str = ""
     checks: list[PullRequestCheck] = Field(default_factory=list)
+    reviews: list[PullRequestReview] = Field(default_factory=list)  # only when asked for (PullRequestRef.reviews), oldest first
 
 
 class RerunRef(BaseModel):

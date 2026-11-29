@@ -1,9 +1,9 @@
 import clsx from "clsx";
-import { ArrowRight, ChevronRight, Radio } from "lucide-react";
+import { ArrowRight, ArrowUpRight, ChevronRight, Radio } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { useFlowHistory } from "../../api/queries";
-import type { FlowHistoryItem } from "../../api/types";
+import { useFlowHistory, useLandAnyway } from "../../api/queries";
+import type { FlowHistoryItem, FlowTrain } from "../../api/types";
 import { Badge, Button, EmptyState, PageHead, Segmented, Spinner } from "../../components/ui";
 import { formatDateTime } from "../../lib/format";
 import { useSince } from "../../lib/time";
@@ -49,6 +49,28 @@ function Stages({ m }: { m: FlowModel }) {
           {i < items.length - 1 && <ArrowRight className="size-3.5 text-fg-3" />}
         </div>
       ))}
+    </div>
+  );
+}
+
+/** A train that passed its checks and waits for its required approvers on GitHub (#28); its project's owner can let it land without them. */
+function ApprovalWait({ train }: { train: FlowTrain }) {
+  const { t } = useTranslation();
+  const { project, isOwner } = useShell();
+  const land = useLandAnyway(project.id);
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1" data-part="flow-approval">
+      <span className="text-fg-2">{t("flow.approvalWaits", { who: (train.approval_waits ?? []).join(", ") })}</span>
+      {train.url && (
+        <a href={train.url} target="_blank" rel="noreferrer" className="inline-flex items-center underline">
+          {t("flow.approvalOpen")} <ArrowUpRight className="size-3" />
+        </a>
+      )}
+      {isOwner && (
+        <Button size="sm" onClick={() => land.mutate(train.id)} disabled={land.isPending}>
+          {t("flow.landAnyway")}
+        </Button>
+      )}
     </div>
   );
 }
@@ -192,6 +214,7 @@ export function FlowView() {
                           </div>
                         </>
                       )}
+                      {!!train.approval_waits?.length && <ApprovalWait train={train} />}
                       {train.repaired_group && <p className="mt-1 text-fg-3">{t("flow.repairedGroup")}</p>}
                       <div className="mt-2 space-y-1.5">
                         {train.branches.map((name) => (

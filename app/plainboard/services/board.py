@@ -478,6 +478,8 @@ async def in_flight(session: AsyncSession, project_id: int, now: datetime | None
             state = "did not pass the checks, it is being repaired"
         elif landing.status == LandingStatus.TRAIN and train and train.status == TrainStatus.BLOCKED:
             state = f"passed its checks, waits for pull request #{train.number} to be merged by hand"
+        elif landing.status == LandingStatus.TRAIN and train and train.approval_waits:
+            state = f"passed its checks, waits for approval from {', '.join(train.approval_waits)} on pull request #{train.number} ({age(train.finished_at or now)})"
         elif landing.status == LandingStatus.TRAIN and train:
             state = f"being checked with {train.size - 1} other branch{'es' if train.size != 2 else ''} ({age(train.created_at)})" if train.size > 1 else f"being checked ({age(train.created_at)})"
         else:
@@ -565,7 +567,7 @@ async def list_tasks(
 
 
 LANDING_PHASE = {LandingStatus.WAITING: "waiting", LandingStatus.TRAIN: "checking", LandingStatus.BACK: "repairing"}
-LANDING_ORDER = ["waiting", "checking", "repairing", "held"]  # the one shown when a ticket has several branches: the furthest from done
+LANDING_ORDER = ["waiting", "checking", "approval", "repairing", "held"]  # the one shown when a ticket has several branches: the furthest from done
 
 
 async def carried(session: AsyncSession, task_ids: list[int] | None = None, project_id: int | None = None) -> list[tuple[int, str, str]]:
@@ -673,6 +675,11 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
     for task_id, status, hold in (*own, *await carried(session, ids)):  # a branch a repair branch carries shows that one's way
         phase = "held" if hold in ("message", "manager") else LANDING_PHASE[status]
         landing[task_id] = max(landing.get(task_id, "waiting"), phase, key=LANDING_ORDER.index)
+    if landing:  # passed its checks, waits for required approvers on GitHub (#28)
+        on_trains = select(Landing.task_id, Train.approval_waits).join(Train, Train.id == Landing.train_id)
+        for task_id, waits in (await session.execute(on_trains.where(Landing.task_id.in_(list(landing)), Landing.status == LandingStatus.TRAIN, Train.status == TrainStatus.CHECKING))).all():
+            if waits and landing.get(task_id) == "checking":
+                landing[task_id] = "approval"
     actions = await open_actions(session, ids)
     pauses = await _pauses(session, {t.project_id for t in tasks})
     times = await ticket_times(session, ids, OPEN_ASSIGNMENT_STATUSES)
@@ -741,6 +748,8 @@ def waiting_on(task: TaskOut, pause: str | None) -> tuple[str | None, str]:
         return "paused", pause
     if task.landing == "checking":
         return "check", ""
+    if task.landing == "approval":
+        return "landing", "approval"
     if task.landing:
         return "landing", task.landing
     return None, ""

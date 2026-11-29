@@ -199,6 +199,8 @@
     "repoCheckHint": "Decides whether work may stay: your test suite or CI script. Runs once for all finished branches together, with any git host. Empty: on GitHub, the checks of a pull request decide.",
     "repoLandFirst": "At once, checked afterwards",
     "repoReviewGate": "Review before it lands",
+    "repoApprovers": "Required approvers",
+    "repoApproversHint": "GitHub logins, e.g. coderabbitai[bot] or a colleague. A train that passed its checks waits until each of them has approved its pull request (a newer commit needs a new approval), then lands. Changes requested or comments without approval go back to the authors as one repair. Only for a repository on GitHub with a token. Empty: no wait.",
     "repoReviewGateHint": "A train that passed its checks waits for you: you get a review request with its branches, tickets and pictures (also in Telegram). Land it, or send it back with a note to its authors. Off: it lands as soon as it passed.",
     "repoLandFirstHint": "A finished branch is merged at once, after the quick check. The full check runs on the base branch afterwards, once for everything that arrived; if it fails, an agent repairs it, and until then (at most 45 minutes) only that repair is merged. Much faster where checks take long or often fail, but the base branch can be broken for a while: right for a development branch, not for one you release from.",
     "repoQuickCheckHint": "Runs the moment an agent hands over a branch: formatting, lint, whatever takes a minute or two. A failure goes straight back to that agent instead of costing everyone a full check. Empty: none.",
@@ -356,12 +358,14 @@
     "landingShort": {
       "waiting": "waits for check run",
       "checking": "check run",
+      "approval": "waits for approval",
       "repairing": "repairing",
       "held": "held"
     },
     "landing": {
       "waiting": "Finished: the branch waits to land",
       "checking": "Finished: the branch is being checked before it lands",
+      "approval": "Finished: the branch passed its checks and waits for the required reviewers' approval on GitHub",
       "repairing": "Finished: the branch is being repaired before it lands",
       "held": "Finished, but the branch is held: it does not land until its author hands it over again or the manager releases it"
     },
@@ -1894,6 +1898,9 @@
     "branches_other": "{{count}} branches",
     "blocked": "Checks passed, but it could not be merged",
     "repairedGroup": "Repaired branches, checked again together",
+    "approvalWaits": "Checks passed, waits for approval from {{who}}",
+    "approvalOpen": "Pull request",
+    "landAnyway": "Land anyway",
     "landFirstIdle": "Lands first, the base branch is checked afterwards",
     "noTrain": "No train is running",
     "noneLanded": "Nothing landed yet",

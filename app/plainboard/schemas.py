@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from plainboard_protocol import LimitWindow
-from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_validator, model_validator
 
 from .models import ProjectRole
 
@@ -149,6 +149,7 @@ class RepositoryCreate(BaseModel):
     quick_check_command: str = Field(default="", max_length=2000)  # run on a branch when it is handed over
     land_first: bool = False  # merge finished branches at once, check the base branch afterwards
     review_gate: bool = False  # a green train waits for the user's review before it lands (#31)
+    required_approvers: list[str] = Field(default_factory=list, max_length=10)  # GitHub logins whose approval a green train waits for (#28)
     release_branch: str = Field(default="", max_length=200, pattern=r"^[^\s~^:?*\[\\]*$")  # promoted to on request (#129); empty: none
     tidy_branches: bool = True  # remove branches whose content is all on the base branch (orchestration/tidy.py)
     check_target_seconds: int = Field(default=0, ge=0, le=7 * 86400)  # how long a check run should take; 0: no target
@@ -168,6 +169,7 @@ class RepositoryUpdate(BaseModel):
     quick_check_command: str | None = Field(default=None, max_length=2000)
     land_first: bool | None = None
     review_gate: bool | None = None
+    required_approvers: list[str] | None = Field(default=None, max_length=10)  # []: off
     release_branch: str | None = Field(default=None, max_length=200, pattern=r"^[^\s~^:?*\[\\]*$")  # "": no promotion step
     tidy_branches: bool | None = None
     check_target_seconds: int | None = Field(default=None, ge=0, le=7 * 86400)  # 0: no target
@@ -508,6 +510,13 @@ class RepositoryOut(ORM):
     quick_check_command: str = ""
     land_first: bool = False
     review_gate: bool = False
+    required_approvers: list[str] = Field(default_factory=list)
+
+    @field_validator("required_approvers", mode="before")
+    @classmethod
+    def _none_is_empty(cls, value: list[str] | None) -> list[str]:
+        return value or []
+
     release_branch: str = ""
     tidy_branches: bool = True
     check_target_seconds: int = 0
@@ -826,7 +835,7 @@ class TaskOut(ORM):
     open_kinds: list[str] = Field(default_factory=list)  # kinds of its open requests (decision, review, action), each once
     announced_requests: int = 0  # said ahead of time, not the user's turn yet (#18)
     # Work is finished and only waits to land (no open assignment): its branch waits for a train, is checked, or is repaired.
-    landing: Literal["waiting", "checking", "repairing", "held"] | None = None
+    landing: Literal["waiting", "checking", "approval", "repairing", "held"] | None = None
     # Who it waits on (#19, board.waiting_on): with the pause (paused_everything, project_paused, limit_paused) or the landing phase.
     waiting_on: Literal["you", "agent", "check", "landing", "paused"] | None = None
     waiting_reason: str = ""
@@ -1593,6 +1602,8 @@ class FlowTrain(BaseModel):
     repaired_group: bool = False  # branches that failed together, checked again as a group
     escalated: bool = False
     branches: list[str] = Field(default_factory=list)
+    url: str = ""  # its pull request, if it has one
+    approval_waits: list[str] = Field(default_factory=list)  # passed, waits for these approvers on GitHub (#28)
 
 
 class PromotionTicket(BaseModel):

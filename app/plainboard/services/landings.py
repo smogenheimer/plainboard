@@ -341,3 +341,17 @@ async def busy(session: AsyncSession, repository_id: int, now: datetime) -> Busy
     resolving = [landing for landing in await session.scalars(q.order_by(Landing.id)) if landing.conflict_files]
     files = tuple(sorted({name for landing in resolving for name in landing.conflict_files}))
     return Busy(files, tuple((landing.id, landing.conflict_at.isoformat()) for landing in resolving))
+
+
+async def land_without_approval(session: AsyncSession, train_id: int, by: str) -> Train:
+    """Let a train that waits for its required approvers (#28) land without them: the user's call, like approving a review."""
+    from .errors import NotFound, ServiceError
+
+    train = await session.get(Train, train_id)
+    if train is None:
+        raise NotFound("Train not found")
+    if train.status != TrainStatus.CHECKING or train.approval_waits is None:
+        raise ServiceError("This train does not wait for an approval (any more).", 409)
+    train.approval_skipped_by = truncate(by or "the user", 200)
+    await session.commit()
+    return train

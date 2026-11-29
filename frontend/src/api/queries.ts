@@ -261,5 +261,7 @@ export const usePromote = (pid: number) =>
     ({ repoId, tag, sha }: { repoId: number; tag: string; sha: string }) => api.post<Promotion>(`/repositories/${repoId}/promotion`, { tag, sha }),
     () => [qk.flow(pid)],
   );
+/** A train that waits for its required approvers on GitHub (#28) lands without them. */
+export const useLandAnyway = (pid: number) => useApiMutation((trainId: number) => api.post<void>(`/trains/${trainId}/land-anyway`, {}), () => [qk.flow(pid)]);
 /** The way a ticket's branches take to the base branch. */
 export const useTaskFlow = (taskId: number) => useQuery({ queryKey: ["taskflow", taskId], queryFn: () => api.get<FlowTicketBranch[]>(`/tasks/${taskId}/flow`) });
