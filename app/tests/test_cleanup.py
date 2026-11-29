@@ -115,6 +115,29 @@ def _cleanup_runs(client):
     return client.portal.call(runs)
 
 
+def test_a_quota_hold_back_is_tried_again_without_asking_the_user(client, project, monkeypatch):
+    from plainboard.services import accounts as account_service
+
+    monkeypatch.setattr(account_service, "kept_back", lambda *a, **k: True)  # fork: the rest is the supervisor's
+    pid, slug = project["id"], project["slug"]
+    wait_for(lambda: idle(client, pid))
+    manager = agents_by_slug(client, pid)["manager"]
+    fake = client.app_ref.state.runner
+    fake.machine_usage = MachineUsage(volumes=[_volume(85)], folders=[FolderUsage(path=f"/workspaces/{slug}/manager", kind="workspace", bytes=40 * GB)], measured_at=time.time())
+    fake.candidates = [CleanupCandidate(path=f"/workspaces/{slug}/manager/repo/target", what="build", bytes=30 * GB, safety="busy")]
+    cleanups = client.app_ref.state.cleanup.cleanups
+    _tick(client)
+    client.portal.call(cleanups.wait)
+    (note,) = [t for t in _inbox(client, manager["id"]) if "Disk space" in t]
+    assert "kept for the supervisor" in note and "PlainBoard tries again in about 15 min; nothing to do." in note
+    assert "Ask the user" not in note
+    _tick(client, utcnow() + timedelta(minutes=20))
+    client.portal.call(cleanups.wait)
+    assert len(_cleanup_runs(client)) == 2  # tried again once the quota may be back
+    wait_for(lambda: idle(client, pid))
+    assert not _told(fake, "Disk space")  # never a turn of the manager for it
+
+
 def test_a_failed_cleanup_run_is_tried_again_and_the_manager_hears_it_once_without_a_turn(client, project):
     pid, slug = project["id"], project["slug"]
     wait_for(lambda: idle(client, pid))

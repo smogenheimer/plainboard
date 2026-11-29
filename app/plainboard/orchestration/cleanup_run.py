@@ -145,9 +145,10 @@ class CleanupRuns:
             provider, model, effort = await self.choice(s, project, manager)
             where = self.runs.runners.where(project.id)
             account = await account_service.pick(s, provider, manager, None, model=model, fresh=True, where=where)
-            why = ""
+            why, unusable = "", False
             if account is None:  # never another model or provider than the one set: the manager hears why
                 why = await account_service.shut_out(s, provider, manager) or await account_service.not_signed_in(s, provider, manager, where)
+                unusable = bool(why)
             elif account_service.kept_back(account, await limits_service.windows(s), manager, model):
                 why = "Every subscription is at least 95 % used; the rest is kept for the supervisor."
             values = await settings_service.get_all(s)
@@ -171,7 +172,7 @@ class CleanupRuns:
         async with self.runs._sm() as s:
             await self._record(s, order.project_id, manager_id, account_key, result, error)
             if error or data is None:
-                await self._fallback(s, order, f"the cleanup model {label} could not be used: {truncate(error, 300)}", user=bool(why))
+                await self._fallback(s, order, f"the cleanup model {label} could not be used: {truncate(error, 300)}", user=unusable)  # a quota hold-back passes: retried like a failed run
                 return
             await self._apply(s, order, data, label)
 
