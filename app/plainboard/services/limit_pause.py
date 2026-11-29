@@ -1,7 +1,7 @@
 """A project pauses by itself before its subscriptions run out, and goes on by itself when one has room again.
 
 When every subscription a project may run on is nearly used up (``accounts.SWITCH_AT``, the line from
-which the choice of an account calls one nearly full), a new turn would only use up the rest and stop
+which the choice of an account calls one nearly full, or a window's Plain Budget, ``accounts.budgets``), a new turn would only use up the rest and stop
 half-way with the provider's limit message. So PlainBoard starts no new turn of it (a chat with the user
 is refused with the reason: the rest is the supervisor's, ``accounts.RESERVE_AT``), the turns that run wrap up at a safe point, and its open assignments stay open and wait
 in the queue. As soon as one subscription has room again (its window reset, or a new reading says so),
@@ -36,8 +36,16 @@ async def nearly_used_up(session: AsyncSession, project: Project, found: dict[st
     """Whether every account the project's agents may run on is a subscription that is nearly used up,
     and when the first of them is expected to have room again (naive UTC; None: unknown). Always False
     for a project that does not pause so."""
+    near, until, _budget = await check(session, project, found)
+    return near, until
+
+
+async def check(session: AsyncSession, project: Project, found: dict[str, list[LimitWindow]] | None = None) -> tuple[bool, datetime | None, dict | None]:
+    """``nearly_used_up``, and the Plain Budget (#24) that holds it, if one does rather than a real limit:
+    {"window", "budget"} of the account that is free first. A window counts as nearly used up from its budget on
+    (``accounts.budgeted``): the subscription's, lowered by the project's own."""
     if not project.limit_pause:
-        return False, None
+        return False, None, None
     agents = (await session.execute(select(Agent.provider, Agent.model).where(Agent.project_id == project.id))).all()
     providers = {provider for provider, _ in agents}
     models = {model for _, model in agents} or {None}  # a window for certain models (Fable) leaves the others room
@@ -46,9 +54,18 @@ async def nearly_used_up(session: AsyncSession, project: Project, found: dict[st
     if pinned := next((a for a in accounts if a.id == project.account_id), None):
         accounts = [pinned]
     if not accounts or not all(account_service.has_plan(a) for a in accounts):
-        return False, None
-    found = await limits_service.windows(session) if found is None else found
+        return False, None, None
+    real = await limits_service.windows(session) if found is None else found
+    found = await account_service.budgeted_windows(session, project, real)
     if any(limits_service.fullest(found.get(a.key, []), m) < NEAR for a in accounts for m in models):
-        return False, None
-    ends = [end for a in accounts if (end := _resets(found.get(a.key, []), models))]
-    return True, datetime.fromtimestamp(min(ends), UTC).replace(tzinfo=None) if ends else None
+        return False, None, None
+    ends = {a.id: end for a in accounts if (end := _resets(found.get(a.key, []), models))}
+    first = min(ends, key=ends.__getitem__) if ends else accounts[0].id
+    budget = None
+    for account in sorted(accounts, key=lambda a: a.id != first):  # the one free first, then the others
+        shares = account_service.budgets(account, project)
+        held = [w for w in real.get(account.key, []) if account_service.over_budget(w, shares.get(w.name)) and any(limits_service.applies(w, m) for m in models)]
+        if held:
+            budget = {"window": held[0].name, "budget": shares[held[0].name]}
+            break
+    return True, datetime.fromtimestamp(min(ends.values()), UTC).replace(tzinfo=None) if ends else None, budget

@@ -151,6 +151,9 @@ class Account(Timestamps, Base):
     # The projects its owner gave it to themselves, as a member of each (#93): their runs may use it, whatever
     # ``share`` says, while the owner works in the project and its owner has not switched it off there.
     project_ids: Mapped[list[int] | None] = mapped_column(JSON)
+    # Plain Budget (#24): the share of each usage window (by its name, as the provider reports it) that turns
+    # other than the supervisor's may use, between 0 and 1. A window not named has none (accounts.budgets).
+    budgets: Mapped[dict[str, float] | None] = mapped_column(JSON)
 
 
 class Setting(Base):
@@ -223,6 +226,10 @@ class Project(Timestamps, Base):
     limit_paused_at: Mapped[datetime | None] = mapped_column(DateTime)
     limit_resumes_at: Mapped[datetime | None] = mapped_column(DateTime)
     limit_pause: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())  # off: it never pauses so
+    # Plain Budget (#24): the project's own budget per window, which lowers its subscriptions' (accounts.budgets);
+    # and while it is limit-paused by a budget, which one: {"window", "budget"} (None: by the limits themselves).
+    budgets: Mapped[dict[str, float] | None] = mapped_column(JSON)
+    limit_budget: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     # The installation's own hidden project (#27, services/supervisor.py): it holds the supervisor and nothing else,
     # is in no list, never moves and is never paused.
     system: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())

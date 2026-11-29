@@ -249,6 +249,7 @@ async def current(session: AsyncSession) -> LimitsOut:
         if entry.available:
             # The size the user gave counts before the provider's (as accounts.plan_sizes).
             entry.plan, entry.plan_size = (plans.get(account.key) or {}).get("name"), account.plan_size or (plans.get(account.key) or {}).get("size")
+            entry.budgets = {name: share for name, share in (account.budgets or {}).items() if 0 < share < 1}  # Plain Budget (#24)
         if entry.available and (windows := _windows(data, now)):
             growth = data.get("growth", {})
             forecasts = [forecast(w, growth.get(w.name, {}).get("days", {}), now) for w in windows if WEEKLY_MARK in w.name]

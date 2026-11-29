@@ -29,6 +29,10 @@ export interface Project {
   limit_resumes_at: string | null;
   /** Pause by itself before every subscription is used up; off: never. */
   limit_pause: boolean;
+  /** Plain Budget (#24): its own share of each usage window (by name), which lowers its subscriptions'. */
+  budgets?: Record<string, number> | null;
+  /** Limit-paused by a Plain Budget rather than by the limit itself: which window and share. */
+  limit_budget?: { window: string; budget: number } | null;
   parallel_agents: number | null;
   /** The subscription the project's agents run on; null: the one with the most room. */
   account_id: number | null;
@@ -326,6 +330,8 @@ export interface LimitWait {
   tries?: number;
   of?: number;
   resumed?: boolean;
+  /** Held by its Plain Budget (#24), this share, not by the real limit. */
+  budget?: number;
 }
 
 export interface DecisionOption {
@@ -410,7 +416,7 @@ export interface Run {
   /** A waiting chat message: when its busy agent read it (before the turn that answers it). */
   read_at: string | null;
   /** A queued turn held because every subscription of its agent is used up: which one is free first, the window, and when (unix seconds). */
-  limit_wait?: { account: string | null; window: string | null; until: number } | null;
+  limit_wait?: { account: string | null; window: string | null; until: number; budget?: number } | null;
   /** A queued turn something holds: everything or its project paused, its runner away, its agent off (services/health.py). */
   hold?: HealthIssue | null;
   input_text: string;
@@ -591,6 +597,8 @@ export interface AccountLimits {
   /** The plan as the provider names it and its size (a multiple of its smallest plan), where it can tell. */
   plan: string | null;
   plan_size: number | null;
+  /** Its Plain Budget per window (#24): the share PlainBoard may use; missing: none. */
+  budgets?: Record<string, number>;
 }
 
 export interface Limits {
@@ -623,6 +631,8 @@ export interface Account {
   can_manage: boolean;
   /** The projects its owner gave it to themselves (to its managers only). */
   project_ids: number[] | null;
+  /** Plain Budget (#24): the share of each usage window (by name) PlainBoard may use; missing: none. */
+  budgets?: Record<string, number> | null;
 }
 
 /** A person's own subscription in a project's list of what members gave it. Never a secret. */
