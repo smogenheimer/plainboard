@@ -10,6 +10,7 @@ from plainboard_protocol import SCRATCH
 
 from ..models import Agent, AgentNote, Assignment, Attachment, Comment, Decision, DecisionStatus, Note, Project, Repository, Task
 from ..services import customer_texts as customer_text_service
+from ..services import proof as proof_service
 from ..services.timing import duration
 from ..services.util import truncate
 
@@ -617,6 +618,11 @@ def ticket_brief(
     lines = [f"Ticket #{task.number}: {task.title}", f"Status: {task.status}{f' (column: {column})' if column else ''}{' (archived)' if task.archived_at else ''} | Priority: {task.priority}" + (f" | Labels: {', '.join(task.labels)}" if task.labels else "")]
     if task.description:
         lines += ["", task.description.strip()]
+    if task.test_steps.strip():
+        lines += ["", "Test steps:", task.test_steps.strip()]
+    if task.needs_visual_proof:
+        lack = proof_service.missing(task, attachments)
+        lines += ["", "Needs visual proof: " + (f"{' and '.join(lack)} picture missing ({proof_service.RULE})" if lack else "before and after pictures attached")]
     if task.customer_title:
         lang = f", {customer_text_service.default(project)}" if project else ""
         lines += ["", f"For customers (public{lang}): {task.customer_title}" + (f" - {task.customer_description}" if task.customer_description else "")]
@@ -696,9 +702,17 @@ def assignment_prompt(assignment: Assignment, from_name: str, ticket: Task | Non
         if ticket and state.strip()
         else ""
     )
+    work = ticket if ticket and not (assignment.landing_id or assignment.train_id) else None  # a repair is about its branches
+    steps = f"Test steps of ticket #{ticket.number}:\n{ticket.test_steps.strip()}\n\n" if work and work.test_steps.strip() else ""
+    proof = ""
+    if work and work.needs_visual_proof:
+        proof = (
+            f"Ticket #{ticket.number} needs visual proof: before you change code, attach a picture of the reproduced state named before-….png (attach_file), "
+            "and when done one of the result named after-….png. Look at both yourself and check that they show the change before you hand over.\n\n"
+        )
     return (
         f"Assignment #{assignment.id} from {from_name}{ref}: {assignment.title}\n\n"
-        f"{assignment.instructions.strip()}\n\n{stands}"
+        f"{assignment.instructions.strip()}\n\n{stands}{steps}{proof}"
         "It is yours until it is finished. Work lean: no tests, visual checks or extra verification unless asked for "
         "above or in your notes. Where something is unclear, decide and name the assumption. "
         "When finished, reply with your short report (it is sent back automatically)."

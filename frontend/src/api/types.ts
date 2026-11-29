@@ -226,6 +226,10 @@ export interface Task {
   user_action: string;
   /** A custom column of its status (#26); null: the status's plain part. */
   column_id?: number | null;
+  /** #34: a "before" and an "after" picture belong to it (named before…/after…). */
+  needs_visual_proof?: boolean;
+  /** #32: markdown list, how to test it. */
+  test_steps?: string;
   archived_at: string | null;
   /** When it last moved to done; null outside done. */
   done_at?: string | null;

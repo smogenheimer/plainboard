@@ -3,15 +3,30 @@ import { useTranslation } from "react-i18next";
 import type { Attachment } from "../api/types";
 import { Modal, Segmented } from "./ui";
 
-/** An image against the version it replaced (#21): one over the other with a slider, or side by side. */
-export function CompareVersions({ older, newer, onClose, source }: { older: Attachment; newer: Attachment; onClose: () => void; source?: (a: Attachment) => string }) {
+/** An image against the version it replaced (#21): one over the other with a slider, or side by side. ``names``:
+ * a title and captions of their own, e.g. a ticket's before and after picture (#34). */
+export function CompareVersions({
+  older,
+  newer,
+  onClose,
+  source,
+  names,
+  initialMode = "slider",
+}: {
+  older: Attachment;
+  newer: Attachment;
+  onClose: () => void;
+  source?: (a: Attachment) => string;
+  names?: { title: string; older: string; newer: string };
+  initialMode?: "slider" | "side";
+}) {
   const { t } = useTranslation();
-  const [mode, setMode] = useState<"slider" | "side">("slider");
+  const [mode, setMode] = useState<"slider" | "side">(initialMode);
   const [at, setAt] = useState(50);
   const src = source ?? ((a: Attachment) => `/api/attachments/${a.id}`); // the Mini App gives its own (#26)
-  const label = (a: Attachment) => t("ticket.versionLabel", { version: a.version ?? 1, name: a.filename });
+  const label = (a: Attachment) => (names ? `${a === older ? names.older : names.newer} - ${a.filename}` : t("ticket.versionLabel", { version: a.version ?? 1, name: a.filename }));
   return (
-    <Modal open onClose={onClose} width="max-w-5xl" title={t("ticket.compareTitle", { name: newer.filename })}>
+    <Modal open onClose={onClose} width="max-w-5xl" title={names?.title ?? t("ticket.compareTitle", { name: newer.filename })}>
       <div className="space-y-3">
         <Segmented
           aria-label={t("ticket.compareMode")}

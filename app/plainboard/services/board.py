@@ -84,6 +84,8 @@ async def create_tasks(session: AsyncSession, project_id: int, items: list[TaskC
             status=data.status,
             priority=data.priority,
             labels=data.labels,
+            needs_visual_proof=data.needs_visual_proof,
+            test_steps=data.test_steps,
             position=await _next_position(session, project_id, data.status),
             created_by_agent_id=by_agent_id,
             customer_texts={},
