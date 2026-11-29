@@ -190,6 +190,9 @@ async def _hand_over(ctx: ToolContext, args: MergeWhenGreenArgs) -> str:
         why = (
             "the manager holds it" + (f" ({landing.hold_reason})" if landing.hold_reason else "") + ": it lands once the manager releases it"
             if landing.hold == landing_service.MANAGER
+            else f"it {review_service.reason(landing)}"
+            + (": this is the commit its review had findings on. Fix them, push and hand it over again" if (landing.review or {}).get("state") == review_service.FINDINGS else "")
+            if landing.hold == review_service.REVIEW
             else "you got a message after handing it over, which this turn had not read yet: hand it over again in your next turn, once you have read it"
         )
         return f"Branch {branch} is taken as pushed.{quick} It does not land yet: {why}. Finish and report."
@@ -380,7 +383,7 @@ async def release_branch(ctx: ToolContext, args: MergeWhenGreenArgs) -> str:
     landing = await landing_service.find(ctx.session, repo.id, branch)
     if landing is None or landing.status not in landing_service.ACTIVE or not landing_service.held(landing):
         raise ToolError(f"{branch} is not held.")
-    if landing.hold == review_service.REVIEW:
+    if review_service.waits_for(landing):
         raise ToolError(f"{branch} {review_service.reason(landing)} (#29): it lands with their verdict, or when the project's owner lets it land anyway in Flow.")
     was = landing.hold
     landing_service.release(landing)

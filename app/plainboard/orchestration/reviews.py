@@ -62,22 +62,24 @@ async def verdict(
     if review_service.pending(review):
         others = ", ".join(r.get("name", "?") for r in review_service.pending(review))
         return f"Your verdict on {landing.branch} is in. It still waits for {others}. Finish and report."
-    landing.hold, landing.held_at, landing.hold_reason, landing.hold_told_at = "", None, "", None
     objections = [r for r in reviewers if r.get("verdict") == review_service.FINDINGS]
     if not objections:
+        landing.hold, landing.held_at, landing.hold_reason, landing.hold_told_at = "", None, "", None
         landing.review = {**review, "state": review_service.APPROVED}
         await s.commit()
         runs.wake_landing(repo.id)
         await flow_log.record(s, project.id, "landing.review_approved", landing_id=landing.id, branch=landing.branch)
         return f"Approved: {landing.branch} lands with the next train. Finish and report."
-    landing.review = {**review, "state": review_service.FINDINGS}
+    # It stays held until a repaired commit is handed over (landings.hand_over): the reviewed one must not land.
+    author = await s.get(Agent, landing.agent_id) if landing.agent_id else None
+    landing.review = {**review, "state": review_service.FINDINGS, "head": landing.head_sha or ""}
+    landing.hold_reason = truncate(f"waits for the repair by {author.name if author else 'its author'}", 300)
     await s.commit()
     asked = any(r.get("again") for r in objections)
     instructions = prompts.review_findings_instructions(landing.branch, [(r.get("name", "?"), r.get("findings") or "(no text)") for r in objections], asked)
     title = f"Repair {landing.branch} after its review"
     from .landing import can_repair, give_back  # it imports this module's callers
 
-    author = await s.get(Agent, landing.agent_id) if landing.agent_id else None
     if author is None or not can_repair(author):
         await give_back(s, runs, repo, project, landing, "got findings in its area review", title, instructions, counts=False)
         return f"Your findings on {landing.branch} are in. Its author cannot repair it: the manager decides. Finish and report."
@@ -97,6 +99,9 @@ async def missed(s: AsyncSession, runs: RunManager) -> None:
         review = dict(landing.review or {})
         if review.get("told"):
             continue
+        if review.get("state") == review_service.FINDINGS:
+            await _unrepaired(s, runs, landing, review)
+            continue
         ids = [r["assignment"] for r in review_service.pending(review) if r.get("assignment")]
         ended = list(await s.scalars(select(Assignment).where(Assignment.id.in_(ids), Assignment.status.not_in((AssignmentStatus.QUEUED, AssignmentStatus.RUNNING))))) if ids else []
         if not ended:
@@ -114,3 +119,22 @@ async def missed(s: AsyncSession, runs: RunManager) -> None:
             f"{await label(s, landing)} waits for its area review, but the review of {who} ended without a verdict (review_verdict). "
             "Delegate the review to them again (they give it with review_verdict), or the project's owner lets it land anyway in Flow.",
         )  # fmt: skip
+
+
+async def _unrepaired(s: AsyncSession, runs: RunManager, landing: Landing, review: dict) -> None:
+    """Findings, and its repair ended without a repaired commit handed over: the manager hears it once."""
+    from .landing import label, open_repair, tell_manager
+
+    if landing.status != LandingStatus.WAITING or await open_repair(s, landing):
+        return
+    landing.review = {**review, "told": True}
+    await s.commit()
+    project = await s.get(Project, landing.project_id)
+    if project is None:
+        return
+    await flow_log.record(s, project.id, "landing.review_unrepaired", landing_id=landing.id, branch=landing.branch)
+    await tell_manager(
+        s, runs, project,
+        f"{await label(s, landing)} got findings in its area review, and its repair ended without a repaired commit handed over: it does not land "
+        "with the reviewed commit. Delegate the repair again (push a fix, then merge_when_green), or the project's owner lets it land anyway in Flow.",
+    )  # fmt: skip
