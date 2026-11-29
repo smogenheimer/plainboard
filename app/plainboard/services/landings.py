@@ -63,8 +63,9 @@ UNREADABLE_GRACE_SECONDS = 600
 ACTIVE = (LandingStatus.WAITING, LandingStatus.TRAIN, LandingStatus.BACK)
 # Held branches (#96): a message to the author after the hand-over (MESSAGE), or the manager by hand (MANAGER).
 # NEXT: released by a new hand-over while on a train that has the commit from before: it lands with the next one.
-MESSAGE, MANAGER, NEXT = "message", "manager", "next"
-HELD = (MESSAGE, MANAGER)
+# REVIEW: a risky branch waits for its area review (#29, services/reviews.py).
+MESSAGE, MANAGER, NEXT, REVIEW = "message", "manager", "next", "review"
+HELD = (MESSAGE, MANAGER, REVIEW)
 HOLD_TELL_SECONDS = 2 * 3600  # held for a message this long without an answer: the manager hears it
 RUNNING_TRAINS = (TrainStatus.CHECKING, TrainStatus.BLOCKED)
 COMMAND, GITHUB = "command", "github"
@@ -132,7 +133,7 @@ async def hold_for_message(session: AsyncSession, agent_id: int, text: str, reas
     (#<number>) holds only the branches of those tickets, and none if it has none of them (#106: a
     message about other work must not stop finished branches). A message that names no ticket holds
     all of them. A branch the manager holds stays held by the manager."""
-    mine = list(await session.scalars(select(Landing).where(Landing.agent_id == agent_id, Landing.status.in_(ACTIVE), Landing.hold != MANAGER).order_by(Landing.id)))
+    mine = list(await session.scalars(select(Landing).where(Landing.agent_id == agent_id, Landing.status.in_(ACTIVE), Landing.hold.not_in((MANAGER, REVIEW))).order_by(Landing.id)))
     named = {int(n) for n in re.findall(r"#(\d+)", text)}
     if mine and named:
         numbers = dict((await session.execute(select(Task.id, Task.number).where(Task.id.in_([m.task_id for m in mine if m.task_id])))).all())
@@ -163,7 +164,7 @@ async def hand_over(
     # A held branch on a train keeps the commit that train checks (head_sha): released with another one, it
     # must not land with that train.
     checked = landing.head_sha if landing is not None and landing.status == LandingStatus.TRAIN and landing.hold else None
-    if landing is not None and landing.hold in HELD and releases:
+    if landing is not None and landing.hold in HELD and landing.hold != REVIEW and releases:  # a review ends with its verdict
         release(landing)
         if checked is not None and checked != head_sha:
             landing.hold = NEXT

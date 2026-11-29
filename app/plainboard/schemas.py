@@ -651,6 +651,10 @@ class SecretOut(ORM):
 # --- agents ---------------------------------------------------------------------------------
 
 
+# Path globs of an area reviewer (#29, services/reviews.py), e.g. "app/plainboard/auth/**", "**/migrations/**".
+ReviewGlobs = Annotated[list[Annotated[str, Field(min_length=1, max_length=200, pattern=r"^[^\s]+$")]], Field(max_length=30)]
+
+
 class AgentCreate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     role: str = ""
@@ -670,6 +674,8 @@ class AgentCreate(BaseModel):
     all_repos: bool = True
     repository_ids: list[int] | None = None
     account_id: int | None = None  # None = automatic
+    reviews: ReviewGlobs = Field(default_factory=list)  # its review area (#29)
+    reviews_risky: ReviewGlobs = Field(default_factory=list)  # paths that make a branch risky: it waits for this reviewer
 
 
 class AgentUpdate(BaseModel):
@@ -692,6 +698,8 @@ class AgentUpdate(BaseModel):
     all_repos: bool | None = None
     repository_ids: list[int] | None = None
     account_id: int | None = None  # None = automatic
+    reviews: ReviewGlobs | None = None  # []: reviews nothing (#29)
+    reviews_risky: ReviewGlobs | None = None
 
 
 class AgentOut(ORM):
@@ -719,6 +727,14 @@ class AgentOut(ORM):
     all_repos: bool = True
     repository_ids: list[int] = Field(default_factory=list)
     account_id: int | None = None
+    reviews: list[str] = Field(default_factory=list)  # area reviewer (#29): its area's path globs
+    reviews_risky: list[str] = Field(default_factory=list)  # of them, those that make a branch wait for its review
+
+    @field_validator("reviews", "reviews_risky", mode="before")
+    @classmethod
+    def _no_globs(cls, value: list[str] | None) -> list[str]:
+        return value or []
+
     # live state
     status: Literal["idle", "queued", "running", "background"] = "idle"
     running_jobs: int = 0
@@ -835,7 +851,7 @@ class TaskOut(ORM):
     open_kinds: list[str] = Field(default_factory=list)  # kinds of its open requests (decision, review, action), each once
     announced_requests: int = 0  # said ahead of time, not the user's turn yet (#18)
     # Work is finished and only waits to land (no open assignment): its branch waits for a train, is checked, or is repaired.
-    landing: Literal["waiting", "checking", "approval", "repairing", "held"] | None = None
+    landing: Literal["waiting", "checking", "approval", "review", "repairing", "held"] | None = None
     # Who it waits on (#19, board.waiting_on): with the pause (paused_everything, project_paused, limit_paused) or the landing phase.
     waiting_on: Literal["you", "agent", "check", "landing", "paused"] | None = None
     waiting_reason: str = ""
@@ -1585,8 +1601,9 @@ class FlowBranch(BaseModel):
     since: UTCDateTime  # when it entered this state
     merged_at: UTCDateTime | None
     conflict_files: list[str] = Field(default_factory=list)
-    held: Literal["message", "manager"] | None = None  # it does not land until its author hands it over again / the manager releases it
+    held: Literal["message", "manager", "review"] | None = None  # it does not land until its author hands it over again / the manager releases it / its area review (#29)
     held_reason: str = ""
+    review_waits: list[str] = Field(default_factory=list)  # risky: waits for the area review of these members (#29)
 
 
 class FlowTrain(BaseModel):

@@ -1,0 +1,182 @@
+"""Area reviewers (#29): a risky branch waits for the review of its area's reviewer before it lands.
+
+A member can review an area: path globs (``Agent.reviews``), and of them the ones that make a branch risky
+(``Agent.reviews_risky``: auth, migrations, data deletion). A branch is risky when its assignment was delegated as
+risky and it touches a reviewer's area, or when it touches a reviewer's risky paths. Its author is never its
+reviewer; with no reviewer for what it touches it lands as any other branch.
+
+When a risky branch is handed over and its quick check passed, it is held (``Landing.hold`` "review") and each of
+its reviewers gets one assignment with the diff and the ticket. They give their verdict once (review_verdict):
+all approve, it lands. Findings: they go to the author as one repair, and the branch lands after it without a
+second review unless a reviewer asked for one. The project's owner can let it land without the review.
+The orchestration (assignments, the repair) is in orchestration/reviews.py.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..models import Agent, Landing, LandingStatus, Repository
+from . import repositories as repo_service
+from .landings import REVIEW  # Landing.hold while it waits for its review
+from .util import truncate
+
+WAITING, APPROVED, FINDINGS, SKIPPED = "waiting", "approved", "findings", "skipped"
+CHANGED_MARK = "PLAINBOARD-CHANGED-FILES"
+CHANGED_LIMIT = 100  # matched paths read back from the diff
+_SPECIAL = set(".^$+(){}|\\[]")
+
+
+def clean(globs: list[str] | None) -> list[str]:
+    """Stripped, without a leading "./" or "/", each once."""
+    out = []
+    for glob in globs or []:
+        glob = glob.strip().removeprefix("./").lstrip("/")
+        if glob and glob not in out:
+            out.append(glob)
+    return out
+
+
+def glob_regex(glob: str) -> str:
+    """A path glob as a regular expression that grep -E and Python read alike. ``**`` spans folders, ``*`` and ``?``
+    stay within one; a path without wildcards also covers everything below it."""
+    glob = glob.strip().strip("/")
+    esc = lambda text: "".join("\\" + c if c in _SPECIAL else c for c in text)  # noqa: E731
+    if "*" not in glob and "?" not in glob:
+        return f"^{esc(glob)}(/.*)?$"
+    out, i = "", 0
+    while i < len(glob):
+        if glob.startswith("**/", i):
+            out, i = out + "(.*/)?", i + 3
+        elif glob.startswith("/**", i) and i + 3 == len(glob):
+            out, i = out + "(/.*)?", i + 3
+        elif glob.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif glob[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif glob[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + esc(glob[i]), i + 1
+    return f"^{out}$"
+
+
+def matches(globs: list[str], files: list[str]) -> list[str]:
+    import re
+
+    patterns = [re.compile(glob_regex(g)) for g in globs]
+    return [f for f in files if any(p.match(f) for p in patterns)]
+
+
+async def candidates(session: AsyncSession, repo: Repository, author_id: int | None) -> list[Agent]:
+    """The project's area reviewers who may work on this repository, without the author."""
+    q = select(Agent).where(Agent.project_id == repo.project_id, Agent.doc_site_id.is_(None)).order_by(Agent.id)
+    found = []
+    for agent in await session.scalars(q):
+        if agent.id == author_id or not (agent.reviews or agent.reviews_risky) or not (agent.enabled or agent.team_pause):
+            continue
+        if repo_service.accessible(agent, [repo]):
+            found.append(agent)
+    return found
+
+
+def needs_diff(reviewers: list[Agent], flagged: bool) -> bool:
+    """Whether the branch's changed paths can make it wait for anyone."""
+    return any(a.reviews_risky or (flagged and a.reviews) for a in reviewers)
+
+
+def chosen(reviewers: list[Agent], files: list[str] | None, flagged: bool) -> list[tuple[Agent, list[str], str]]:
+    """Who reviews the branch, the paths of their area it touches and why: "paths" (a risky path) or "flag" (delegated
+    as risky, touching their area). ``files`` None: its changes could not be read; delegated as risky, every reviewer then."""
+    out = []
+    for agent in reviewers:
+        if files is None:
+            if flagged:
+                out.append((agent, [], "flag"))
+            continue
+        if risky := matches(clean(agent.reviews_risky), files):
+            out.append((agent, risky[:20], "paths"))
+        elif flagged and (area := matches(clean(agent.reviews) + clean(agent.reviews_risky), files)):
+            out.append((agent, area[:20], "flag"))
+    return out
+
+
+def diff_script(folder: str, branch: str, head: str, base: str, globs: list[str]) -> str:
+    """Lists the paths the branch changes against where it left its base branch that match one of the globs (from the
+    member's clone, like the quick check). Exit 97: the commits could not be read."""
+    import shlex
+
+    q = shlex.quote
+    base_ref = f"refs/remotes/origin/{base}" if base else "refs/remotes/origin/HEAD"
+    patterns = " ".join(f"-e {q(glob_regex(g))}" for g in globs)
+    return "\n".join(
+        [
+            f"cd {q(folder)} || exit 97",
+            f"git fetch -q origin {q(base)} 2>/dev/null" if base else "git fetch -q origin 2>/dev/null",
+            f"git cat-file -e {head}^{{commit}} 2>/dev/null || git fetch -q origin {q(branch)} || exit 97",
+            f"from=$(git merge-base {q(base_ref)} {head}) || exit 97",
+            f'files=$(git -c core.quotepath=off diff --name-only "$from" {head}) || exit 97',
+            f"echo {CHANGED_MARK}",
+            f"printf '%s\\n' \"$files\" | grep -E {patterns} | head -n {CHANGED_LIMIT}",
+            "exit 0",
+        ]
+    )
+
+
+def read_changed(text: str | None) -> list[str] | None:
+    if not text or CHANGED_MARK not in text:
+        return None
+    return [line.strip() for line in text.split(CHANGED_MARK, 1)[1].splitlines() if line.strip()]
+
+
+def pending(review: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Reviewers of the open round who have not given their verdict."""
+    if not review or review.get("state") != WAITING:
+        return []
+    return [r for r in review.get("reviewers", []) if not r.get("verdict")]
+
+
+def waits_for(landing: Landing) -> list[str]:
+    """Names of the reviewers a branch waits for, if it does."""
+    if landing.hold != REVIEW:
+        return []
+    return [r.get("name", "?") for r in pending(landing.review)]
+
+
+def reason(landing: Landing) -> str:
+    names = waits_for(landing)
+    return f"waits for review by {', '.join(names)}" if names else ""
+
+
+def again(review: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Reviewers who gave findings and asked to see the repair again."""
+    if not review or review.get("state") != FINDINGS:
+        return []
+    return [r for r in review.get("reviewers", []) if r.get("verdict") == FINDINGS and r.get("again")]
+
+
+async def land_anyway(session: AsyncSession, landing_id: int, by: str) -> Landing:
+    """The owner lets a branch that waits for its area review land without it (like #28's land anyway)."""
+    from .errors import NotFound, ServiceError
+
+    landing = await session.get(Landing, landing_id)
+    if landing is None:
+        raise NotFound("Branch not found")
+    if landing.hold != REVIEW or landing.status not in (LandingStatus.WAITING, LandingStatus.BACK, LandingStatus.TRAIN):
+        raise ServiceError("This branch does not wait for a review (any more).", 409)
+    review = dict(landing.review or {})
+    review.update(state=SKIPPED, by=truncate(by or "the owner", 200))
+    landing.review = review
+    landing.hold, landing.held_at, landing.hold_reason, landing.hold_told_at = "", None, "", None
+    await session.commit()
+    return landing
+
+
+def hold(landing: Landing, review: dict[str, Any], now: datetime) -> None:
+    landing.review = review
+    names = ", ".join(r["name"] for r in review["reviewers"])
+    landing.hold, landing.held_at, landing.hold_reason, landing.hold_told_at = REVIEW, now, truncate(f"waits for review by {names}", 300), None

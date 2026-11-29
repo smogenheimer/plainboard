@@ -65,6 +65,7 @@ from ..services import timing as timing_service
 from ..services.errors import ServiceError
 from ..services.util import truncate
 from . import inbox, prompts
+from . import reviews as review_flow
 from .run_manager import RunManager
 from .runner_client import RunnerError
 
@@ -262,6 +263,7 @@ class LandingWatcher:
                     await s.rollback()
                     log.info("Landing for repository %s postponed: %s", repository_id, exc)
             await self._held_long(s, now)
+            await review_flow.missed(s, self._runs)  # an area review that ended without a verdict (#29)
             for promotion_id in list(await s.scalars(select(Promotion.id).where(Promotion.status == PromotionStatus.CHECKING))):
                 try:
                     await self._promotion(s, promotion_id, now)

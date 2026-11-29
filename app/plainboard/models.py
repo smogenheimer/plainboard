@@ -470,6 +470,10 @@ class Agent(Timestamps, Base):
     doc_site_id: Mapped[int | None] = mapped_column(ForeignKey("doc_sites.id", ondelete="CASCADE"), index=True)
     # The supervisor (#27): the agent of the system project, which reads every project and only proposes changes.
     supervisor: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    # Area reviewer (#29, services/reviews.py): path globs of its area, and those of them that make a branch risky. A risky
+    # branch (these paths, or an assignment delegated as risky that touches its area) waits for its review before it lands.
+    reviews: Mapped[list[str] | None] = mapped_column(JSON, default=list)
+    reviews_risky: Mapped[list[str] | None] = mapped_column(JSON, default=list)
 
     project: Mapped[Project] = relationship(back_populates="agents")
     repositories: Mapped[list[Repository]] = relationship(secondary=agent_repositories, lazy="selectin")
@@ -1030,6 +1034,8 @@ class Assignment(Timestamps, Base):
     # While a usage limit or an overload holds it (#5): why ("five_hour", ..., "overload"), the subscription,
     # until when (unix seconds), its one notice in the chat and whether the turn went on ("resumed").
     limit_wait: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
+    # Delegated as risky (#29): its branch waits for the review of its area's reviewer before it lands.
+    risky: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
 
 class Landing(Timestamps, Base):
@@ -1070,6 +1076,9 @@ class Landing(Timestamps, Base):
     hold_told_at: Mapped[datetime | None] = mapped_column(DateTime)  # the manager heard it has been held for long
     # Closed because a repair branch carries it (landings.carry): that landing's id. Its ticket shows that one's way.
     carried_by: Mapped[int | None] = mapped_column(Integer, index=True)
+    # Its area review (#29, services/reviews.py): state, why it is risky, the reviewers with their assignments and verdicts.
+    # None: never found risky. While it waits, ``hold`` is "review".
+    review: Mapped[dict[str, Any] | None] = mapped_column(JSON)
 
 
 class Train(Timestamps, Base):

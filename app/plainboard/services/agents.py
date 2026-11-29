@@ -12,6 +12,7 @@ from ..schemas import AgentCreate, AgentOut, AgentUpdate, MessageOut
 from . import accounts as account_service
 from . import settings as settings_service
 from . import own_notes as own_note_service
+from . import reviews as review_service
 from . import todos as todo_service
 from .errors import NotFound, ServiceError
 from .util import slugify
@@ -94,6 +95,8 @@ async def create(
         all_repos=data.all_repos,
         account_id=data.account_id,
         doc_site_id=doc_site_id,
+        reviews=review_service.clean(data.reviews),
+        reviews_risky=review_service.clean(data.reviews_risky),
     )
     agent.mcp_servers = []
     agent.repositories = []
@@ -144,6 +147,9 @@ async def update(session: AsyncSession, agent: Agent, data: AgentUpdate, catalog
             fields["account_id"] = None  # the pinned account belongs to the old provider
     if fields.get("account_id") is not None:
         await account_service.check_pin(session, fields["account_id"], fields.get("provider") or agent.provider, agent.project_id)
+    for key in ("reviews", "reviews_risky"):
+        if fields.get(key) is not None:
+            fields[key] = review_service.clean(fields[key])
     mcp_ids = fields.pop("mcp_server_ids", None)
     repo_ids = fields.pop("repository_ids", None)
     if "name" in fields and fields["name"] != agent.name:

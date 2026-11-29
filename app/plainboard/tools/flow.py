@@ -16,8 +16,9 @@ from ..services import flow_log
 from ..services import landings as landing_service
 from ..services import permissions
 from ..services import repositories as repo_service
+from ..services import reviews as review_service
 from ..services import timing as timing_service
-from ..services.errors import WaitEnded
+from ..services.errors import ServiceError, WaitEnded
 from .registry import MANAGER, ToolContext, ToolError, tool
 
 QUICK_CHECK_SECONDS = 600  # a quick check that takes longer is not one: it is stopped and the branch goes on
@@ -27,6 +28,14 @@ NOT_AS_PUSHED = 97  # exit code: the clone is not on the commit that is handed o
 class MergeWhenGreenArgs(BaseModel):
     repository: str = Field(description="Repository name, as in your workspace")
     branch: str = Field(description="Your pushed branch with the finished change")
+
+
+class ReviewVerdictArgs(BaseModel):
+    repository: str
+    branch: str
+    approve: bool = Field(description="true: it may land as it is")
+    findings: str = Field(default="", max_length=20000, description="With approve=false: every verified finding, all at once (file:line, what is wrong, why)")
+    review_again: bool = Field(default=False, description="Only if you must see the repair: it is reviewed once more before it lands")
 
 
 class ReturnBranchArgs(BaseModel):
@@ -156,8 +165,14 @@ async def merge_when_green(ctx: ToolContext, args: MergeWhenGreenArgs) -> str:
         task_id=task_id, repository=repo.name, branch=branch, head=head, status=str(landing.status), quick_check=quick.strip(), again=before is not None,
         carries=[c.branch for c in carried], land_first=repo.land_first,
     )  # fmt: skip
+    reviewers = await _area_review(ctx, repo, landing, head)
     ctx.runs.wake_landing(repo.id)  # a train that may leave now does not wait for the next tick
     base = repo.default_branch or "the base branch"
+    if reviewers:
+        return (
+            f"Branch {branch} is with PlainBoard now.{quick} It is risky, so it waits for the review of {', '.join(reviewers)} before it lands: they get it as an assignment. "
+            "Findings come back to you as one repair. Your part is done: open no pull request, start no checks and wait for none. Finish and report."
+        )
     if landing_service.held(landing):
         why = (
             "the manager holds it" + (f" ({landing.hold_reason})" if landing.hold_reason else "") + ": it lands once the manager releases it"
@@ -189,6 +204,84 @@ async def merge_when_green(ctx: ToolContext, args: MergeWhenGreenArgs) -> str:
         f"{repo.default_branch or 'the base branch'}. If that run fails, PlainBoard has it repaired; you may get it back as an assignment. "
         "Your part is done: open no pull request, start no checks and wait for none. Finish and report."
     )
+
+
+async def _area_review(ctx: ToolContext, repo: Repository, landing: Landing, head: str) -> list[str]:
+    """Area reviewers (#29, services/reviews.py): a risky branch is held for their review. Returns their names; none:
+    it lands as any other. Not for the manager's hand-overs (what others wrote, from a clone elsewhere)."""
+    from ..orchestration import reviews as review_flow  # it imports the run manager, which loads the tools
+
+    if ctx.agent.is_manager or not re.fullmatch(r"[0-9a-f]{7,64}", head):
+        return []
+    second = review_service.again(landing.review)
+    if landing.review is not None and not second:
+        return []  # reviewed already, or let land without it: a repair is not reviewed again unless asked for
+    if not second and landing.status != LandingStatus.WAITING:
+        return []
+    found = await review_service.candidates(ctx.session, repo, landing.agent_id)
+    if second:
+        wanted = {r.get("id") for r in second}
+        found = [a for a in found if a.id in wanted]
+        if not found:
+            return []
+        picked = [(a, next((r.get("files", []) for r in second if r.get("id") == a.id), []), "again") for a in found]
+        return await review_flow.start(ctx.session, ctx.runs, ctx.project, repo, landing, picked, int((landing.review or {}).get("round", 1)) + 1)
+    assignment = await ctx.session.get(Assignment, ctx.run.assignment_id) if ctx.run.assignment_id else None
+    flagged = bool(assignment and assignment.risky)
+    if not found or not review_service.needs_diff(found, flagged):
+        return []
+    globs = sorted({g for a in found for g in review_service.clean(a.reviews_risky) + (review_service.clean(a.reviews) if flagged else [])})
+    files = await _changed(ctx, repo, landing.branch, head, globs)
+    picked = review_service.chosen(found, files, flagged)
+    if not picked:
+        return []
+    return await review_flow.start(ctx.session, ctx.runs, ctx.project, repo, landing, picked)
+
+
+async def _changed(ctx: ToolContext, repo: Repository, branch: str, head: str, globs: list[str]) -> list[str] | None:
+    """The branch's changed paths that match one of the globs, read in the member's clone; None: they could not be read."""
+    script = review_service.diff_script(repo.name, branch, head, repo.default_branch or "", globs)
+    try:
+        job = await ctx.runs.start_job(ctx.session, ctx.project, ctx.agent, script, ctx.run.assignment_id)
+    except ServiceError:
+        return None
+    await ctx.session.commit()  # don't hold a DB transaction while waiting
+    try:
+        result = await ctx.runs.wait_job(job.id, QUICK_CHECK_SECONDS, ctx.run.run_id)
+    except WaitEnded:
+        await ctx.runs.stop_job(ctx.session, job, settle=False)
+        return None
+    await ctx.session.refresh(job)
+    if job.status == JobStatus.RUNNING:
+        await ctx.runs.stop_job(ctx.session, job, settle=False)
+        return None
+    files = review_service.read_changed(result) if job.exit_code == 0 else None
+    if files is None:
+        await flow_log.record(ctx.session, ctx.project.id, "landing.review_paths_unread", agent_id=ctx.agent.id, repository=repo.name, branch=branch, head=head, job_id=job.id)
+    return files
+
+
+@tool(
+    "review_verdict",
+    "Only as an area reviewer of a branch that waits for your review: your verdict, once, with all verified findings at once.",
+    ReviewVerdictArgs,
+)
+async def review_verdict(ctx: ToolContext, args: ReviewVerdictArgs) -> str:
+    from ..orchestration import reviews as review_flow
+
+    repo = await _repository(ctx, args.repository)
+    branch = args.branch.strip().removeprefix("origin/")
+    landing = await landing_service.find(ctx.session, repo.id, branch)
+    if landing is None:
+        raise ToolError(f"{branch} is not on PlainBoard's list.")
+    if not args.approve and not args.findings.strip():
+        raise ToolError("Without approval, give all your findings (findings=...).")
+    try:
+        text = await review_flow.verdict(ctx.session, ctx.runs, ctx.project, repo, landing, ctx.agent, args.approve, args.findings, args.review_again)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+    timing_service.forget_cache()
+    return text
 
 
 async def _releases(ctx: ToolContext, landing: Landing) -> bool:
@@ -258,6 +351,8 @@ async def hold_branch(ctx: ToolContext, args: HoldBranchArgs) -> str:
     landing = await landing_service.find(ctx.session, repo.id, branch)
     if landing is None or landing.status not in landing_service.ACTIVE:
         raise ToolError(f"{branch} is not on its way to land (handed over, on a train or being repaired).")
+    if landing.hold == review_service.REVIEW:
+        raise ToolError(f"{branch} is held already: it {review_service.reason(landing)}.")
     landing_service.hold(landing, landing_service.MANAGER, args.reason.strip(), utcnow())
     await ctx.session.commit()
     await flow_log.record(ctx.session, ctx.project.id, "landing.hold", landing_id=landing.id, agent_id=ctx.agent.id, branch=branch, reason=args.reason, by="manager", was=str(landing.status))
@@ -272,6 +367,8 @@ async def release_branch(ctx: ToolContext, args: MergeWhenGreenArgs) -> str:
     landing = await landing_service.find(ctx.session, repo.id, branch)
     if landing is None or landing.status not in landing_service.ACTIVE or not landing_service.held(landing):
         raise ToolError(f"{branch} is not held.")
+    if landing.hold == review_service.REVIEW:
+        raise ToolError(f"{branch} {review_service.reason(landing)} (#29): it lands with their verdict, or when the project's owner lets it land anyway in Flow.")
     was = landing.hold
     landing_service.release(landing)
     await ctx.session.commit()
