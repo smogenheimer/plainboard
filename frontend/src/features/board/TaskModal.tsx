@@ -22,13 +22,14 @@ import { STATUSES } from "./Board";
 import { Decisions, isMedia, reviewAttachmentIds } from "./Decisions";
 import { FlowTicket } from "../flow/Integrations";
 import { Label } from "./TaskCard";
+import { PreferredMemberSelect } from "./PreferredMember";
 import { languageName } from "../projects/CustomerLanguages";
 
 const PRIORITIES: Priority[] = ["low", "medium", "high", "urgent"];
 
 export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => void }) {
   const { t } = useTranslation();
-  const { project, canWrite } = useShell();
+  const { project, canWrite, agentById } = useShell();
   const qc = useQueryClient();
   const task = useTask(taskId);
   const [error, setError] = useState<unknown>(null);
@@ -218,6 +219,14 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
             ) : (
               <div>{t(`priority.${data.priority}`)}</div>
             )}
+          </SideField>
+          <SideField label={t("ticket.preferred")}>
+            {canWrite ? (
+              <PreferredMemberSelect value={data.preferred_agent_id} onChange={(id) => patch({ preferred_agent_id: id })} />
+            ) : (
+              <div>{(data.preferred_agent_id && agentById(data.preferred_agent_id)?.name) || t("ticket.preferredNone")}</div>
+            )}
+            <p className="text-fg-3">{t("ticket.preferredHint")}</p>
           </SideField>
           <SideField label={t("ticket.labels")}>
             <LabelsEditor value={data.labels} onSave={(labels) => patch({ labels })} canWrite={canWrite} />

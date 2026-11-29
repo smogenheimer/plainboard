@@ -494,7 +494,7 @@ class Agent(Timestamps, Base):
 
 class Task(Timestamps, Base):
     """A ticket on the board. Tickets are never assigned to agents directly: the manager
-    reads them and delegates clear work orders (assignments)."""
+    reads them and delegates clear work orders (assignments). A preferred member is only a wish."""
 
     __tablename__ = "tasks"
     __table_args__ = (UniqueConstraint("project_id", "number"),)
@@ -524,6 +524,8 @@ class Task(Timestamps, Base):
     needs_visual_proof: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     # How to test it (#32): a markdown list from the design or the acceptance criteria, read by the Tester.
     test_steps: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # The member it should go to when it starts (#30): a wish for the manager, never a start by itself.
+    preferred_agent_id: Mapped[int | None] = mapped_column(ForeignKey("agents.id", ondelete="SET NULL"))
 
 
 class BoardColumn(Base):

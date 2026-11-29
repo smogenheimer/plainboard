@@ -1953,6 +1953,7 @@ class RunManager:
                     prompts.red_bases_block(await board_service.red_bases(s, project.id)),
                     prompts.board_check(await board_service.idle_in_progress(s, project.id)),
                     prompts.review_line(await board_service.unmarked_in_review(s, project.id)),
+                    prompts.preferred_line(await board_service.preferred_waiting(s, project.id)),
                     prompts.capacity_line(capacity),
                     prompts.team_todos_line(todo_counts),
                     prompts.ideas_line(await idea_service.count_open(s, project.id)),

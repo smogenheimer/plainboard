@@ -616,6 +616,8 @@ def ticket_brief(
     column: str = "",
 ) -> str:
     lines = [f"Ticket #{task.number}: {task.title}", f"Status: {task.status}{f' (column: {column})' if column else ''}{' (archived)' if task.archived_at else ''} | Priority: {task.priority}" + (f" | Labels: {', '.join(task.labels)}" if task.labels else "")]
+    if task.preferred_agent_id:
+        lines.append(f"Preferred member: {names.get(task.preferred_agent_id, '?')} (a wish: the manager gives it to them when it starts, or to someone else if they are busy for long)")
     if task.description:
         lines += ["", task.description.strip()]
     if task.test_steps.strip():
@@ -1106,6 +1108,13 @@ def in_flight_block(lines: list[str], more: int) -> str:
         return "In flight: nothing. No assignment is open and no branch is on its way to the base branch."
     tail = f"\n(+{more} more: list_assignments)" if more else ""
     return "In flight (already ordered: don't delegate these again, their reports come by themselves):\n" + "\n".join(lines) + tail
+
+
+def preferred_line(items: list[str]) -> str:
+    """For the manager's turn: open tickets that name a preferred member (#30)."""
+    if not items:
+        return ""
+    return f"Preferred members of open tickets (a wish: delegate to them when the ticket starts, to someone else only if they are busy for long): {', '.join(items)}."
 
 
 def red_bases_block(lines: list[str]) -> str:

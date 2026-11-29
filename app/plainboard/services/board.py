@@ -73,6 +73,8 @@ async def create_tasks(session: AsyncSession, project_id: int, items: list[TaskC
         raise NotFound("Project not found")
     tasks = []
     for data in items:
+        if data.preferred_agent_id is not None:
+            await check_preferred(session, project_id, data.preferred_agent_id)
         project.task_counter += 1
         task = Task(
             project_id=project_id,
@@ -88,6 +90,7 @@ async def create_tasks(session: AsyncSession, project_id: int, items: list[TaskC
             test_steps=data.test_steps,
             position=await _next_position(session, project_id, data.status),
             created_by_agent_id=by_agent_id,
+            preferred_agent_id=data.preferred_agent_id,
             customer_texts={},
         )
         if data.customer_texts:
@@ -118,6 +121,16 @@ async def public_board(session: AsyncSession, project: Project, lang: str | None
                 served, (title, description) = lang, other
         out.append(PublicTask(number=t.number, lang=served, title=title.strip(), description=description.strip(), status=t.status, updated_at=t.updated_at))
     return PublicBoard(project=project.name, languages=languages, default_language=first, tasks=out)
+
+
+async def check_preferred(session: AsyncSession, project_id: int, agent_id: int) -> Agent:
+    """A ticket's preferred member (#30): a member of its project's team, not the manager (who hands the work out)."""
+    agent = await session.get(Agent, agent_id)
+    if agent is None or agent.project_id != project_id or agent.doc_site_id is not None:
+        raise ServiceError("The preferred member is not on this project's team")
+    if agent.is_manager:
+        raise ServiceError("The manager hands the work out: name a team member as preferred")
+    return agent
 
 
 async def update_task(session: AsyncSession, task: Task, data: TaskUpdate, agent_id: int | None = None) -> tuple[Task, str]:
@@ -172,6 +185,8 @@ async def _apply_update(session: AsyncSession, task: Task, fields: dict, agent_i
         customer_texts.apply(task, project, given)
     # A custom column (#26) belongs to a status: a status change takes the ticket out of it, unless the same
     # change puts it into a column of its new status.
+    if fields.get("preferred_agent_id") is not None:
+        await check_preferred(session, task.project_id, fields["preferred_agent_id"])
     column_given = "column_id" in fields
     column_id = fields.pop("column_id", None)
     if column_id is not None:
@@ -427,6 +442,20 @@ async def capacity(
         idle=[a.name for a in team if a.id not in active and a.id not in open_assignment],
         open_work=bool(await session.scalar(open_tickets.limit(1))),
     )
+
+
+PREFERRED_LINES = 15
+
+
+async def preferred_waiting(session: AsyncSession, project_id: int) -> list[str]:
+    """Open tickets with a preferred member (#30) and no open work, for the manager's turn: "#12 Backend"."""
+    names = await agent_names(session, project_id)
+    busy = select(Assignment.task_id).where(Assignment.project_id == project_id, Assignment.status.in_(OPEN_ASSIGNMENT_STATUSES), Assignment.task_id.is_not(None))
+    q = select(Task).where(
+        Task.project_id == project_id, Task.preferred_agent_id.is_not(None), Task.archived_at.is_(None), Task.status != TaskStatus.DONE, Task.id.not_in(busy)
+    )
+    tasks = await session.scalars(q.order_by(Task.number).limit(PREFERRED_LINES))
+    return [f"#{t.number} {names.get(t.preferred_agent_id, '?')}" for t in tasks]
 
 
 IN_FLIGHT_LINES = 12

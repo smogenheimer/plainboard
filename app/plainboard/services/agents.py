@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..events import bus
-from ..models import ACTIVE_RUN_STATUSES, Agent, Assignment, AssignmentStatus, Attachment, Conversation, Job, JobStatus, McpServer, Message, Project, Repository, Run, RunStatus
+from ..models import ACTIVE_RUN_STATUSES, Agent, Assignment, AssignmentStatus, Attachment, Conversation, Job, JobStatus, McpServer, Message, Project, Repository, Run, RunStatus, Task
 from ..schemas import AgentCreate, AgentOut, AgentUpdate, MessageOut
 from . import accounts as account_service
 from . import settings as settings_service
@@ -174,10 +174,18 @@ async def update(session: AsyncSession, agent: Agent, data: AgentUpdate, catalog
 async def delete(session: AsyncSession, agent: Agent) -> None:
     if agent.is_manager:
         raise ServiceError("The manager agent cannot be deleted")
+    from . import board as board_service
+
     project_id, agent_id = agent.project_id, agent.id
+    # Its tickets lose the wish (#30); said here as well as by the foreign key, so the board hears of it.
+    preferred = list(await session.scalars(select(Task).where(Task.preferred_agent_id == agent_id)))
+    for task in preferred:
+        task.preferred_agent_id = None
     await session.delete(agent)
     await session.commit()
     bus.publish(project_id, "agent.deleted", {"id": agent_id})
+    for task in preferred:
+        await board_service.publish_task(session, task)
 
 
 async def get(session: AsyncSession, agent_id: int) -> Agent:
