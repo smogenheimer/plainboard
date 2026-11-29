@@ -11,3 +11,7 @@ __pycache__/
 # Impeccable: review screenshots and mock rounds are local
 .impeccable/review/
 .impeccable/mocks/
+
+# A second checkout of this repository inside the working tree (used for an upstream sync) must not be
+# committed as a submodule pointer again.
+/plainboard-sync/
