@@ -175,7 +175,11 @@ async def commit_checks(credentials: Credentials, repo: str, sha: str, *, status
             raise WorkspaceError(f"{str(refused)[-250:]} | the runs of Actions neither: {str(also)[-250:]}") from also
     checks = {c.name: c for c in parse_check_runs([json.loads(line) for line in out.splitlines() if line.strip()])}
     try:
-        out = await run_cmd(["gh", "api", f"repos/{repo}/commits/{sha}/status", "--jq", ".statuses[] | {context, state, target_url}"], cwd=None, env=env, timeout=60)
+        # Every page: GitHub gives 30 statuses by default, and a failed one beyond them would be left out.
+        out = await run_cmd(
+            ["gh", "api", f"repos/{repo}/commits/{sha}/status?per_page=100", "--paginate", "--jq", ".statuses[] | {context, state, target_url}"],
+            cwd=None, env=env, timeout=90,
+        )  # fmt: skip
     except WorkspaceError as refused:
         if statuses_required:
             raise WorkspaceError(f"the commit's statuses cannot be read (a fine-grained token needs \"Commit statuses: read\"): {str(refused)[-250:]}") from refused

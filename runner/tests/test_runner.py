@@ -1357,7 +1357,7 @@ async def test_a_token_that_cannot_read_check_runs_reads_the_runs_of_actions(mon
     monkeypatch.setattr(github, "run_cmd", host)
     checks = {c.name: (c.state, c.link) for c in await github.commit_checks(Credentials(github_token="fine"), "acme/api", "abc")}
     assert checks == {"Deploy": ("pass", "https://ci/1"), "Tests": ("pending", "https://ci/2"), "security/scan": ("fail", "https://scan/1")}
-    assert asked == ["repos/acme/api/commits/abc/check-runs?per_page=100", "repos/acme/api/actions/runs?head_sha=abc&per_page=100", "repos/acme/api/commits/abc/status"]
+    assert asked == ["repos/acme/api/commits/abc/check-runs?per_page=100", "repos/acme/api/actions/runs?head_sha=abc&per_page=100", "repos/acme/api/commits/abc/status?per_page=100"]
     # Neither can be read: the error names both, so the user sees what the token lacks.
     with pytest.raises(WorkspaceError, match="the runs of Actions neither"):
         await github.commit_checks(Credentials(github_token="nothing"), "acme/api", "abc")
@@ -1371,7 +1371,7 @@ async def test_a_failed_status_counts_next_to_green_check_runs(monkeypatch):
     async def host(args, cwd, env, timeout=600):
         if "check-runs" in args[2]:
             return '{"name":"Tests","status":"completed","conclusion":"success","html_url":"https://ci/1"}'
-        assert "/status" in args[2]
+        assert "/status?per_page=100" in args[2] and "--paginate" in args  # all of them, not GitHub's first 30
         if env.get("GH_TOKEN") == "no-statuses":
             raise WorkspaceError("gh api failed: Resource not accessible by personal access token (HTTP 403)")
         return '{"context":"deploy","state":"failure","target_url":"https://deploy/1"}\n{"context":"Tests","state":"failure","target_url":"x"}'
