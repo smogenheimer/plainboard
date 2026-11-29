@@ -1,4 +1,7 @@
 // Markdown tables as text: finding the one at the cursor and writing one back. No React here, so it can be tested alone.
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
 
 export type Align = "" | "left" | "center" | "right";
 export interface TableData {
@@ -6,8 +9,8 @@ export interface TableData {
   align: Align[];
 }
 /** A Markdown table in a text: where it stands and what it holds. `source` is its text, `nth` of `total` says
- * which of the places with exactly that text it is, and `indent` is what stands before its header row (a table
- * inside a list item). */
+ * which of the places with exactly that text it is, and `indent` is what its lines after the first begin with
+ * (a table in a list item or a quote). */
 export interface FoundTable extends TableData {
   start: number;
   end: number;
@@ -17,18 +20,33 @@ export interface FoundTable extends TableData {
   indent: string;
 }
 
-const SEPARATOR = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
-/** The line that opens or closes a fenced code block, also one in a list item or a quote (behind its marker or
- * indentation). A backtick fence takes no backtick after it: "```code```" is code within a line. */
-const FENCE = /^(?:\s|>|[-*+]\s|\d{1,9}[.)]\s)*(~{3,}(.*)|`{3,}([^`]*))$/;
-/** A line that starts another block and so ends a table: heading, quote, code fence, list item, rule. */
-const BLOCK = /^ {0,3}(#{1,6}(\s|$)|>|```|~~~|[-*+]\s|\d{1,9}[.)]\s|([-*_][ \t]*){3,}$)/;
+/** What the parser gives, as far as it is read here. */
+interface Node {
+  type: string;
+  position?: { start: { offset?: number }; end: { offset?: number } };
+  children?: Node[];
+  align?: (string | null)[] | null;
+}
 
-function cells(line: string): string[] {
-  let s = line.trim();
-  if (s.startsWith("|")) s = s.slice(1);
-  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
-  return s.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+// The same parser the page is shown with, so a table here is exactly what is a table there: where one ends,
+// what a code block is, what belongs to a list item or a quote.
+const parser = unified().use(remarkParse).use(remarkGfm);
+const from = (n: Node) => n.position?.start.offset ?? 0;
+const to = (n: Node) => n.position?.end.offset ?? 0;
+
+// The cursor moves far more often than the text changes: the tables of the last text are kept.
+let last: { value: string; tables: Node[] } | null = null;
+function tablesOf(value: string): Node[] {
+  if (last?.value === value) return last.tables;
+  const tables: Node[] = [];
+  const walk = (n: Node) => {
+    if (n.type === "table") tables.push(n);
+    else n.children?.forEach(walk);
+  };
+  // A text without a delimiter row holds no table: no need to parse it.
+  if (/^[ \t>]*[ \t:|-]*-[ \t:|-]*$/m.test(value) && value.includes("|")) walk(parser.parse(value) as Node);
+  last = { value, tables };
+  return tables;
 }
 
 /** Every place `source` stands in `value`. */
@@ -38,49 +56,26 @@ function places(value: string, source: string): number[] {
   return out;
 }
 
-/** The Markdown table the cursor at `pos` stands in, if any. A table is a header row with a pipe, a delimiter
- * row with as many cells, and the lines after it up to a blank line or the start of another block; a body row
- * needs no pipe. What stands in a fenced code block is text, not a table. */
+/** The Markdown table the cursor at `pos` stands in, if any. */
 export function findTable(value: string, pos: number): FoundTable | null {
-  const lines = value.split("\n");
-  const starts: number[] = [];
-  let at = 0;
-  for (const l of lines) {
-    starts.push(at);
-    at += l.length + 1;
-  }
-  const i = starts.findLastIndex((s) => s <= pos);
-  const isHeader = (n: number) => n + 1 < lines.length && lines[n].includes("|") && SEPARATOR.test(lines[n + 1]) && cells(lines[n]).length === cells(lines[n + 1]).length;
-  let fence = "";
-  for (let first = 0; first <= i; first++) {
-    const mark = FENCE.exec(lines[first]);
-    const ticks = mark ? /^(`+|~+)/.exec(mark[1])![0] : "";
-    if (fence) {
-      if (ticks[0] === fence[0] && ticks.length >= fence.length && !(mark![2] ?? mark![3]).trim()) fence = "";
-      continue;
-    }
-    if (ticks) {
-      fence = ticks;
-      continue;
-    }
-    if (!isHeader(first)) continue;
-    let last = first + 1;
-    while (last + 1 < lines.length && lines[last + 1].trim() !== "" && !BLOCK.test(lines[last + 1])) last++;
-    if (i > last) {
-      first = last;
-      continue;
-    }
-    const align: Align[] = cells(lines[first + 1]).map((c) => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : c.startsWith(":") ? "left" : ""));
-    const raw = [lines[first], ...lines.slice(first + 2, last + 1)].map(cells);
-    const width = Math.max(align.length, ...raw.map((r) => r.length));
-    const rows = raw.map((r) => Array.from({ length: width }, (_, c) => r[c] ?? ""));
-    const start = starts[first];
-    const end = starts[last] + lines[last].length;
-    const source = value.slice(start, end);
-    const all = places(value, source);
-    return { rows, align: Array.from({ length: width }, (_, c) => align[c] ?? ""), start, end, source, nth: all.indexOf(start), total: all.length, indent: /^\s*/.exec(lines[first])![0] };
-  }
-  return null;
+  const lineStart = value.lastIndexOf("\n", pos - 1) + 1;
+  const lineEnd = value.indexOf("\n", pos);
+  // Anywhere on one of its lines counts, also in front of the first pipe of an indented row.
+  const table = tablesOf(value).find((n) => from(n) <= (lineEnd === -1 ? value.length : lineEnd) && to(n) >= lineStart);
+  if (!table) return null;
+  const start = from(table);
+  const end = to(table);
+  // A cell as it is written, not as it is shown: `code` and **bold** stay what they are.
+  const raw = (table.children ?? []).map((row) => (row.children ?? []).map((cell) => (cell.children?.length ? value.slice(from(cell.children[0]), to(cell.children[cell.children.length - 1])).replace(/\\\|/g, "|") : "")));
+  const marks = table.align ?? [];
+  const width = Math.max(marks.length, ...raw.map((r) => r.length));
+  const rows = raw.map((r) => Array.from({ length: width }, (_, c) => r[c] ?? ""));
+  const align = Array.from({ length: width }, (_, c): Align => (marks[c] === "left" || marks[c] === "center" || marks[c] === "right" ? (marks[c] as Align) : ""));
+  const source = value.slice(start, end);
+  const all = places(value, source);
+  // What stands before the table on its first line, with a list marker as the spaces its other lines have.
+  const indent = value.slice(value.lastIndexOf("\n", start - 1) + 1, start).replace(/[^\s>]/g, " ");
+  return { rows, align, start, end, source, nth: all.indexOf(start), total: all.length, indent };
 }
 
 /** Where a table found earlier starts now. The text may have changed since (an upload that finished put its
@@ -92,9 +87,10 @@ export function tableStart(value: string, found: FoundTable): number {
   return all.length === found.total ? all[found.nth] : -1;
 }
 
-/** A table's Markdown with every line behind `indent`, so a table in a list item stays in it. */
+/** A table's Markdown with every line after the first behind `indent`, so a table in a list item or a quote
+ * stays in it (the first line stands where the table began). */
 export function indented(markdown: string, indent: string): string {
-  return indent ? markdown.replace(/^/gm, indent) : markdown;
+  return indent ? markdown.replace(/\n/g, `\n${indent}`) : markdown;
 }
 
 /** Clean Markdown: pipes escaped, line breaks as spaces, columns padded, empty rows left out. */

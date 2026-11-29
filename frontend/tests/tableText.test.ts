@@ -7,7 +7,7 @@ const TABLE = "| A | B |\n| --- | --- |\n| x | y |";
 
 test("the table at the cursor is found from any of its lines, with its range", () => {
   const text = `Intro\n\n${TABLE}\n\nOutro`;
-  for (const pos of [text.indexOf("| A"), text.indexOf("---"), text.indexOf("| x") + 3]) {
+  for (const pos of [text.indexOf("| A"), text.indexOf("---"), text.indexOf("| x") + 3, text.indexOf(TABLE) + TABLE.length]) {
     const found = findTable(text, pos);
     assert.ok(found);
     assert.equal(text.slice(found.start, found.end), TABLE);
@@ -52,6 +52,14 @@ test("two tables in a row are told apart", () => {
   assert.deepEqual(found.align, ["center"]);
 });
 
+test("a cell is read as it is written", () => {
+  const text = "| Name | Use |\n| :-- | --: |\n| `a\\|b` | **bold** and [link](x) |\n|  | only this |";
+  const found = findTable(text, 0);
+  assert.ok(found);
+  assert.deepEqual(found.rows, [["Name", "Use"], ["`a|b`", "**bold** and [link](x)"], ["", "only this"]]);
+  assert.deepEqual(found.align, ["left", "right"]);
+});
+
 test("a table is found again after the text around it moved", () => {
   const text = `Intro\n\n${TABLE}\n`;
   const found = findTable(text, text.indexOf("| x"));
@@ -76,18 +84,25 @@ test("of two tables with the same text, the one that was opened is found again, 
   assert.equal(tableStart(text.replace("| x |", "| x ![shot](a.png) |"), first), -1);
 });
 
-test("a table in a list item keeps its indentation", () => {
-  const text = "- item\n\n  | A |\n  | --- |\n  | x |\n";
-  const found = findTable(text, text.indexOf("| x"));
-  assert.ok(found);
-  assert.equal(found.indent, "  ");
-  assert.deepEqual(found.rows, [["A"], ["x"]]);
-  const md = indented(tableMarkdown({ rows: [["A"], ["y"]], align: [""] }), found.indent);
-  assert.equal(md, "  | A   |\n  | --- |\n  | y   |");
-  assert.equal(indented("| A |", ""), "| A |");
+/** What saving does: the table's text replaced by the new one, behind the table's indentation. */
+function replaced(text: string, pos: number, rows: string[][]): string {
+  const found = findTable(text, pos);
+  assert.ok(found, text);
+  const md = indented(tableMarkdown({ rows, align: rows[0].map(() => "") }), found.indent);
+  return text.slice(0, found.start) + md + text.slice(found.end);
+}
+
+test("a table in a list item or a quote stays in it when it is replaced", () => {
+  const rows = [["A"], ["y"]];
+  const item = "- item\n\n  | A |\n  | --- |\n  | x |\n\nafter";
+  // From the indentation in front of a row, too.
+  for (const pos of [item.indexOf("| x"), item.indexOf("  | ---")]) assert.equal(replaced(item, pos, rows), "- item\n\n  | A   |\n  | --- |\n  | y   |\n\nafter");
+  assert.equal(replaced("1. | A |\n   | --- |\n   | x |", 4, rows), "1. | A   |\n   | --- |\n   | y   |");
+  assert.equal(replaced("> | A |\n> | --- |\n> | x |\n\nafter", 3, rows), "> | A   |\n> | --- |\n> | y   |\n\nafter");
+  assert.equal(replaced(`${TABLE}\n`, 0, [["A", "B"], ["x", "z"]]), "| A   | B   |\n| --- | --- |\n| x   | z   |\n");
 });
 
-test("a table written in a fenced code block is text, not a table", () => {
+test("a table written in a code block is text, not a table", () => {
   for (const fence of ["```", "~~~", "````md"]) {
     const text = `${fence}\n${TABLE}\n${fence.replace("md", "")}\n\n${TABLE}\n`;
     assert.equal(findTable(text, text.indexOf("| x")), null, fence);
@@ -95,24 +110,27 @@ test("a table written in a fenced code block is text, not a table", () => {
     assert.ok(after, fence);
     assert.equal(after.start, text.lastIndexOf(TABLE));
   }
+  const inItem = "- ```\n  | A |\n  | --- |\n  | x |\n  ```\n";
+  assert.equal(findTable(inItem, inItem.indexOf("| x")), null);
+  const indentedCode = "text\n\n    | A |\n    | --- |\n    | x |\n";
+  assert.equal(findTable(indentedCode, indentedCode.indexOf("| x")), null);
 });
 
-test("a code block in a list item or a quote ends where it ends, and the table after it is found", () => {
-  for (const block of ["- ```\n  code\n  ```", "1. ~~~\n   | A |\n   | --- |\n   ~~~", "> ```\n> code\n> ```"]) {
+test("the table after a code block is found, however that block ends", () => {
+  const blocks = [
+    "- ```\n  code\n  ```", // a block in a list item
+    "1. ~~~\n   | A |\n   | --- |\n   ~~~",
+    "> ```\n> code\n> ```", // in a quote, closed
+    "> ```\n> code", // in a quote, ended by the quote's end
+    "    ```", // indented code, not a fence
+    "```example```", // code within a line
+  ];
+  for (const block of blocks) {
     const text = `${block}\n\n${TABLE}\n`;
     const found = findTable(text, text.lastIndexOf("| x"));
     assert.ok(found, block);
     assert.equal(found.start, text.lastIndexOf(TABLE), block);
   }
-  const inItem = "- ```\n  | A |\n  | --- |\n  | x |\n  ```\n";
-  assert.equal(findTable(inItem, inItem.indexOf("| x")), null);
-});
-
-test("backticks around code within a line open no code block", () => {
-  const text = `\`\`\`example\`\`\`\n\n${TABLE}\n`;
-  const found = findTable(text, text.indexOf("| x"));
-  assert.ok(found);
-  assert.equal(found.start, text.indexOf(TABLE));
 });
 
 test("what the editor writes is read back the same", () => {
