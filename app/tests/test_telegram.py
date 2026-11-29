@@ -343,6 +343,38 @@ def test_evidence_telegram_cannot_photograph_is_still_answerable_in_the_chat(cli
     assert answered["status"] == "answered"
 
 
+def test_a_request_from_before_evidence_was_tracked_is_shown_again(client, project):
+    from plainboard.db import sessionmaker
+    from plainboard.models import Task
+    from plainboard.services import decisions, telegram
+
+    fake, watcher = link(client)
+    pid = project["id"]
+    task = client.post(f"/api/projects/{pid}/tasks", json={"title": "Menu", "status": "review"}).json()
+    old = client.post(f"/api/tasks/{task['id']}/attachments", files={"files": ("menu.png", b"\x89PNG one", "image/png")}).json()[0]
+
+    async def make():
+        async with sessionmaker()() as s:
+            return (await decisions.create(s, await s.get(Task, task["id"]), "Menu ok?", kind="review", attachment_ids=[old["id"]])).id
+
+    decision_id = client.portal.call(make)
+    client.portal.call(watcher.tick)
+    assert len(fake.sent("sendPhoto")) == 1
+
+    async def forget():  # what an answer from the version before this tracking looks like
+        async with sessionmaker()() as s:
+            st = await telegram.state(s)
+            st["request_files"] = {}
+            await telegram.save_state(s, st)
+
+    client.portal.call(forget)
+    new = client.post(f"/api/tasks/{task['id']}/attachments", files={"files": ("menu.png", b"\x89PNG two", "image/png")}).json()[0]
+    client.portal.call(watcher.handle, {"update_id": 2, "callback_query": {"id": "q1", "from": ADMIN_TG, "data": f"a:{decision_id}:0"}})
+    assert len(fake.sent("sendPhoto")) == 2  # shown again, now with the current picture
+    (answered,) = [d for d in client.get(f"/api/tasks/{task['id']}").json()["decisions"] if d["id"] == decision_id]
+    assert (answered["status"], answered["attachment_ids"]) == ("answered", [new["id"]])
+
+
 def signed(user: dict, bot_token: str = "123:abc", age: int = 0) -> str:
     """initData as Telegram signs it for a Mini App."""
     import hashlib

@@ -8,7 +8,7 @@ import { Markdown } from "../../components/Markdown";
 import { Button, ErrorText, Field, Input, Spinner, Textarea } from "../../components/ui";
 
 type Supervisor = { agent_id: number; project_id: number; provider: string; model: string; effort: string | null; account_id: number | null; instructions: string };
-type Proposal = { id: number; kind: string; project_id: number | null; run_id: number | null; summary: string; status: "open" | "working" | "done" | "declined" | "failed"; result: string };
+type Proposal = { id: number; kind: string; project_id: number | null; run_id: number | null; summary: string; status: "open" | "working" | "done" | "declined" | "failed"; result: string; attachment_ids: number[] };
 type Sent = { run_id: number | null; plain: string };
 const PROPOSAL_PAGE = 50;
 
@@ -25,7 +25,11 @@ function ProposalCard({ proposal, onDone }: { proposal: Proposal; onDone: (sent?
     setBusy(true);
     setError(null);
     try {
-      const out = await api.post<{ proposal: Proposal; sent: Sent | null }>(`/supervisor/proposals/${proposal.id}`, { action, text });
+      const out = await api.post<{ proposal: Proposal; sent: Sent | null }>(`/supervisor/proposals/${proposal.id}`, {
+        action,
+        text,
+        attachment_ids: proposal.attachment_ids,
+      });
       onDone(out.sent);
     } catch (err) {
       setError(err);

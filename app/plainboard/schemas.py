@@ -2240,6 +2240,7 @@ class ProposalOut(ORM):
     result: str
     created_at: UTCDateTime
     decided_at: UTCDateTime | None
+    attachment_ids: list[int] = []  # the evidence of the request an answer is about (#20, #31)
 
 
 class SupervisorOut(BaseModel):
@@ -2273,6 +2274,7 @@ class SupervisorSent(BaseModel):
 class ProposalDecision(BaseModel):
     action: Literal["yes", "no", "change"]
     text: str = Field(default="", max_length=4000)
+    attachment_ids: list[int] | None = None  # what the user was shown of an answer's evidence; None: nothing to match
 
 
 class ProposalDecided(BaseModel):

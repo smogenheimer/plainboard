@@ -10,10 +10,12 @@ from __future__ import annotations
 from fastapi import APIRouter
 from sqlalchemy import select
 
-from ..models import Proposal, ProposalStatus
+from ..models import Decision, Proposal, ProposalStatus
 from ..schemas import ProposalDecided, ProposalDecision, ProposalOut, SupervisorMessageIn, SupervisorOut, SupervisorSent, SupervisorUpdate
 from ..services import accounts as account_service
 from ..services import agents as agent_service
+from ..services import board as board_service
+from ..services import decisions as decision_service
 from ..services import supervisor as supervisor_service
 from .deps import Runs, Session, Who
 
@@ -24,6 +26,16 @@ def _out(agent) -> SupervisorOut:
     return SupervisorOut(
         agent_id=agent.id, project_id=agent.project_id, provider=agent.provider, model=agent.model, effort=agent.effort, account_id=agent.account_id, instructions=agent.instructions
     )
+
+
+async def _proposal_out(session: Session, proposal: Proposal) -> ProposalOut:
+    """A proposal; an answer also names the request's current evidence, so the user's press sends what was shown."""
+    out = ProposalOut.model_validate(proposal)
+    if proposal.kind == "answer" and (request_id := (proposal.data or {}).get("request_id")):
+        decision = await session.get(Decision, int(request_id))
+        if decision is not None:
+            out.attachment_ids = decision_service.evidence_ids(await board_service.decision_out(session, decision))
+    return out
 
 
 @router.get("", response_model=SupervisorOut)
@@ -74,12 +86,12 @@ async def list_proposals(session: Session, open: bool = False, limit: int = 50, 
         q = q.where(Proposal.status.in_((ProposalStatus.DONE, ProposalStatus.DECLINED, ProposalStatus.FAILED)))
     if before_id is not None:
         q = q.where(Proposal.id < before_id)
-    return [ProposalOut.model_validate(p) for p in await session.scalars(q)]
+    return [await _proposal_out(session, p) for p in await session.scalars(q)]
 
 
 @router.post("/proposals/{proposal_id}", response_model=ProposalDecided)
 async def decide(proposal_id: int, body: ProposalDecision, session: Session, runs: Runs, who: Who) -> ProposalDecided:
     proposal = await supervisor_service.get_proposal(session, proposal_id)
-    proposal, run, plain = await supervisor_service.decide(session, runs, proposal, body.action, who.user, body.text)
+    proposal, run, plain = await supervisor_service.decide(session, runs, proposal, body.action, who.user, body.text, attachment_ids=body.attachment_ids)
     sent = SupervisorSent(run_id=run.id if run else None, plain=plain) if (run or plain) else None
-    return ProposalDecided(proposal=ProposalOut.model_validate(proposal), sent=sent)
+    return ProposalDecided(proposal=await _proposal_out(session, proposal), sent=sent)
