@@ -225,3 +225,73 @@ def test_tokens_are_each_persons_own(path):
     from plainboard.services.access import Need, rule_for
 
     assert rule_for(path).read == Need.USER and rule_for(path).write == Need.USER
+
+
+def test_files_move_through_one_time_signed_addresses(client, project, monkeypatch):
+    from plainboard import config
+    from plainboard.models import Attachment, McpCall
+    from plainboard.services import file_links
+    from sqlalchemy import select
+
+    pid = project["id"]
+    token = make_token(client)
+    reader = make_token(client, read_only=True)
+    ticket = client.post(f"/api/projects/{pid}/tasks", json={"title": "Pictures"}).json()
+    other = client.post(f"/api/projects/{pid}/tasks", json={"title": "Other"}).json()
+    listed = mcp(client, token, "tools/list").json()["result"]["tools"]
+    assert "max 50 MB" in next(t for t in listed if t["name"] == "upload_url")["description"]
+    assert "50 MB" in mcp(client, token, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}).json()["result"]["instructions"]
+
+    def address(filename: str = "shot.png", number: int = ticket["number"], **more) -> str:
+        ok, text = call(client, token, "upload_url", project="demo-project", number=number, filename=filename, **more)
+        assert ok and "curl -sS -T <file> 'http://" in text, text
+        assert f"/api/tasks/{ticket['id'] if number == ticket['number'] else other['id']}/attachments'" in text  # the REST way, with the token
+        return "/" + text.split("-T <file> '")[1].split("'")[0].split("/", 3)[3]
+
+    png = b"\x89PNG\r\n\x1a\n" + b"0" * 100
+    url = address()
+    client.cookies.clear()  # no login: the address is enough
+    resp = client.put(url, content=png)
+    assert resp.status_code == 201 and resp.text.startswith("Attached ") and f"to #{ticket['number']}" in resp.text, resp.text
+    first = int(resp.text.split()[1])
+    assert client.put(url, content=png).status_code == 410  # once
+    # The same name again: a new version of it; replacing a replaced one is refused.
+    second = int(client.put(address(), content=b"v2").text.split()[1])
+    assert client.put(address(replaces=first), content=b"v3").status_code == 400
+    # Bound to its ticket, not valid when changed or too old, nor for a token that can only read.
+    assert client.put(address().replace(f"/upload/{ticket['id']}/", f"/upload/{other['id']}/"), content=png).status_code == 403
+    assert client.put(address()[:-3] + "xyz", content=png).status_code == 403
+    late = address()
+    monkeypatch.setattr(file_links, "MAX_AGE", -1)
+    assert client.put(late, content=png).status_code == 403
+    monkeypatch.setattr(file_links, "MAX_AGE", 15 * 60)
+    ok, text = call(client, reader, "upload_url", project="demo-project", number=ticket["number"], filename="x.png")
+    assert not ok and "only read" in text
+    # The size limit, the same as for every upload.
+    monkeypatch.setenv("PLAINBOARD_MAX_UPLOAD_MB", "1")
+    config.get_config.cache_clear()
+    assert client.put(address("big.bin"), content=b"\0" * (1024 * 1024 + 1)).status_code == 413
+
+    # Downloads: a short-lived address instead of the content.
+    ok, text = call(client, token, "get_attachment", attachment_id=second)
+    assert ok and "curl -sSf -o shot.png 'http://" in text, text
+    download = "/" + text.rsplit("'", 2)[1].split("/", 3)[3]
+    got = client.get(download)
+    assert got.status_code == 200 and got.content == b"v2"
+    assert client.get(download.replace(f"/download/{second}/", f"/download/{first}/")).status_code == 403
+    # A revoked token's addresses stop working with it.
+    upload = address("late.png")
+    sign_in(client, "admin", ADMIN_PASSWORD)
+    token_id = next(t["id"] for t in client.get("/api/tokens").json() if not t["read_only"])
+    assert client.delete(f"/api/tokens/{token_id}").status_code == 204
+    client.cookies.clear()
+    assert client.get(download).status_code == 403 and client.put(upload, content=png).status_code == 403
+
+    async def stored(session):
+        rows = list(await session.scalars(select(Attachment).where(Attachment.task_id == ticket["id"]).order_by(Attachment.id)))
+        calls = [c.tool for c in await session.scalars(select(McpCall).where(McpCall.tool.in_(("upload_file", "download_file"))))]
+        return [(a.filename, a.replaces_id) for a in rows], calls
+
+    rows, calls = db(stored)
+    assert rows == [("shot.png", None), ("shot.png", first)]
+    assert calls.count("upload_file") >= 3 and "download_file" in calls

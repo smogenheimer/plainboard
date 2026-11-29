@@ -71,16 +71,31 @@ async def authenticate(session: AsyncSession, secret: str) -> tuple[User, Person
     if not secret.startswith(PREFIX):
         return None
     token = await session.scalar(select(PersonalToken).where(PersonalToken.token_hash == _hash(secret)))
-    now = utcnow()
-    if token is None or (token.expires_at is not None and token.expires_at <= now):
+    found = await _usable(session, token)
+    if found is None:
         return None
-    user = await session.get(User, token.user_id)
-    if user is None or not user.enabled or not await enabled(session):
-        return None
+    user, now = found, utcnow()
     if token.last_used_at is None or now - token.last_used_at > USED_EVERY:
         token.last_used_at = now
         await session.commit()
     return user, token
+
+
+async def _usable(session: AsyncSession, token: PersonalToken | None) -> User | None:
+    if token is None or (token.expires_at is not None and token.expires_at <= utcnow()):
+        return None
+    user = await session.get(User, token.user_id)
+    if user is None or not user.enabled or not await enabled(session):
+        return None
+    return user
+
+
+async def still_valid(session: AsyncSession, token_id: int) -> tuple[User, PersonalToken] | None:
+    """The person and token behind an address the token had signed (services/file_links.py): the same checks as
+    ``authenticate``, so a revoked or expired token's addresses stop working with it."""
+    token = await session.get(PersonalToken, token_id)
+    user = await _usable(session, token)
+    return None if user is None or token is None else (user, token)
 
 
 class RateLimit:

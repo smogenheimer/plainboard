@@ -343,6 +343,15 @@ class McpCall(Base):
     error: Mapped[str] = mapped_column(String(300), default="")
 
 
+class UsedNonce(Base):
+    """A one-time signed address that was used (services/file_links.py): it can't be used again. Kept as long
+    as the address would be valid. Not project data."""
+
+    __tablename__ = "used_nonces"
+    nonce: Mapped[str] = mapped_column(String(64), primary_key=True)
+    used_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+
+
 class UserSession(Base):
     """A signed-in browser. The login cookie names one; signing out deletes it, so a copied cookie is
     of no use afterwards. Not project data: moving a project takes none along."""
