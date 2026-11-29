@@ -666,7 +666,92 @@ async def test_review_edge_cases_permissions_race_interrupted_and_refusal(tmp_pa
     assert list((tmp_path / "bridge_fail").glob("*.json")) == []
 
 
-async def test_end_to_end_fake_acp_subprocess_run_resume_complete_and_check(tmp_path, monkeypatch, caplog):
+async def test_max_turns_stops_run_at_budget(monkeypatch):
+    notices.drain("oc1")
+    monkeypatch.setattr(opencode_go, "NOTICE_CHECK_SECONDS", 0.01)
+    monkeypatch.setattr(opencode_go, "NOTICE_GRACE_SECONDS", 0)
+
+    def update(session_update: str, **fields) -> dict:
+        return {"method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": session_update, **fields}}}
+
+    def prompts(srv: FakeAcpServer) -> list[str]:
+        return [p["prompt"][0]["text"] for m, p in srv.requests if m == "session/prompt"]
+
+    # 1. A text-only turn uses one request and completes normally inside a one-turn budget.
+    text_srv = FakeAcpServer(
+        script=[
+            update("agent_message_chunk", content={"type": "text", "text": "Only turn."}),
+            "finish_prompt",
+        ],
+        prompt_results=[{"stopReason": "end_turn"}],
+    )
+    text_events = [e async for e in TurnRunner(text_srv, EventMapper("s1"), spec(max_turns=1), "Hi").run()]
+    assert prompts(text_srv) == ["Hi"]
+    assert text_events[-1].type == "result" and not text_events[-1].is_error
+    assert text_events[-1].text == "Only turn." and text_events[-1].num_turns == 1
+
+    # 2. The tool wave that exhausts the budget is cancelled instead of starting another request.
+    tool_srv = FakeAcpServer(
+        script=[
+            update("tool_call", toolCallId="c1", name="shell", kind="execute", status="in_progress", rawInput={"command": "ls"}),
+            update("tool_call_update", toolCallId="c1", status="completed"),
+            update("agent_message_chunk", content={"type": "text", "text": "Not requested."}),
+            "finish_prompt",
+        ],
+        prompt_results=[{"stopReason": "cancelled"}],
+    )
+    tool_events = [e async for e in TurnRunner(tool_srv, EventMapper("s1"), spec(max_turns=1), "Go").run()]
+    assert prompts(tool_srv) == ["Go"]
+    assert any(m == "session/cancel" for m, _ in tool_srv.notifications)
+    assert tool_events[-1].type == "result" and tool_events[-1].is_error
+    assert tool_events[-1].error == "Reached maximum turns (1)" and tool_events[-1].num_turns == 1
+
+    # 3. A two-turn budget lets the request that follows a tool wave run to completion.
+    two_turn_srv = FakeAcpServer(
+        script=[
+            update("tool_call", toolCallId="c1", name="shell", kind="execute", status="in_progress", rawInput={"command": "ls"}),
+            update("tool_call_update", toolCallId="c1", status="completed"),
+            update("agent_message_chunk", content={"type": "text", "text": "Answer."}),
+            "finish_prompt",
+        ],
+        prompt_results=[{"stopReason": "end_turn"}],
+    )
+    two_turn_events = [e async for e in TurnRunner(two_turn_srv, EventMapper("s1"), spec(max_turns=2), "Go").run()]
+    assert prompts(two_turn_srv) == ["Go"]
+    assert not any(m == "session/cancel" for m, _ in two_turn_srv.notifications)
+    assert two_turn_events[-1].type == "result" and not two_turn_events[-1].is_error
+    assert two_turn_events[-1].text == "Answer." and two_turn_events[-1].num_turns == 2
+
+    # 4. The drained tool update applies the same budget rule as the live loop.
+    class DrainAtCapServer(FakeAcpServer):
+        def drain_nowait(self) -> list:
+            return [update("tool_call_update", toolCallId="c1", status="completed")]
+
+    drain_srv = DrainAtCapServer(
+        script=[update("tool_call", toolCallId="c1", name="shell", kind="execute", status="in_progress", rawInput={"command": "ls"}), "finish_prompt"],
+        prompt_results=[{"stopReason": "end_turn"}],
+    )
+    drain_events = [e async for e in TurnRunner(drain_srv, EventMapper("s1"), spec(max_turns=1), "Go").run()]
+    assert any(m == "session/cancel" for m, _ in drain_srv.notifications)
+    assert drain_events[-1].type == "result" and drain_events[-1].is_error
+    assert drain_events[-1].error == "Reached maximum turns (1)"
+
+    # 5. A pending notice cannot start a follow-up prompt once the budget is spent.
+    notices.push("oc1", "One more thing")
+    notice_srv = FakeAcpServer(
+        script=[
+            update("agent_message_chunk", content={"type": "text", "text": "Done."}),
+            "finish_prompt",
+        ],
+        prompt_results=[{"stopReason": "end_turn"}],
+    )
+    notice_events = [e async for e in TurnRunner(notice_srv, EventMapper("s1"), spec(max_turns=1), "Hi").run()]
+    assert prompts(notice_srv) == ["Hi"]
+    assert notice_events[-1].type == "result" and not notice_events[-1].is_error and notice_events[-1].text == "Done."
+    notices.drain("oc1")
+
+
+async def test_end_to_end_fake_acp_subprocess_run_resume_complete_and_check(tmp_path, monkeypatch):
     """Spawn a real Python subprocess implementing OpenCode's ACP protocol over stdio to verify
     AcpServer framing, session/new, session/resume, session-not-found, complete(), and check()."""
     fake_script = tmp_path / "fake_opencode.py"
@@ -781,10 +866,10 @@ async def test_end_to_end_fake_acp_subprocess_run_resume_complete_and_check(tmp_
     # 1. Fresh run with partial 2-window report -> complete=False, covers=[]
     run_spec = spec(effort="high", max_turns=40)
     events = [e async for e in provider.run(run_spec, bridge)]
-    assert "cannot enforce max_turns=40" in caplog.text
     assert events[0].type == "session" and events[0].session_id == "ses_new_1"
     assert any(e.type == "limits" and not e.complete and e.covers == [] and len(e.windows) == 2 for e in events)
     assert events[-1].type == "result" and not events[-1].is_error and events[-1].text == "OK" and events[-1].output_tokens == 8
+    assert events[-1].num_turns == 1  # Well inside the 40-turn budget, so the run is not stopped.
 
     # Complete 3-window report -> complete=True and covers=ALL_USAGE_WINDOWS
     usage_mode["complete"] = True
