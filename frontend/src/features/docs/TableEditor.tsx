@@ -5,7 +5,7 @@ import { useTranslation } from "react-i18next";
 import { Button, IconButton, Modal, Textarea } from "../../components/ui";
 import { tableMarkdown, type Align, type TableData } from "./tableText";
 
-export { findTable, tableMarkdown, tableStart, type Align, type FoundTable, type TableData } from "./tableText";
+export { findTable, indented, tableMarkdown, tableStart, type Align, type FoundTable, type TableData } from "./tableText";
 
 /** Tab-separated text as a spreadsheet copies it; quoted cells may hold tabs, line breaks and doubled quotes. */
 function parseTsv(text: string): string[][] {

@@ -1,7 +1,7 @@
 // Markdown tables in the docs editor: which lines belong to the table at the cursor. Run: npm test.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { findTable, tableMarkdown, tableStart, type Align } from "../src/features/docs/tableText.ts";
+import { findTable, indented, tableMarkdown, tableStart, type Align } from "../src/features/docs/tableText.ts";
 
 const TABLE = "| A | B |\n| --- | --- |\n| x | y |";
 
@@ -56,10 +56,45 @@ test("a table is found again after the text around it moved", () => {
   const text = `Intro\n\n${TABLE}\n`;
   const found = findTable(text, text.indexOf("| x"));
   assert.ok(found);
-  assert.equal(tableStart(text, found, TABLE), found.start);
+  assert.equal(tableStart(text, found), found.start);
   const moved = `![shot](a.png)\n${text}`;
-  assert.equal(tableStart(moved, found, TABLE), moved.indexOf(TABLE));
-  assert.equal(tableStart(text.replace("| x |", "| x ![shot](a.png) |"), found, TABLE), -1);
+  assert.equal(tableStart(moved, found), moved.indexOf(TABLE));
+  assert.equal(tableStart(text.replace("| x |", "| x ![shot](a.png) |"), found), -1);
+});
+
+test("of two tables with the same text, the one that was opened is found again, never the other", () => {
+  const text = `${TABLE}\n\nbetween\n\n${TABLE}\n`;
+  const second = text.lastIndexOf(TABLE);
+  const first = findTable(text, 0);
+  const last = findTable(text, second);
+  assert.ok(first && last);
+  assert.deepEqual([first.nth, first.total, last.nth, last.total], [0, 2, 1, 2]);
+  const moved = `![shot](a.png)\n${text}`;
+  assert.equal(tableStart(moved, first), moved.indexOf(TABLE));
+  assert.equal(tableStart(moved, last), moved.lastIndexOf(TABLE));
+  // A link put into the first one: it is no longer what was opened, and the second must not stand in for it.
+  assert.equal(tableStart(text.replace("| x |", "| x ![shot](a.png) |"), first), -1);
+});
+
+test("a table in a list item keeps its indentation", () => {
+  const text = "- item\n\n  | A |\n  | --- |\n  | x |\n";
+  const found = findTable(text, text.indexOf("| x"));
+  assert.ok(found);
+  assert.equal(found.indent, "  ");
+  assert.deepEqual(found.rows, [["A"], ["x"]]);
+  const md = indented(tableMarkdown({ rows: [["A"], ["y"]], align: [""] }), found.indent);
+  assert.equal(md, "  | A   |\n  | --- |\n  | y   |");
+  assert.equal(indented("| A |", ""), "| A |");
+});
+
+test("a table written in a fenced code block is text, not a table", () => {
+  for (const fence of ["```", "~~~", "````md"]) {
+    const text = `${fence}\n${TABLE}\n${fence.replace("md", "")}\n\n${TABLE}\n`;
+    assert.equal(findTable(text, text.indexOf("| x")), null, fence);
+    const after = findTable(text, text.lastIndexOf("| x"));
+    assert.ok(after, fence);
+    assert.equal(after.start, text.lastIndexOf(TABLE));
+  }
 });
 
 test("what the editor writes is read back the same", () => {
