@@ -99,8 +99,19 @@ def busy_folders(proc: Path = Path("/proc")) -> set[str]:
 def _is_repo(path: Path) -> bool:
     try:
         return (path / ".git").exists()
-    except OSError:  # a folder that may not be looked into (another user's, mode 700): not one to clean up
+    except OSError:  # it may not be looked into: where that decides what may be deleted, ask _unknown first
         return False
+
+
+def _unknown(path: Path) -> str:
+    """Why it cannot be told whether a folder is a clone (its ``.git`` may not be looked at: another user's
+    folder, a link to nowhere readable, a read error); "" when it can. Such a folder may hold work that is
+    nowhere else, so nothing may call it safe to delete."""
+    try:
+        (path / ".git").exists()
+    except OSError as exc:
+        return str(exc)
+    return ""
 
 
 def repos(folder: Path, depth: int = SEARCH_DEPTH) -> list[Path]:
@@ -176,6 +187,8 @@ def unpushed(folder: Path) -> str | None:
             continue  # the link goes, never what it points at
         if not entry.is_dir():
             return f"{entry.name} is not in a clone"
+        if _unknown(entry):
+            return f"{entry.name} could not be looked into"
         if not _is_repo(entry):
             if (entry.name in HARD_BUILD and _marked(entry)) or _tagged(entry):
                 continue
@@ -689,6 +702,8 @@ def assess(folder: Path, top: Path | None = None, depth: int = SEARCH_DEPTH, *, 
     worktree is in use; else unsure."""
     top = top or folder
     name = folder.relative_to(top).as_posix() if folder != top else folder.name
+    if why := _unknown(folder):
+        return "unsure", why
     if _is_repo(folder):
         return _clone_state(folder, name, cwds)
     # A folder that may not be looked into (another user's, mode 700) is not known to be safe. Asking for a

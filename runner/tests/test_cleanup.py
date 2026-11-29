@@ -483,3 +483,17 @@ def test_a_folder_that_may_not_be_looked_into_is_unsure_not_an_error(tmp_path, m
     assert not cleanup._is_repo(locked)
     state, why = cleanup.assess(tmp_path / "scratch")
     assert state == "unsure" and "Permission denied" in why
+
+    # Only its .git may not be looked at, and a cache marker says "safe": whether it is a clone with work of
+    # its own is not known, so it is not safe, and a folder with it in it must stay.
+    (locked / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55")
+
+    def no_git(self, *args, **kwargs):
+        if self == locked / ".git":
+            raise PermissionError(13, "Permission denied", str(self))
+        return stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", no_git)
+    assert cleanup.assess(locked)[0] == "unsure"
+    (tmp_path / "scratch" / "open").rmdir()
+    assert cleanup.unpushed(tmp_path / "scratch") == "locked could not be looked into"
