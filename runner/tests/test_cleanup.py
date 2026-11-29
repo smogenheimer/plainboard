@@ -497,3 +497,20 @@ def test_a_folder_that_may_not_be_looked_into_is_unsure_not_an_error(tmp_path, m
     assert cleanup.assess(locked)[0] == "unsure"
     (tmp_path / "scratch" / "open").rmdir()
     assert cleanup.unpushed(tmp_path / "scratch") == "locked could not be looked into"
+
+
+def test_a_clone_that_cannot_be_looked_into_is_not_reported_as_having_no_work(ws, monkeypatch):
+    """Before a project moves to another runner its folders are asked for work that is nowhere else. A folder
+    whose .git may not be looked at was passed over, so the answer was "nothing", checked."""
+    folder = ws / "p1" / "dev"
+    (folder / "api").mkdir(parents=True)
+    stat, hidden = Path.stat, folder.resolve() / "api" / ".git"
+
+    def no_git(self, *args, **kwargs):
+        if self == hidden:
+            raise PermissionError(13, "Permission denied", str(self))
+        return stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", no_git)
+    (found,) = cleanup.unpushed_work(UnpushedSpec(folders=[str(folder)]))
+    assert (found.folder, found.repo) == (str(folder), "api") and "could not be looked into" in found.problems[0] and "Permission denied" in found.problems[0]

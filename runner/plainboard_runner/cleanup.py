@@ -103,6 +103,10 @@ def _is_repo(path: Path) -> bool:
         return False
 
 
+def _short(why: str) -> str:
+    return why if len(why) <= 120 else why[:117] + "..."
+
+
 def _unknown(path: Path) -> str:
     """Why it cannot be told whether a folder is a clone (its ``.git`` may not be looked at: another user's
     folder, a link to nowhere readable, a read error); "" when it can. Such a folder may hold work that is
@@ -116,8 +120,13 @@ def _unknown(path: Path) -> str:
     return ""
 
 
-def repos(folder: Path, depth: int = SEARCH_DEPTH) -> list[Path]:
-    """Clones (and worktrees) in a folder, not below one another."""
+def repos(folder: Path, depth: int = SEARCH_DEPTH, unknown: list[tuple[Path, str]] | None = None) -> list[Path]:
+    """Clones (and worktrees) in a folder, not below one another. ``unknown`` collects the folders that could
+    not be looked into, with the reason: for a caller that must not take "no clone found" for "no work"."""
+    if why := _unknown(folder):
+        if unknown is not None:
+            unknown.append((folder, why))
+        return []
     if _is_repo(folder):
         return [folder]
     if depth == 0:
@@ -125,11 +134,13 @@ def repos(folder: Path, depth: int = SEARCH_DEPTH) -> list[Path]:
     found = []
     try:
         children = sorted(p for p in folder.iterdir() if p.is_dir() and not p.is_symlink())
-    except OSError:
+    except OSError as exc:
+        if unknown is not None:
+            unknown.append((folder, str(exc)))
         return []
     for child in children:
         if child.name not in HARD_BUILD:
-            found += repos(child, depth - 1)
+            found += repos(child, depth - 1, unknown)
     return found
 
 
@@ -254,13 +265,17 @@ def unpushed_work(spec: UnpushedSpec) -> list[UnpushedWork]:
         folder = folder.resolve()
         if folder == root or not folder.is_relative_to(root):
             continue
-        for repo in repos(folder):
+        unknown: list[tuple[Path, str]] = []
+        for repo in repos(folder, unknown=unknown):
             try:
                 problems = own_work(repo)
             except (subprocess.SubprocessError, OSError, ValueError) as exc:
                 problems = [f"git could not tell ({type(exc).__name__})"]
             if problems:
                 out.append(UnpushedWork(folder=raw, repo=repo.relative_to(folder).as_posix(), problems=problems))
+        # What could not be looked into may be a clone with work that is nowhere else: said, not passed over.
+        for path, why in unknown:
+            out.append(UnpushedWork(folder=raw, repo=path.relative_to(folder).as_posix(), problems=[f"could not be looked into ({_short(why)})"]))
     return out
 
 
