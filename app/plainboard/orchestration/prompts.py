@@ -489,6 +489,7 @@ SECTION_TITLES = {
     "guide": "How you work",
     "customer_languages": "Customer languages",
     "backlog": "Backlog",
+    "board_columns": "Board columns",
     "checks": "Check runs",
     "environment": "Environment",
     "repositories": "Your repositories",
@@ -517,6 +518,7 @@ def system_prompt_sections(
     secrets: list[tuple[str, str]] | None = None,
     own_notes: list[AgentNote] | None = None,
     people: list[tuple[str, str]] | None = None,
+    board_columns: str = "",
 ) -> dict[str, str]:
     """The system prompt as named sections (ordered), so changes can be detected per section."""
     my_repos = my_repos or []
@@ -532,6 +534,8 @@ def system_prompt_sections(
     if agent.is_manager:
         sections["customer_languages"] = customer_languages_rule(project)
         sections["backlog"] = BACKLOG_NEXT if project.continue_with_backlog else BACKLOG_LATER
+        if board_columns:
+            sections["board_columns"] = board_columns
     elif my_repos and project.fast_checks:
         sections["checks"] = FAST_CHECKS
     if project.workspace_path:
@@ -608,8 +612,9 @@ def ticket_brief(
     decisions: list[Decision] | None = None,
     comment_total: int | None = None,
     project: Project | None = None,
+    column: str = "",
 ) -> str:
-    lines = [f"Ticket #{task.number}: {task.title}", f"Status: {task.status}{' (archived)' if task.archived_at else ''} | Priority: {task.priority}" + (f" | Labels: {', '.join(task.labels)}" if task.labels else "")]
+    lines = [f"Ticket #{task.number}: {task.title}", f"Status: {task.status}{f' (column: {column})' if column else ''}{' (archived)' if task.archived_at else ''} | Priority: {task.priority}" + (f" | Labels: {', '.join(task.labels)}" if task.labels else "")]
     if task.description:
         lines += ["", task.description.strip()]
     if task.customer_title:

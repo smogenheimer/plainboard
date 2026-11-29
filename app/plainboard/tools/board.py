@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from ..models import Assignment, Task
 from ..schemas import CUSTOMER_DESCRIPTION_MAX, CUSTOMER_TITLE_MAX, USER_ACTION_MAX, CustomerTextIn, DecisionOption, LanguageCode, LabelColor, Priority, Status, TaskCreate, TaskUpdate
 from ..services import board as board_service
+from ..services import columns as column_service
 from ..services import decisions as decision_service
 from ..services import projects as project_service
 from .registry import ALL, MANAGER, ToolContext, ToolError, local_tool, tool
@@ -70,6 +71,7 @@ class UpdateTaskArgs(BaseModel):
     priority: Priority | None = None
     labels: list[str] | None = None
     user_action: str | None = Field(default=None, max_length=USER_ACTION_MAX, description="What only the user can do (e.g. test on a phone); highlights the ticket until done; empty = clear")
+    column: str | None = Field(default=None, description="Custom board column of its (new) status by name; empty = the status's plain part")
 
 
 class SortTicketsArgs(BaseModel):
@@ -121,11 +123,12 @@ class ResolveDecisionArgs(BaseModel):
     attachment_ids: list[int] = Field(default_factory=list, description="Attachment version IDs the user was shown")
 
 
-def ticket_line(task: Task, action: str = "") -> str:
-    """``action``: what the user has to do for it (board.open_actions)."""
+def ticket_line(task: Task, action: str = "", columns: dict[int, str] | None = None) -> str:
+    """``action``: what the user has to do for it (board.open_actions). ``columns``: the project's custom column names (#26)."""
     labels = f" {{{', '.join(task.labels)}}}" if task.labels else ""
     waiting = f" (user to do: {action})" if action else ""
-    return f"#{task.number} [{task.status}{', archived' if task.archived_at else ''}] ({task.priority}) {task.title}{labels}{waiting}"
+    where = column_service.label(task.status, (columns or {}).get(task.column_id) if task.column_id else None)
+    return f"#{task.number} [{where}{', archived' if task.archived_at else ''}] ({task.priority}) {task.title}{labels}{waiting}"
 
 
 REVIEW_HINT = " Review is only for what the user has to look at: set user_action with what to check, or move it to done."
@@ -144,7 +147,8 @@ async def list_tasks(ctx: ToolContext, args: ListTasksArgs) -> str:
     if not page:
         return f"No tickets at offset {args.offset} ({len(tasks)} match)." if tasks else "No tickets."
     actions = await board_service.open_actions(ctx.session, [t.id for t in page])
-    text = "\n".join(ticket_line(t, actions.get(t.id, "")) for t in page)
+    columns = await column_service.names(ctx.session, ctx.project.id)
+    text = "\n".join(ticket_line(t, actions.get(t.id, ""), columns) for t in page)
     if len(page) < len(tasks):
         text += f"\n(showing {args.offset + 1}-{args.offset + len(page)} of {len(tasks)})"
     return text
@@ -160,7 +164,13 @@ async def get_board_summary(ctx: ToolContext, _args) -> str:
     colors = ", ".join(f"{label}={color}" for label, color in ctx.project.label_colors.items())
     more = f"\n(+{len(open_tasks) - 40} more open: list_tasks)" if len(open_tasks) > 40 else ""
     actions = await board_service.open_actions(ctx.session, [t.id for t in open_tasks[:40]])
-    return f"Counts: {counts}\n" + (f"Label colors: {colors}\n" if colors else "") + "\n".join(ticket_line(t, actions.get(t.id, "")) for t in open_tasks[:40]) + more
+    columns = await column_service.list_columns(ctx.session, ctx.project.id)
+    names = {c.id: c.name for c in columns}
+    if columns:
+        per_column = select(Task.column_id, func.count()).where(Task.project_id == ctx.project.id, Task.archived_at.is_(None), Task.column_id.is_not(None)).group_by(Task.column_id)
+        in_column = dict((await ctx.session.execute(per_column)).all())
+        counts += "\nColumns: " + ", ".join(f"{column_service.label(c.status, c.name)}: {in_column.get(c.id, 0)}" for c in columns)
+    return f"Counts: {counts}\n" + (f"Label colors: {colors}\n" if colors else "") + "\n".join(ticket_line(t, actions.get(t.id, ""), names) for t in open_tasks[:40]) + more
 
 
 @tool("get_task", "Full ticket: description, attachments (paths), last 10 comments, latest assignments with their reports.", TicketRef)
@@ -194,11 +204,13 @@ async def create_tasks(ctx: ToolContext, args: CreateTasksArgs) -> str:
 @tool("update_task", "Update ticket fields or move it to another status.", UpdateTaskArgs, roles=(MANAGER,))
 async def update_task(ctx: ToolContext, args: UpdateTaskArgs) -> str:
     task = await board_service.get_task_by_number(ctx.session, ctx.project.id, args.number)
-    fields = args.model_dump(exclude_unset=True, exclude={"number"})
+    fields = args.model_dump(exclude_unset=True, exclude={"number", "column"})
+    if args.column is not None:
+        fields["column_id"] = await column_service.resolve(ctx.session, ctx.project.id, args.status or task.status, args.column)
     task, _ = await board_service.update_task(ctx.session, task, TaskUpdate(**fields), agent_id=ctx.agent.id)
     unmarked = args.status == "review" and task in await board_service.unmarked_in_review(ctx.session, ctx.project.id)
     action = (await board_service.open_actions(ctx.session, [task.id])).get(task.id, "")
-    return f"Updated: {ticket_line(task, action)}" + (REVIEW_HINT if unmarked else "")
+    return f"Updated: {ticket_line(task, action, await column_service.names(ctx.session, ctx.project.id))}" + (REVIEW_HINT if unmarked else "")
 
 
 @tool("update_tasks", "Apply the same change to many tickets at once: move, set priority, add/remove labels, archive.", UpdateTasksArgs, roles=(MANAGER,))
@@ -289,7 +301,46 @@ async def resolve_decision(ctx: ToolContext, args: ResolveDecisionArgs) -> str:
         await decision_service.withdraw(ctx.session, decision)
         return f"Withdrew decision {decision.id}."
     option_index = args.option - 1 if args.option else None
+    if decision.column_changes:
+        raise ToolError("Only the user can apply or decline a board column proposal, on the board. You can withdraw it.")
     await decision_service.answer(ctx.session, decision, option_index=option_index, text=args.note, by="agent", agent_id=ctx.agent.id, attachment_ids=args.attachment_ids)
     if decision.requested_by_agent_id not in (None, ctx.agent.id):  # e.g. a doc agent's proposal (#156)
         await ctx.runs.decision_answered(ctx.session, decision)
     return f"Recorded decision {decision.id}."
+
+
+class ColumnChange(BaseModel):
+    action: Literal["add", "rename", "remove"]
+    name: str = Field(min_length=1, max_length=60, description="The column (for add: the new one)")
+    status: Status | None = Field(default=None, description="add: the status it goes into")
+    new_name: str = Field(default="", max_length=60, description="rename: its new name")
+    reason: str = Field(default="", max_length=300)
+
+
+class ProposeColumnsArgs(BaseModel):
+    task_number: int = Field(description="The ticket the proposal belongs to (e.g. the one that shows the need)")
+    changes: list[ColumnChange] = Field(min_length=1, max_length=20)
+    reason: str = Field(description="Why, in plain words, for the user")
+
+
+@tool(
+    "propose_board_columns",
+    "Propose custom board columns inside the statuses (add/rename/remove). The user applies or declines it with one click; you never change columns yourself.",
+    ProposeColumnsArgs,
+    roles=(MANAGER,),
+)
+async def propose_board_columns(ctx: ToolContext, args: ProposeColumnsArgs) -> str:
+    task = await board_service.get_task_by_number(ctx.session, ctx.project.id, args.task_number)
+    changes = [c.model_dump(exclude_defaults=True) | {"action": c.action, "name": c.name} for c in args.changes]
+    for change in changes:
+        if change["action"] == "add" and not change.get("status"):
+            raise ToolError(f'Adding "{change["name"]}" needs its status.')
+        if change["action"] == "rename" and not change.get("new_name"):
+            raise ToolError(f'Renaming "{change["name"]}" needs new_name.')
+    await column_service.validate_changes(ctx.session, ctx.project.id, changes)
+    details = args.reason.strip() + "\n\n" + "\n".join(f"- {column_service.change_text(c)}" for c in changes)
+    decision = await decision_service.create(
+        ctx.session, task, "Change the board columns?", details=details, agent_id=ctx.agent.id, column_changes=changes,
+        options=[DecisionOption(label="Apply", description="Change the columns as proposed"), DecisionOption(label="Decline", description="Keep the columns as they are")],
+    )
+    return f"Proposal {decision.id} is waiting for the user on ticket #{task.number}; their answer arrives as an update."

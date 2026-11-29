@@ -11,6 +11,7 @@ from ..events import bus
 from ..models import Attachment, Decision, DecisionKind, DecisionStatus, Task, utcnow
 from ..schemas import DecisionOption, DecisionOut
 from . import board as board_service
+from . import columns as column_service
 from . import mentions as mention_service
 from .errors import NotFound, ServiceError
 
@@ -52,6 +53,7 @@ async def create(
     announced_id: int | None = None,
     train_id: int | None = None,
     defer_publish: bool = False,
+    column_changes: list[dict] | None = None,
 ) -> Decision:
     """``evidence``: a decision or review must show what it is about (#20): an attachment or a link, else
     ``no_evidence_reason`` says why there is none (shown to the user). An action asks the user for it instead.
@@ -96,7 +98,7 @@ async def create(
             setattr(decision, key, value)
         decision.created_at = utcnow()
     else:
-        decision = Decision(project_id=task.project_id, task_id=task.id, requested_by_agent_id=agent_id, train_id=train_id, **values)
+        decision = Decision(project_id=task.project_id, task_id=task.id, requested_by_agent_id=agent_id, train_id=train_id, column_changes=column_changes, **values)
         session.add(decision)
     if not defer_publish:
         await session.commit()
@@ -194,7 +196,15 @@ async def respond(
         await board_service.publish_task(session, task)
         await runs.user_action_done(session, task, decision.question, text, author)
         return decision
+    # The manager's proposal of board columns (#26): only the user's "Apply" changes them, in the same commit as the answer.
+    moved = None
+    if decision.column_changes and option_index == column_service.APPLY:
+        moved = await column_service.apply_changes(session, decision.project_id, decision.column_changes)
     await answer(session, decision, option_index=option_index, text=text, author_name=author, attachment_ids=attachment_ids, shown_only=shown_only)
+    if moved is not None:
+        await column_service.publish(session, decision.project_id)
+        for task_id in moved:
+            await board_service.publish_task_id(session, task_id)
     await runs.decision_answered(session, decision, author)
     return decision
 

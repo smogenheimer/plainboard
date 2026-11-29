@@ -769,6 +769,28 @@ class TaskUpdate(BaseModel):
     position: float | None = None
     user_action: str | None = Field(default=None, max_length=USER_ACTION_MAX)
     archived: bool | None = None
+    column_id: int | None = None  # a custom column of its (new) status (#26); None: the plain part
+
+
+class BoardColumnOut(ORM):
+    id: int
+    status: str
+    name: str
+    position: int
+
+
+class BoardColumnCreate(BaseModel):
+    status: Status
+    name: str = Field(min_length=1, max_length=60)
+
+
+class BoardColumnUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+
+
+class BoardColumnOrder(BaseModel):
+    status: Status
+    ids: list[int] = Field(max_length=100)  # all columns of the status, left to right
 
 
 class UserActionDone(BaseModel):
@@ -790,6 +812,7 @@ class TaskOut(ORM):
     priority: str
     labels: list[str]
     user_action: str = ""  # what only the user can do: its open request of kind action (board.open_actions)
+    column_id: int | None = None  # a custom column of its status (#26, services/columns.py); None: the plain part
     archived_at: UTCDateTime | None = None
     done_at: UTCDateTime | None = None  # when it last moved to done (task_transitions); None outside done
     created_by_agent_id: int | None
