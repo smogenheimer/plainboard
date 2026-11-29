@@ -18,8 +18,9 @@ export interface FoundTable extends TableData {
 }
 
 const SEPARATOR = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
-/** The line that opens or closes a fenced code block. */
-const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+/** The line that opens or closes a fenced code block, also one in a list item or a quote (behind its marker or
+ * indentation). A backtick fence takes no backtick after it: "```code```" is code within a line. */
+const FENCE = /^(?:\s|>|[-*+]\s|\d{1,9}[.)]\s)*(~{3,}(.*)|`{3,}([^`]*))$/;
 /** A line that starts another block and so ends a table: heading, quote, code fence, list item, rule. */
 const BLOCK = /^ {0,3}(#{1,6}(\s|$)|>|```|~~~|[-*+]\s|\d{1,9}[.)]\s|([-*_][ \t]*){3,}$)/;
 
@@ -53,12 +54,13 @@ export function findTable(value: string, pos: number): FoundTable | null {
   let fence = "";
   for (let first = 0; first <= i; first++) {
     const mark = FENCE.exec(lines[first]);
+    const ticks = mark ? /^(`+|~+)/.exec(mark[1])![0] : "";
     if (fence) {
-      if (mark && mark[1][0] === fence[0] && mark[1].length >= fence.length && !mark[2].trim()) fence = "";
+      if (ticks[0] === fence[0] && ticks.length >= fence.length && !(mark![2] ?? mark![3]).trim()) fence = "";
       continue;
     }
-    if (mark) {
-      fence = mark[1];
+    if (ticks) {
+      fence = ticks;
       continue;
     }
     if (!isHeader(first)) continue;

@@ -97,6 +97,24 @@ test("a table written in a fenced code block is text, not a table", () => {
   }
 });
 
+test("a code block in a list item or a quote ends where it ends, and the table after it is found", () => {
+  for (const block of ["- ```\n  code\n  ```", "1. ~~~\n   | A |\n   | --- |\n   ~~~", "> ```\n> code\n> ```"]) {
+    const text = `${block}\n\n${TABLE}\n`;
+    const found = findTable(text, text.lastIndexOf("| x"));
+    assert.ok(found, block);
+    assert.equal(found.start, text.lastIndexOf(TABLE), block);
+  }
+  const inItem = "- ```\n  | A |\n  | --- |\n  | x |\n  ```\n";
+  assert.equal(findTable(inItem, inItem.indexOf("| x")), null);
+});
+
+test("backticks around code within a line open no code block", () => {
+  const text = `\`\`\`example\`\`\`\n\n${TABLE}\n`;
+  const found = findTable(text, text.indexOf("| x"));
+  assert.ok(found);
+  assert.equal(found.start, text.indexOf(TABLE));
+});
+
 test("what the editor writes is read back the same", () => {
   const rows = [["Name", "a|b"], ["x", ""]];
   const align: Align[] = ["", "right"];
