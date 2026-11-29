@@ -949,3 +949,30 @@ def test_reusing_limit_notice_records_a_cutoff_after_a_new_reply(client, project
             assert not await _limit_since_answer(s, conv.id)
 
     client.portal.call(run)
+
+
+def test_update_usage_limits_reports_a_failed_or_frozen_reading(client, monkeypatch):
+    """#27: the person's button answers with an error, not stale values after a long wait, and still reads at most once a minute."""
+    import time
+
+    from plainboard.api import system
+
+    fake, runs = runner(client), client.app_ref.state.runs
+    wait_for(lambda: not (runs._limits_task and not runs._limits_task.done()))
+    assert client.post("/api/limits/refresh").status_code == 200
+    calls = len(fake.limit_calls)
+    assert calls and client.post("/api/limits/refresh").status_code == 200 and len(fake.limit_calls) == calls  # once a minute
+
+    runs._limits_asked = 0.0
+    fake.limits_fail = True
+    failed = client.post("/api/limits/refresh")
+    assert failed.status_code == 502 and "Could not read the usage limits now" in failed.text
+    assert client.post("/api/limits/refresh").status_code == 502  # again within the minute: the error, not the old values
+
+    fake.limits_fail, fake.limits_hang = False, 1.0
+    runs._limits_asked = 0.0
+    monkeypatch.setattr(system, "READ_LIMITS_TIMEOUT", 0.2)
+    started = time.monotonic()
+    assert client.post("/api/limits/refresh").status_code == 502
+    assert time.monotonic() - started < 0.9
+    wait_for(lambda: runs._limits_task.done())

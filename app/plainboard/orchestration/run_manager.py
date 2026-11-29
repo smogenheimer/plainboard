@@ -254,6 +254,7 @@ class RunManager:
         self._lost: set[int] = set()  # turns being ended because the runner lost them
         self._limits_asked = 0.0
         self._limits_task: asyncio.Task[None] | None = None
+        self._limits_failed = ""  # why the last reading a person asked for failed
         self._sign_ins_asked = 0.0
         self._fresh_asked = 0.0
         self._sign_in_tasks: set[asyncio.Task[None]] = set()
@@ -1173,18 +1174,35 @@ class RunManager:
         except Exception:
             log.warning("Could not refresh limits for account %s", account_id, exc_info=True)
 
-    async def read_limits_now(self, min_gap: float = 0) -> None:
+    async def read_limits_now(self, min_gap: float = 0, timeout: float | None = None) -> None:
         """Read the plan limits of every subscription at once, also of those that reported a moment
         ago: a plan topped up shows only in a new reading (the limit pause ends with it).
-        ``min_gap``: seconds since the last reading below which none is made (a person's button)."""
+        ``min_gap``: seconds since the last reading below which none is made (a person's button).
+        ``timeout``: seconds after which ``RunnerError`` is raised (the reading goes on in the background); with
+        it a reading that fails raises too, also again within ``min_gap`` (the person learns it, not stale values)."""
+        strict = timeout is not None
         if self._limits_task and not self._limits_task.done():
-            await asyncio.gather(self._limits_task, return_exceptions=True)
+            await asyncio.wait([self._limits_task], timeout=timeout)
+            if not self._limits_task.done():
+                raise RunnerError("The runner did not answer in time")
         if min_gap and self._limits_asked and time.monotonic() - self._limits_asked < min_gap:
+            if strict and self._limits_failed:
+                raise RunnerError(self._limits_failed)
             return
         self._limits_asked = time.monotonic()
-        await self._refresh_limits(force=True)
+        task = self._limits_task = asyncio.create_task(self._refresh_limits(force=True, strict=strict), name="limits-read")
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())  # one given up on is not "never retrieved"
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout)
+        except asyncio.TimeoutError:
+            self._limits_failed = "The runner did not answer in time"
+            raise RunnerError(self._limits_failed) from None
+        except Exception as exc:
+            self._limits_failed = str(exc) or type(exc).__name__
+            raise
+        self._limits_failed = ""
 
-    async def _refresh_limits(self, force: bool = False) -> None:
+    async def _refresh_limits(self, force: bool = False, strict: bool = False) -> None:
         async with self._sm() as s:
             values = await settings_service.get_all(s)
             # An account in use reports its limits with every turn, but not its plan.
@@ -1199,7 +1217,7 @@ class RunManager:
                 and (force or not (a.key in reported and a.key in (listed if a.provider in account_service.LISTED else planned) and (a.provider not in account_service.LISTED or a.models)))
             ]
             found = await asyncio.gather(
-                *(self.runner.limits(a.provider, settings_service.credentials(values, account=account_service.fields(a))) for a in accounts)
+                *(self.runner.limits(a.provider, settings_service.credentials(values, account=account_service.fields(a)), strict=strict) for a in accounts)
             )
             for account, report in zip(accounts, found):
                 # The plan first: a changed one forgets the old plan's limits, not the ones just read.

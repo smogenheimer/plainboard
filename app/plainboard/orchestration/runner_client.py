@@ -185,12 +185,17 @@ class RunnerClient:
         except (httpx.HTTPError, ValueError):
             return False
 
-    async def limits(self, provider: str, credentials: Credentials) -> LimitsEvent:
-        """The plan limits of the account in ``credentials``; no windows if they can't be read right now."""
+    async def limits(self, provider: str, credentials: Credentials, *, strict: bool = False) -> LimitsEvent:
+        """The plan limits of the account in ``credentials``; no windows if they can't be read right now.
+        ``strict``: a runner that can't be asked or fails raises ``RunnerError`` instead (a person's button)."""
         try:
             resp = await self._client.post(f"/providers/{provider}/limits", json=credentials.model_dump(mode="json"), timeout=30)
+            if strict and resp.status_code >= 400:
+                raise RunnerError(resp.text[:300])
             return LimitsEvent.model_validate(resp.json())
-        except (httpx.HTTPError, ValueError):
+        except (httpx.HTTPError, ValueError) as exc:
+            if strict:
+                raise RunnerError(unreachable(exc) if isinstance(exc, httpx.HTTPError) else str(exc)[:300]) from exc
             return LimitsEvent()
 
     async def complete(self, spec: CompletionSpec) -> CompletionResult:
