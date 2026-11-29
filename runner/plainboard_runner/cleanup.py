@@ -97,23 +97,58 @@ def busy_folders(proc: Path = Path("/proc")) -> set[str]:
 
 
 def _is_repo(path: Path) -> bool:
-    return (path / ".git").exists()
+    try:
+        return (path / ".git").exists()
+    except OSError:  # it may not be looked into: where that decides what may be deleted, ask _unknown first
+        return False
 
 
-def repos(folder: Path, depth: int = SEARCH_DEPTH) -> list[Path]:
-    """Clones (and worktrees) in a folder, not below one another."""
+def _short(why: str) -> str:
+    return why if len(why) <= 120 else why[:117] + "..."
+
+
+def _unknown(path: Path) -> str:
+    """Why it cannot be told whether a folder is a clone (its ``.git`` may not be looked at: another user's
+    folder, a link to nowhere readable, a read error); "" when it can. Such a folder may hold work that is
+    nowhere else, so nothing may call it safe to delete."""
+    try:
+        (path / ".git").stat()  # not exists(): from Python 3.14 on it answers no for every error
+    except (FileNotFoundError, NotADirectoryError):
+        return ""  # there is none
+    except OSError as exc:
+        return str(exc)
+    return ""
+
+
+def repos(folder: Path, depth: int = SEARCH_DEPTH, unknown: list[tuple[Path, str]] | None = None) -> list[Path]:
+    """Clones (and worktrees) in a folder, not below one another. ``unknown`` collects the folders that could
+    not be looked into, with the reason: for a caller that must not take "no clone found" for "no work"."""
+    if why := _unknown(folder):
+        if unknown is not None:
+            unknown.append((folder, why))
+        return []
     if _is_repo(folder):
         return [folder]
     if depth == 0:
         return []
     found = []
     try:
-        children = sorted(p for p in folder.iterdir() if p.is_dir() and not p.is_symlink())
-    except OSError:
+        entries = sorted(folder.iterdir())
+    except OSError as exc:
+        if unknown is not None:
+            unknown.append((folder, str(exc)))
         return []
-    for child in children:
-        if child.name not in HARD_BUILD:
-            found += repos(child, depth - 1)
+    for child in entries:
+        # Asked with lstat, not is_dir(): that answers no for an entry it cannot read (a stale mount), and a
+        # clone there would be passed over. A link is not followed.
+        try:
+            is_folder = stat.S_ISDIR(child.lstat().st_mode)
+        except OSError as exc:
+            if unknown is not None:
+                unknown.append((child, str(exc)))
+            continue
+        if is_folder and child.name not in HARD_BUILD:
+            found += repos(child, depth - 1, unknown)
     return found
 
 
@@ -173,6 +208,8 @@ def unpushed(folder: Path) -> str | None:
             continue  # the link goes, never what it points at
         if not entry.is_dir():
             return f"{entry.name} is not in a clone"
+        if _unknown(entry):
+            return f"{entry.name} could not be looked into"
         if not _is_repo(entry):
             if (entry.name in HARD_BUILD and _marked(entry)) or _tagged(entry):
                 continue
@@ -236,13 +273,17 @@ def unpushed_work(spec: UnpushedSpec) -> list[UnpushedWork]:
         folder = folder.resolve()
         if folder == root or not folder.is_relative_to(root):
             continue
-        for repo in repos(folder):
+        unknown: list[tuple[Path, str]] = []
+        for repo in repos(folder, unknown=unknown):
             try:
                 problems = own_work(repo)
             except (subprocess.SubprocessError, OSError, ValueError) as exc:
                 problems = [f"git could not tell ({type(exc).__name__})"]
             if problems:
                 out.append(UnpushedWork(folder=raw, repo=repo.relative_to(folder).as_posix(), problems=problems))
+        # What could not be looked into may be a clone with work that is nowhere else: said, not passed over.
+        for path, why in unknown:
+            out.append(UnpushedWork(folder=raw, repo=path.relative_to(folder).as_posix(), problems=[f"could not be looked into ({_short(why)})"]))
     return out
 
 
@@ -686,11 +727,15 @@ def assess(folder: Path, top: Path | None = None, depth: int = SEARCH_DEPTH, *, 
     worktree is in use; else unsure."""
     top = top or folder
     name = folder.relative_to(top).as_posix() if folder != top else folder.name
+    if why := _unknown(folder):
+        return "unsure", why
     if _is_repo(folder):
         return _clone_state(folder, name, cwds)
-    if (folder / "CACHEDIR.TAG").exists() or (folder.name in MARKERS and _marked(folder)):
-        return "safe", ""
+    # A folder that may not be looked into (another user's, mode 700) is not known to be safe. Asking for a
+    # file in it raises as well as listing it, and that took the whole list of candidates with it.
     try:
+        if (folder / "CACHEDIR.TAG").exists() or (folder.name in MARKERS and _marked(folder)):
+            return "safe", ""
         entries = sorted(folder.iterdir())
     except OSError as exc:
         return "unsure", str(exc)

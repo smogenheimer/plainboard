@@ -464,3 +464,72 @@ def test_a_slow_measurement_answers_in_time_with_earlier_sizes_and_goes_on(monke
     release.set()
     cleanup._work["sizes"].join(5)
     assert cleanup._measure([a, b], wait=0.2) == {str(a): (2, 0.0), str(b): (2, 0.0)}
+
+
+def test_a_folder_that_may_not_be_looked_into_is_unsure_not_an_error(tmp_path, monkeypatch):
+    """Seen in production: a folder of another user (mode 700) below a workspace. Asking for its ``.git`` raised
+    PermissionError, and the whole list of candidates answered with an error instead."""
+    locked = tmp_path / "scratch" / "locked"
+    locked.mkdir(parents=True)
+    (tmp_path / "scratch" / "open").mkdir()
+    stat = Path.stat
+
+    def refused(self, *args, **kwargs):  # the tests run as root, which may read everything
+        if locked in self.parents:
+            raise PermissionError(13, "Permission denied", str(self))
+        return stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", refused)
+    assert not cleanup._is_repo(locked)
+    state, why = cleanup.assess(tmp_path / "scratch")
+    assert state == "unsure" and "Permission denied" in why
+
+    # Only its .git may not be looked at, and a cache marker says "safe": whether it is a clone with work of
+    # its own is not known, so it is not safe, and a folder with it in it must stay.
+    (locked / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55")
+
+    def no_git(self, *args, **kwargs):
+        if self == locked / ".git":
+            raise PermissionError(13, "Permission denied", str(self))
+        return stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", no_git)
+    assert cleanup.assess(locked)[0] == "unsure"
+    (tmp_path / "scratch" / "open").rmdir()
+    assert cleanup.unpushed(tmp_path / "scratch") == "locked could not be looked into"
+
+
+def test_a_clone_that_cannot_be_looked_into_is_not_reported_as_having_no_work(ws, monkeypatch):
+    """Before a project moves to another runner its folders are asked for work that is nowhere else. A folder
+    whose .git may not be looked at was passed over, so the answer was "nothing", checked."""
+    folder = ws / "p1" / "dev"
+    (folder / "api").mkdir(parents=True)
+    stat, hidden = Path.stat, folder.resolve() / "api" / ".git"
+
+    def no_git(self, *args, **kwargs):
+        if self == hidden:
+            raise PermissionError(13, "Permission denied", str(self))
+        return stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", no_git)
+    (found,) = cleanup.unpushed_work(UnpushedSpec(folders=[str(folder)]))
+    assert (found.folder, found.repo) == (str(folder), "api") and "could not be looked into" in found.problems[0] and "Permission denied" in found.problems[0]
+
+
+def test_an_entry_that_cannot_be_read_is_named_not_dropped(tmp_path, monkeypatch):
+    """A folder lists, but one of its entries cannot be read (a stale mount answers with an I/O error): it may be
+    a clone, so the search says so instead of leaving it out."""
+    child = tmp_path / "work" / "api"
+    child.mkdir(parents=True)
+    git(tmp_path / "work", "init", "-q", "other")
+    lstat = Path.lstat
+
+    def broken(self, *args, **kwargs):
+        if self == child:
+            raise OSError(5, "Input/output error", str(self))
+        return lstat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", broken)
+    unknown: list = []
+    assert cleanup.repos(tmp_path / "work", unknown=unknown) == [tmp_path / "work" / "other"]
+    assert [(path, "Input/output error" in why) for path, why in unknown] == [(child, True)]
