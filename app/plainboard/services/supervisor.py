@@ -18,7 +18,7 @@ from sqlalchemy import false, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models import Agent, Decision, DecisionStatus, Project, Proposal, ProposalStatus, Run, RunStatus, Task, User, utcnow
+from ..models import Agent, Attachment, Decision, DecisionStatus, Message, Project, Proposal, ProposalStatus, Run, RunStatus, Task, User, utcnow
 from ..schemas import TaskCreate
 from . import agents as agent_service
 from . import health as health_service
@@ -167,6 +167,38 @@ async def plain_answer(session: AsyncSession, runners, until: str = "", why: str
     if rows:
         parts.append("Waiting for you:\n" + "\n".join(request_line(*r) for r in rows))
     return "\n\n".join(parts)
+
+
+# --- files with an answer -------------------------------------------------------------------------
+
+SHOW_LIMIT = 10  # what one Telegram media group holds
+
+
+async def show_files(session: AsyncSession, attachment_ids: list[int], *, run_id: int | None) -> list[Attachment]:
+    """Files of any project shown with the supervisor's answer (#51), e.g. the pictures a decision is about: a
+    message of their own in its conversation, as an agent's ``send_files`` makes one. The web chat shows them, and
+    Telegram sends the pictures (``shown``). Nothing is copied or changed: the files stay with their project."""
+    ids = list(dict.fromkeys(attachment_ids))[:SHOW_LIMIT]
+    found = {a.id: a for a in await session.scalars(select(Attachment).where(Attachment.id.in_(ids)))} if ids else {}
+    if missing := [i for i in ids if i not in found]:
+        raise NotFound(f"Unknown attachment: {', '.join(map(str, missing))}")
+    if gone := [i for i in ids if found[i].purged_at is not None]:
+        raise ServiceError(f"File deleted by the retention: {', '.join(map(str, gone))}")
+    files = [found[i] for i in ids]
+    if not files:
+        raise ServiceError("Give attachment_ids")
+    await agent_service.send_files(session, await agent(session), files, run_id=run_id)
+    return files
+
+
+async def shown(session: AsyncSession, run_id: int) -> list[Attachment]:
+    """What the supervisor showed in a turn (``show_files``), in the order shown."""
+    ids: list[int] = []
+    for meta in await session.scalars(select(Message.meta).where(Message.run_id == run_id, Message.kind == "files").order_by(Message.id)):
+        ids += [item["id"] for item in (meta or {}).get("attachments", [])]
+    ids = list(dict.fromkeys(ids))
+    found = {a.id: a for a in await session.scalars(select(Attachment).where(Attachment.id.in_(ids)))} if ids else {}
+    return [found[i] for i in ids if i in found]
 
 
 # --- proposals ------------------------------------------------------------------------------------

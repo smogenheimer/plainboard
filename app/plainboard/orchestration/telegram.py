@@ -290,6 +290,9 @@ class TelegramWatcher:
                 text = f"❌ {run.error or 'The turn ended without an answer.'}"
             done = progress.pop(str(run_id), {"pieces": 0, "tries": 0})
             try:
+                if not done.get("pictures"):  # what it showed with its answer (show_files, #51), once
+                    await self._photos(bot, linked["chat_id"], tg.pictures(await supervisor_service.shown(s, run_id)))
+                    done["pictures"] = True
                 for i, piece in enumerate(tg.pieces(text)):
                     if i < done["pieces"]:
                         continue

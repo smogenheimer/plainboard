@@ -11,8 +11,9 @@ import dataclasses
 from typing import Literal
 
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 
-from ..models import DecisionStatus, Project
+from ..models import Attachment, DecisionStatus, Project
 from ..services import agents as agent_service
 from ..services import board as board_service
 from ..services import decisions as decision_service
@@ -59,10 +60,25 @@ async def get_request(ctx: ToolContext, args: RequestArgs) -> str:
     project = await ctx.session.get(Project, decision.project_id)
     task = await board_service.get_task(ctx.session, decision.task_id)
     options = "\n".join(f"{i}. {o.get('label', '')}" + (f": {o['description']}" if o.get("description") else "") for i, o in enumerate(decision.options or []))
+    ids = list(dict.fromkeys([*decision.attachment_ids, *(a for o in decision.options or [] for a in o.get("attachment_ids", []))]))
+    names = dict((await ctx.session.execute(select(Attachment.id, Attachment.filename).where(Attachment.id.in_(ids)))).all()) if ids else {}
+    files = ", ".join(f"{i} {names[i]}" for i in ids if i in names)
     return (
         f"R{decision.id} [{decision.kind}, {decision.status}] {project.name if project else ''} #{task.number} {task.title}\n"
-        f"{decision.question}\n{truncate(decision.details or '', 3000)}" + (f"\nOptions (index):\n{options}" if options else "\nFree answer.")
+        f"{decision.question}\n{truncate(decision.details or '', 3000)}"
+        + (f"\nOptions (index):\n{options}" if options else "\nFree answer.")
+        + (f"\nFiles (show_files): {files}" if files else "")
     )
+
+
+class ShowFilesArgs(BaseModel):
+    attachment_ids: list[int] = Field(min_length=1, max_length=supervisor_service.SHOW_LIMIT, description="Ids as get_request and get_task list them")
+
+
+@tool("show_files", "Show attachments with your answer; pictures also go to Telegram.", ShowFilesArgs, roles=ROLES)
+async def show_files(ctx: ToolContext, args: ShowFilesArgs) -> str:
+    files = await supervisor_service.show_files(ctx.session, args.attachment_ids, run_id=ctx.run.run_id)
+    return "Shown: " + ", ".join(f.filename for f in files) + "."
 
 
 class LookArgs(BaseModel):
