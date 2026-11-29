@@ -343,6 +343,18 @@ WINDOWS = {
 }
 
 
+BAR_WIDTH = 8
+
+
+def bar(utilization: float) -> str:
+    """A usage limit as a traffic light and a bar, so the status reads at a glance on a phone (#51): green with
+    room, yellow from 70 %, red from 90 %."""
+    used = min(max(utilization, 0.0), 1.0)
+    filled = min(BAR_WIDTH, max(round(used * BAR_WIDTH), 1 if used > 0 else 0))
+    light = "🟢" if used < 0.7 else "🟡" if used < 0.9 else "🔴"
+    return f"{light} {'▰' * filled}{'▱' * (BAR_WIDTH - filled)}"
+
+
 async def status_body(session: AsyncSession, runners) -> str:
     """The live status without its time: health, subscriptions, and per project running / for you / later."""
     zone, now = await _zone(session), datetime.now(UTC)
@@ -356,12 +368,12 @@ async def status_body(session: AsyncSession, runners) -> str:
     shown = []
     for account in limits.accounts:
         parts = [
-            f"{WINDOWS.get(w.name, w.name)}{' ' + esc(w.model) if w.model else ''} {round(w.utilization * 100)}%"
-            + (f" (resets {_local(w.resets_at, zone, now)})" if w.resets_at else "")
+            f"{bar(w.utilization)} {WINDOWS.get(w.name, w.name)}{' ' + esc(w.model) if w.model else ''} {round(w.utilization * 100)}%"
+            + (f" · resets {_local(w.resets_at, zone, now)}" if w.resets_at else "")
             for w in account.windows
         ]
         if parts:
-            shown.append(f"{esc(account.label)}: " + ", ".join(parts))
+            shown += [esc(account.label), *parts]  # a line per window: the bars stand under each other
     if shown:
         lines += ["", "<b>Subscriptions</b>", *shown]
     counts = await per_project(session)
@@ -420,8 +432,7 @@ async def request_message(session: AsyncSession, decision: Decision, *, result: 
     ids = [*out.attachment_ids, *(a for o in out.options for a in o.attachment_ids)]
     found = list(await session.scalars(select(Attachment).where(Attachment.id.in_(ids)))) if ids else []
     order = {i: n for n, i in enumerate(dict.fromkeys(ids))}
-    pictures = sorted((a for a in found if not a.purged_at and a.content_type in IMAGE_TYPES and a.size <= PHOTO_BYTES), key=lambda a: order[a.id])
-    return cut_html("\n".join(lines), TEXT_LIMIT - _html_size(footer)) + footer, keyboard, pictures[:PHOTO_LIMIT]
+    return cut_html("\n".join(lines), TEXT_LIMIT - _html_size(footer)) + footer, keyboard, pictures(sorted(found, key=lambda a: order[a.id]))
 
 
 def outcome(decision: Decision, by_telegram: bool = False) -> str:
@@ -433,6 +444,11 @@ def outcome(decision: Decision, by_telegram: bool = False) -> str:
     if decision.status == DecisionStatus.WITHDRAWN:
         return "<i>Withdrawn: no longer needed.</i>"
     return ""
+
+
+def pictures(attachments: list[Attachment]) -> list[Attachment]:
+    """Those Telegram takes as photos, as many as one group holds."""
+    return [a for a in attachments if not a.purged_at and a.content_type in IMAGE_TYPES and a.size <= PHOTO_BYTES][:PHOTO_LIMIT]
 
 
 def photo_file(attachment: Attachment) -> tuple[str, bytes, str] | None:

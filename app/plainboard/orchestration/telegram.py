@@ -290,6 +290,14 @@ class TelegramWatcher:
                 text = f"❌ {run.error or 'The turn ended without an answer.'}"
             done = progress.pop(str(run_id), {"pieces": 0, "tries": 0})
             try:
+                if not done.get("pictures"):  # what it showed with its answer (show_files, #51), once
+                    try:
+                        await self._photos(bot, linked["chat_id"], tg.pictures(await supervisor_service.shown(s, run_id)), strict=True)
+                    except TelegramError:
+                        if done["tries"] + 1 < SEND_TRIES:
+                            raise  # a later tick tries them again, before the text they belong to
+                        log.warning("Telegram: the pictures of run %s were refused %s times, the answer goes without them", run_id, SEND_TRIES)
+                    done["pictures"] = True
                 for i, piece in enumerate(tg.pieces(text)):
                     if i < done["pieces"]:
                         continue
@@ -500,7 +508,9 @@ class TelegramWatcher:
         await tg.save_state(s, st)
         return None
 
-    async def _photos(self, bot: Bot, chat_id: int, pictures) -> list[int]:
+    async def _photos(self, bot: Bot, chat_id: int, pictures, *, strict: bool = False) -> list[int]:
+        """Sends the pictures; which ones went out. Telegram refusing them is no reason to stop for a request
+        (it goes without), unless ``strict``: then the caller hears it and tries again."""
         sent = [(a.id, f) for a in pictures if (f := tg.photo_file(a))]
         files = {f"f{i}": f for i, (_, f) in enumerate(sent)}
         if not files:
@@ -514,6 +524,8 @@ class TelegramWatcher:
                 await bot.call("sendMediaGroup", files=files, chat_id=str(chat_id), media=media, disable_notification="true")
         except TelegramError as exc:
             log.info("Telegram: pictures not sent: %s", exc)
+            if strict:
+                raise
             return []
         return [attachment_id for attachment_id, _ in sent]
 

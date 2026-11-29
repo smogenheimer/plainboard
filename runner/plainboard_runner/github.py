@@ -14,7 +14,8 @@ from plainboard_protocol import CheckResult, Credentials, JobTiming, PullRequest
 
 from .workspace import WorkspaceError, git_env, run_cmd
 
-FIELDS = "state,mergeable,headRefOid,headRefName,url,title,statusCheckRollup"
+BASIC_FIELDS = "state,mergeable,headRefOid,headRefName,url,title"
+FIELDS = BASIC_FIELDS + ",statusCheckRollup"
 PASSED = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 MERGE_METHODS = ("merge", "rebase", "squash")  # tried in this order: a repository may allow only some
 PULL_URL = re.compile(r"https://\S+/pull/(\d+)")
@@ -59,8 +60,24 @@ def parse_state(data: dict[str, Any]) -> PullRequestState:
 
 
 async def pull_request(credentials: Credentials, repo: str, number: int) -> PullRequestState:
-    out = await run_cmd(["gh", "pr", "view", str(number), "--repo", repo, "--json", FIELDS], cwd=None, env=git_env(credentials), timeout=60)
-    return parse_state(json.loads(out))
+    """State and checks of a pull request. Not every token may read the checks' roll-up (seen with a
+    fine-grained token, #50), and then the whole query fails: a green pull request was never merged, and
+    not even a merge by hand was noticed. So it is read again without the roll-up, and the checks of
+    its head commit are asked as for a base branch (``commit_checks``, which needs less), but all of them:
+    this answer decides whether the pull request is merged, so statuses that cannot be read make it unreadable
+    rather than green. A pull request that is merged or closed needs no checks at all."""
+    env = git_env(credentials)
+    view = ["gh", "pr", "view", str(number), "--repo", repo, "--json"]
+    try:
+        return parse_state(json.loads(await run_cmd([*view, FIELDS], cwd=None, env=env, timeout=60)))
+    except WorkspaceError:
+        state = parse_state(json.loads(await run_cmd([*view, BASIC_FIELDS], cwd=None, env=env, timeout=60)))
+    if state.state != "open" or not state.head_sha:
+        return state
+    checks = await commit_checks(credentials, repo, state.head_sha, statuses_required=True)
+    # A cancelled check counts as failed here, as in the roll-up: no result will come for this commit.
+    state.checks = [c.model_copy(update={"state": "fail"}) if c.state == "cancelled" else c for c in checks]
+    return state
 
 
 async def open_pull_request(credentials: Credentials, repo: str, base: str, head: str, title: str, body: str) -> tuple[int, str]:
@@ -132,20 +149,23 @@ async def merged_soon(credentials: Credentials, repo: str, number: int, tries: i
     return False
 
 
-async def commit_checks(credentials: Credentials, repo: str, sha: str) -> list[PullRequestCheck]:
-    """The check runs of a commit (what a push to a branch started), the latest per name. For a base
-    branch that got its branches before the checks. With a token that may not read check runs: the
-    workflow runs of Actions for the commit, and its statuses."""
+async def commit_checks(credentials: Credentials, repo: str, sha: str, *, statuses_required: bool = False) -> list[PullRequestCheck]:
+    """The check runs of a commit (what a push to a branch started), the latest per name, and its statuses
+    (what a service outside Actions reports: GitHub keeps them apart, a green check run says nothing about
+    them). For a base branch that got its branches before the checks, and for a pull request whose roll-up
+    cannot be read. With a token that may not read check runs: the workflow runs of Actions for the commit.
+
+    Statuses that cannot be read are left out for a base branch (its commits have landed, the check runs are
+    what there is). ``statuses_required`` is for the answer something is merged on: then that is an error."""
     env = git_env(credentials)
     try:
         out = await run_cmd(
             ["gh", "api", f"repos/{repo}/commits/{sha}/check-runs?per_page=100", "--paginate", "--jq", ".check_runs[] | {name, status, conclusion, html_url}"],
             cwd=None, env=env, timeout=90,
         )  # fmt: skip
-        return parse_check_runs([json.loads(line) for line in out.splitlines() if line.strip()])
     except WorkspaceError as refused:
         # Not every token may read check runs (seen with a project's own fine-grained token). What Actions
-        # ran for the commit is asked instead ("Actions: read"), and the commit's statuses.
+        # ran for the commit is asked instead ("Actions: read").
         try:
             out = await run_cmd(
                 ["gh", "api", f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100", "--jq", ".workflow_runs[] | {name, status, conclusion, html_url}"],
@@ -155,8 +175,14 @@ async def commit_checks(credentials: Credentials, repo: str, sha: str) -> list[P
             raise WorkspaceError(f"{str(refused)[-250:]} | the runs of Actions neither: {str(also)[-250:]}") from also
     checks = {c.name: c for c in parse_check_runs([json.loads(line) for line in out.splitlines() if line.strip()])}
     try:
-        out = await run_cmd(["gh", "api", f"repos/{repo}/commits/{sha}/status", "--jq", ".statuses[] | {context, state, target_url}"], cwd=None, env=env, timeout=60)
-    except WorkspaceError:
+        # Every page: GitHub gives 30 statuses by default, and a failed one beyond them would be left out.
+        out = await run_cmd(
+            ["gh", "api", f"repos/{repo}/commits/{sha}/status?per_page=100", "--paginate", "--jq", ".statuses[] | {context, state, target_url}"],
+            cwd=None, env=env, timeout=90,
+        )  # fmt: skip
+    except WorkspaceError as refused:
+        if statuses_required:
+            raise WorkspaceError(f"the commit's statuses cannot be read (a fine-grained token needs \"Commit statuses: read\"): {str(refused)[-250:]}") from refused
         out = ""  # without "Commit statuses: read": the runs of Actions are what there is
     for item in (json.loads(line) for line in out.splitlines() if line.strip()):
         state = {"success": "pass", "pending": "pending"}.get(item.get("state") or "", "fail")

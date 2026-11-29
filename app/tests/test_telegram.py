@@ -12,6 +12,7 @@ class FakeTelegram:
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
         self.next_id = 100
+        self.refuse: dict[str, int] = {}  # method -> how many of its next calls Telegram refuses
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
         method = request.url.path.rsplit("/", 1)[-1]
@@ -21,6 +22,9 @@ class FakeTelegram:
             await asyncio.sleep(0.2)  # long polling, as far as a test needs it
             return httpx.Response(200, json={"ok": True, "result": []})
         self.calls.append((method, params))
+        if self.refuse.get(method, 0) > 0:
+            self.refuse[method] -= 1
+            return httpx.Response(400, json={"ok": False, "error_code": 400, "description": "Bad Request: try again"})
         if method == "getMe":
             return httpx.Response(200, json={"ok": True, "result": {"id": 1, "is_bot": True, "username": "pb_test_bot"}})
         if method in ("sendMessage", "sendPhoto"):
@@ -535,3 +539,74 @@ def test_bot_and_mini_app_reject_evidence_replaced_after_display(client, project
     assert client.post(url, headers=headers, json={"option_index": 0, "attachment_ids": [old]}).status_code == 409
     answer = client.post(url, headers=headers, json={"option_index": 0, "attachment_ids": [new]})
     assert answer.status_code == 200 and answer.json()["attachment_ids"] == [new]
+
+
+def test_the_supervisor_sends_pictures_with_its_answer(client, project):
+    """Issue #51: in Telegram the supervisor shows the pictures a decision or a question is about."""
+    fake, watcher = link(client)
+    pid = project["id"]
+    task = client.post(f"/api/projects/{pid}/tasks", json={"title": "Menu"}).json()
+    files = [("files", ("menu.png", b"\x89PNG one", "image/png")), ("files", ("notes.txt", b"words", "text/plain"))]
+    picture, notes = client.post(f"/api/tasks/{task['id']}/attachments", files=files).json()
+    ask_ = "What does the menu look like?\nSAY This is the current menu.\nTOOL show_files " + json.dumps({"attachment_ids": [picture["id"], notes["id"]]})
+    client.portal.call(watcher.handle, message(ask_))
+    _wait(client, lambda: any("This is the current menu" in p["text"] for p in fake.sent()))
+    assert len(fake.sent("sendPhoto")) == 1  # the picture; a text file stays in the web chat
+    order = [m for m, p in fake.calls if m == "sendPhoto" or (m == "sendMessage" and "This is the current menu" in p["text"])]
+    assert order == ["sendPhoto", "sendMessage"]
+    client.portal.call(watcher.tick)
+    assert len(fake.sent("sendPhoto")) == 1  # once
+
+
+def test_pictures_telegram_refused_are_tried_again_before_the_answer(client, project):
+    """A refused picture counted as sent: the answer went out without it and it was never tried again."""
+    fake, watcher = link(client)
+    task = client.post(f"/api/projects/{project['id']}/tasks", json={"title": "Menu"}).json()
+    (picture,) = client.post(f"/api/tasks/{task['id']}/attachments", files=[("files", ("menu.png", b"\x89PNG one", "image/png"))]).json()
+    said = lambda: [p for p in fake.sent() if "The menu." in p["text"]]  # noqa: E731
+    ask_ = "Show the menu\nSAY The menu.\nTOOL show_files " + json.dumps({"attachment_ids": [picture["id"]]})
+
+    fake.refuse["sendPhoto"] = 1
+    client.portal.call(watcher.handle, message(ask_))
+    _wait(client, lambda: len(fake.sent("sendPhoto")) == 1)
+    client.portal.call(watcher.tick)
+    _wait(client, lambda: len(said()) == 1)
+    order = [m for m, p in fake.calls if m == "sendPhoto" or (m == "sendMessage" and "The menu." in p["text"])]
+    assert order == ["sendPhoto", "sendPhoto", "sendMessage"]  # refused, sent, and only then the text
+    client.portal.call(watcher.tick)
+    assert len(fake.sent("sendPhoto")) == 2 and len(said()) == 1  # nothing twice
+
+    # Telegram never takes them: after a few tries the answer goes without, instead of being lost with them.
+    before = len(fake.sent("sendPhoto"))
+    fake.refuse["sendPhoto"] = 99
+    client.portal.call(watcher.handle, message(ask_))
+    _wait(client, lambda: len(fake.sent("sendPhoto")) > before)
+    for _ in range(4):
+        client.portal.call(watcher.tick)
+    assert len(said()) == 2 and len(fake.sent("sendPhoto")) == before + 3
+
+
+def test_the_status_shows_usage_limits_as_bars(client):
+    """Issue #51: bare percentages in a row were hard to read on a phone."""
+    import time
+
+    from plainboard.db import sessionmaker
+    from plainboard.models import Account
+    from plainboard.services import limits as limits_service
+    from plainboard.services import telegram as tg
+    from plainboard_protocol import LimitWindow
+    from sqlalchemy import select
+
+    assert tg.bar(0.0) == "🟢 ▱▱▱▱▱▱▱▱" and tg.bar(0.03) == "🟢 ▰▱▱▱▱▱▱▱" and tg.bar(0.5) == "🟢 ▰▰▰▰▱▱▱▱"
+    assert tg.bar(0.75) == "🟡 ▰▰▰▰▰▰▱▱" and tg.bar(0.95) == "🔴 ▰▰▰▰▰▰▰▰" and tg.bar(1.7) == "🔴 ▰▰▰▰▰▰▰▰"
+
+    async def body() -> str:
+        async with sessionmaker()() as s:
+            account = await s.scalar(select(Account).where(Account.label == "Claude"))
+            soon = int(time.time()) + 3600
+            await limits_service.record(s, account.key, [LimitWindow(name="five_hour", utilization=0.75, resets_at=soon), LimitWindow(name="seven_day", utilization=0.2, resets_at=soon)])
+            return await tg.status_body(s, client.app_ref.state.runs.runners)
+
+    lines = client.portal.call(body).splitlines()
+    at = lines.index("Claude")
+    assert lines[at + 1].startswith("🟡 ▰▰▰▰▰▰▱▱ 5h 75% · resets ") and lines[at + 2].startswith("🟢 ▰▰▱▱▱▱▱▱ 7d 20% · resets ")

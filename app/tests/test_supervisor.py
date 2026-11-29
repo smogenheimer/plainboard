@@ -386,3 +386,39 @@ def test_pending_proposals_page_past_the_limit_separately_from_decisions(client)
     assert page(open=True, before_id=oldest["id"]) == []
     (decision,) = page(decided=True, limit=3)
     assert decision["summary"] == "Decided"
+
+
+def test_it_shows_the_files_a_request_is_about(client, project):
+    """Issue #51: the supervisor could only write. A decision about a picture was explained without the picture."""
+    from plainboard.db import sessionmaker
+    from plainboard.models import Task
+    from plainboard.services import decisions
+
+    pid = project["id"]
+    task = client.post(f"/api/projects/{pid}/tasks", json={"title": "Menu", "status": "review"}).json()
+    files = [("files", ("menu.png", b"\x89PNG one", "image/png")), ("files", ("notes.txt", b"words", "text/plain"))]
+    picture, notes = client.post(f"/api/tasks/{task['id']}/attachments", files=files).json()
+
+    async def make():
+        async with sessionmaker()() as s:
+            return (await decisions.create(s, await s.get(Task, task["id"]), "Menu ok?", kind="review", attachment_ids=[picture["id"]])).id
+
+    request = client.portal.call(make)
+    run = _say(client, _tool("get_request", id=request), _tool("show_files", attachment_ids=[picture["id"], notes["id"]]), _tool("show_files", attachment_ids=[99999]))
+    assert run["status"] == "succeeded"
+    me = _me(client)
+    messages = client.get(f"/api/agents/{me['agent_id']}/conversation").json()["messages"]
+    results = [m["meta"]["result"] for m in messages if m["kind"] == "tool" and "result" in m["meta"]]
+    assert f"Files (show_files): {picture['id']} menu.png" in results[0]
+    assert results[1] == "Shown: menu.png, notes.txt." and "Unknown attachment: 99999" in results[2]
+    (shown,) = [m for m in messages if m["kind"] == "files"]
+    assert [(f["id"], f["filename"]) for f in shown["meta"]["attachments"]] == [(picture["id"], "menu.png"), (notes["id"], "notes.txt")]
+    assert client.get(f"/api/attachments/{picture['id']}").status_code == 200  # the admin's chat opens it where it is
+
+    # The picture is replaced while the request is open: the request lists the current version, not the old one.
+    (newer,) = client.post(f"/api/tasks/{task['id']}/attachments", files=[("files", ("menu.png", b"\x89PNG two", "image/png"))]).json()
+    assert newer["id"] != picture["id"]
+    _say(client, _tool("get_request", id=request))
+    messages = client.get(f"/api/agents/{me['agent_id']}/conversation").json()["messages"]
+    listed = [m["meta"]["result"] for m in messages if m["kind"] == "tool" and "result" in m["meta"]][-1]
+    assert f"Files (show_files): {newer['id']} menu.png" in listed
