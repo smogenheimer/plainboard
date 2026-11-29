@@ -20,7 +20,8 @@ def test_a_user_action_is_an_open_request_of_kind_action(client, project):
     (action,) = requests_of(client, task["id"])
     assert (action["kind"], action["question"], action["status"], action["options"]) == ("action", "Test it on a phone", "open", [])
     assert client.get(f"/api/tasks/{task['id']}").json()["user_action"] == "Test it on a phone"
-    assert next(t for t in client.get(f"/api/projects/{pid}/tasks").json() if t["id"] == task["id"])["open_decisions"] == 1
+    row = next(t for t in client.get(f"/api/projects/{pid}/tasks").json() if t["id"] == task["id"])
+    assert (row["open_decisions"], row["open_kinds"]) == (1, ["action"])
 
     # The same text again changes nothing; another one replaces it; an empty one withdraws it.
     client.patch(f"/api/tasks/{task['id']}", json={"user_action": "Test it on a phone"})

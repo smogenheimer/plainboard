@@ -6,6 +6,8 @@ import type { Agent } from "../../api/types";
 import { AgentSquare } from "../../components/ui";
 import { timeAgo } from "../../lib/format";
 import { useSince } from "../../lib/time";
+import { limitWaitText, waitOf } from "../../lib/limitWait";
+import { RequestLine } from "../board/TaskCard";
 import { useShell } from "../layout/shell-context";
 import { LimitsList } from "./LimitsRing";
 
@@ -43,7 +45,7 @@ export function ChatAside({ agent }: { agent: Agent }) {
                 <span className="mr-1.5 font-normal text-fg-3">#{task.number}</span>
                 {task.title}
               </span>
-              <span className="line-clamp-3 text-fg-2">{task.user_action || t("decision.title")}</span>
+              <RequestLine task={task} className="line-clamp-3 text-fg-2" />
             </span>
           </button>
         ))}
@@ -65,7 +67,7 @@ export function ChatAside({ agent }: { agent: Agent }) {
                 </span>
                 <span className="flex items-center gap-1.5 text-fg-3">
                   {agent.is_manager && member && <AgentSquare agent={member} />}
-                  <span className="truncate">{[agent.is_manager ? member?.name : null, t(`assignment.${a.status}`)].filter(Boolean).join(" · ")}</span>
+                  <span className="truncate">{[agent.is_manager ? member?.name : null, waitOf(a) ? limitWaitText(t, waitOf(a)!) : t(`assignment.${a.status}`)].filter(Boolean).join(" · ")}</span>
                 </span>
               </span>
               <span className="text-fg-3">{open ? since(a.created_at) : timeAgo(a.finished_at)}</span>

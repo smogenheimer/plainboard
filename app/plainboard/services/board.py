@@ -273,18 +273,25 @@ async def stale_reviews(session: AsyncSession) -> list[tuple[Project, Agent, lis
     return stale
 
 
-async def finish_user_action(session: AsyncSession, task: Task, note: str = "", author_name: str | None = None, decision: Decision | None = None) -> Decision:
+async def finish_user_action(
+    session: AsyncSession, task: Task, note: str = "", author_name: str | None = None, decision: Decision | None = None,
+    *, attachment_ids: list[int] | None = None, shown_only: bool = False,
+) -> Decision:
     """The user did what the ticket waited for: its open request of kind action (or ``decision``) is answered. Returns it."""
     decision = decision or await session.scalar(
-        select(Decision).where(Decision.task_id == task.id, Decision.kind == DecisionKind.ACTION, Decision.status == DecisionStatus.OPEN).order_by(Decision.id)
+        # Same rule as open_actions: the ticket shows its newest open action, so finishing takes that one.
+        select(Decision).where(Decision.task_id == task.id, Decision.kind == DecisionKind.ACTION, Decision.status == DecisionStatus.OPEN).order_by(Decision.id.desc())
     )
     # Taken by whoever closes it: a second click while the first one is on its way tells the manager nothing twice.
     taken = None
-    if decision is not None:
+    if decision is not None and decision.status == DecisionStatus.OPEN:
+        from .decisions import viewed_evidence
+
+        viewed = await viewed_evidence(session, decision, attachment_ids, shown_only=shown_only)
         taken = await session.execute(
             update(Decision)
             .where(Decision.id == decision.id, Decision.status == DecisionStatus.OPEN)
-            .values(status=DecisionStatus.ANSWERED, answer_text=note.strip(), answered_by="user", answered_at=utcnow())
+            .values(status=DecisionStatus.ANSWERED, answer_text=note.strip(), answered_by="user", answered_at=utcnow(), attachment_ids=viewed.attachment_ids)
         )
     if taken is None or not taken.rowcount:
         await session.rollback()
@@ -616,6 +623,13 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
     files = dict((await session.execute(select(Attachment.task_id, func.count()).where(Attachment.task_id.in_(ids)).group_by(Attachment.task_id))).all())
     decisions: dict[int, int] = {}
     announced: dict[int, int] = {}
+    kinds: dict[int, list[str]] = {}
+    for task_id, kind in (
+        await session.execute(
+            select(Decision.task_id, Decision.kind).where(Decision.task_id.in_(ids), Decision.status == DecisionStatus.OPEN).group_by(Decision.task_id, Decision.kind).order_by(Decision.kind)
+        )
+    ).all():
+        kinds.setdefault(task_id, []).append(str(kind))
     for task_id, status, count in (
         await session.execute(
             select(Decision.task_id, Decision.status, func.count())
@@ -660,6 +674,7 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
         item.active_agent_ids = sorted(active.get(task.id, set()))
         item.manager_active = task.id in manager_busy
         item.open_decisions = decisions.get(task.id, 0)
+        item.open_kinds = kinds.get(task.id, [])
         item.announced_requests = announced.get(task.id, 0)
         item.waiting_on, item.waiting_reason = waiting_on(item, pauses.get(task.project_id))
         out.append(item)
@@ -685,11 +700,13 @@ async def _pauses(session: AsyncSession, project_ids: set[int]) -> dict[int, str
 def waiting_on(task: TaskOut, pause: str | None) -> tuple[str | None, str]:
     """Who the ticket waits on (#19), derived and never stored: you (an open request), an agent (one works on
     it), check (its branch is checked), landing (its branch waits, is repaired or held), paused (which pause), or
-    nothing. A request comes first: it waits on the user whatever else happens."""
-    if task.archived_at is not None or task.status not in WAITING_STATUSES:
+    nothing. A request comes first: it waits on the user whatever else happens, in every status but done."""
+    if task.archived_at is not None:
         return None, ""
-    if task.open_decisions or task.user_action:
+    if (task.open_decisions or task.user_action) and task.status != TaskStatus.DONE:
         return "you", ""
+    if task.status not in WAITING_STATUSES:
+        return None, ""
     if task.active_agent_ids or task.manager_active:
         return "agent", ""
     if pause:
@@ -704,7 +721,7 @@ def waiting_on(task: TaskOut, pause: str | None) -> tuple[str | None, str]:
 async def task_detail(session: AsyncSession, task: Task) -> TaskDetail:
     (base,) = await task_outs(session, [task])
     detail = TaskDetail.model_validate({**dict(base), "comments": [], "attachments": [], "assignments": [], "decisions": []})
-    detail.decisions = [DecisionOut.model_validate(d) for d in await list_decisions(session, task.id)]
+    detail.decisions = [await decision_out(session, d) for d in await list_decisions(session, task.id)]
     if state := await ticket_state.get(session, task.id):
         detail.state, detail.state_updated_at = state.text, state.updated_at
     # Only the newest comments; older ones are paged in via GET /tasks/{id}/comments.
@@ -944,6 +961,30 @@ async def replaced_among(session: AsyncSession, ids: list[int]) -> dict[int, int
     return {i: await current_version(session, i) for i in ids if i in old}
 
 
+async def current_ids(session: AsyncSession, ids: list[int]) -> list[int]:
+    """These attachments with each replaced one swapped for its current version (#21), in order, each once."""
+    newer = await replaced_among(session, list(ids))
+    return list(dict.fromkeys(newer.get(i, i) for i in ids))
+
+
+async def decision_out(session: AsyncSession, decision: Decision) -> DecisionOut:
+    """A request still open shows the current version of its files (#21); an answered one those it was decided on."""
+    out = DecisionOut.model_validate(decision)
+    if decision.status in (DecisionStatus.OPEN, DecisionStatus.ANNOUNCED):
+        out.attachment_ids = await current_ids(session, out.attachment_ids)
+        for option in out.options:
+            option.attachment_ids = await current_ids(session, option.attachment_ids)
+    return out
+
+
+async def attachment_out(session: AsyncSession, attachment: Attachment) -> AttachmentOut:
+    """One attachment with its version on the ticket (#21), e.g. right after an upload."""
+    out = AttachmentOut.model_validate(attachment)
+    if attachment.task_id is not None:
+        out.version, out.replaced_by = versions(await list_attachments(session, attachment.task_id)).get(attachment.id, (1, None))
+    return out
+
+
 async def add_attachment(
     session: AsyncSession, task: Task, filename: str, content_type: str, data: bytes | BinaryIO, *, agent_id: int | None = None, replaces: int | None = None
 ) -> Attachment:
@@ -953,7 +994,7 @@ async def add_attachment(
     if earlier is not None:
         attachment.replaces_id = earlier
         await session.commit()
-    bus.publish(task.project_id, "attachment.created", AttachmentOut.model_validate(attachment))
+    bus.publish(task.project_id, "attachment.created", await attachment_out(session, attachment))
     await publish_task(session, task)
     return attachment
 

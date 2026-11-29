@@ -174,11 +174,16 @@ def test_the_board_the_team_and_the_manager_through_mcp(client, project, monkeyp
 
     async def ask(session):
         task = await session.scalar(select(Task).where(Task.project_id == pid, Task.number == 1))
-        return (await decision_service.create(session, task, "Which fix?", options=[DecisionOption(label="Quick"), DecisionOption(label="Proper")])).id
+        return (await decision_service.create(
+            session, task, "Which fix?", options=[
+                DecisionOption(label="Quick"), DecisionOption(label="Proper", description="See the log", attachment_ids=[attachment_id]),
+            ],
+        )).id
 
     decision_id = db(ask)
-    assert call(client, token, "list_decisions", project="demo-project")[1] == f"Decision {decision_id} on #1: Which fix?\n  1. Quick\n  2. Proper"
-    assert call(client, token, "answer_decision", decision_id=decision_id, option=2)[0]
+    assert call(client, token, "list_decisions", project="demo-project")[1] == f"Decision {decision_id} on #1: Which fix?\n  1. Quick\n  2. Proper: See the log\n  Attachment version IDs: {attachment_id}"
+    assert not call(client, token, "answer_decision", decision_id=decision_id, option=2)[0]
+    assert call(client, token, "answer_decision", decision_id=decision_id, option=2, attachment_ids=[attachment_id])[0]
     assert call(client, token, "list_decisions", project="demo-project")[1] == "No open decisions."
 
     # The manager: a message, then its answer.

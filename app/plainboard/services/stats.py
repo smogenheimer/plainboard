@@ -104,6 +104,9 @@ async def overview(session: AsyncSession, project_id: int, days: int = 30, now: 
             if item is not None:
                 item.assignments_done += 1
                 item.repairs += landing_id is not None or train_id is not None
+    managed = select(Run.created_at).join(Agent, Agent.id == Run.agent_id).where(Run.project_id == project_id, Agent.is_manager.is_(True), Run.created_at >= before)
+    for (created_at,) in await session.execute(managed):
+        period(created_at).manager_turns += 1  # type: ignore[union-attr]
     current.cost_usd = round(sum(d.cost_usd for d in by_day.values()), 4)
     previous.cost_usd = round(await session.scalar(select(func.sum(Run.cost_usd)).where(Run.project_id == project_id, Run.created_at >= before, Run.created_at < since)) or 0.0, 4)
     versions = [StatsVersion(at=v["at"], commit=v["commit"]) for v in await version_service.history(session) if v["at"] >= since]
@@ -282,6 +285,9 @@ async def work_report(session: AsyncSession, project_id: int, days: int = 14) ->
             "landing_check_runs_failed": time.check_failed,
             "landing_check_run_seconds": time.check_median,
             "branches_landed": time.branches_landed,
+            # Gathering updates before a manager wake (#32) should make this smaller.
+            "manager_turns": time.manager_turns,
+            "manager_turns_per_branch": round(time.manager_turns / time.branches_landed, 2) if time.branches_landed else None,
         },
         "per_day": [
             {"date": d.date, "tickets_created": d.tickets_created, "tickets_done": d.tickets_done, "runs": d.runs, "cost_usd": round(d.cost_usd, 2)}

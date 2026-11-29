@@ -120,6 +120,21 @@
     "running": "Working",
     "background": "Background job"
   },
+  "limitWait": {
+    "badge": "Waiting",
+    "short": "waits",
+    "until": "till {{time}}",
+    "reason": {
+      "overload": "provider overloaded",
+      "limit": "usage limit",
+      "model": "model limit"
+    },
+    "overload": "Waiting ({{who}}): retrying at {{time}}",
+    "overloadNow": "Waiting ({{who}}): retrying now",
+    "limit": "Waiting ({{who}}): goes on around {{time}}",
+    "limitNow": "Waiting ({{who}}): goes on with another subscription",
+    "retry": " · retry {{tries}} of {{of}}"
+  },
   "assignment": {
     "queued": "Queued",
     "running": "Working",
@@ -365,6 +380,7 @@
     "checkRunsPassed": "Check runs passed",
     "passedOf": "{{passed}} of {{total}}",
     "costPerBranch": "Cost per landed branch",
+    "managerTurnsPerBranch": "Manager turns per landed branch",
     "branchesChart": "Branches landed per day",
     "landingTimeChart": "Hand-over to landed (median)",
     "checkRunsChart": "Check runs per day",
@@ -1137,7 +1153,11 @@
     "sshKeyOwn": "Or use your own private key",
     "sshKeyOwnSave": "Use this key",
     "managerParallel": "Managers may raise it up to",
-    "managerParallelHint": "A manager can change the number for its own project, up to this. 0: only people can change it."
+    "managerParallelHint": "A manager can change the number for its own project, up to this. 0: only people can change it.",
+    "limitRetries": "Retries after a usage limit or overload",
+    "limitRetriesHint": "An assignment cut off by a used-up limit or an overloaded provider goes on by itself this often (after the reset, or after a growing backoff), then it fails with \"limit retries exhausted\".",
+    "wakeGather": "Seconds the manager gathers updates",
+    "wakeGatherHint": "After the first report or comment the manager waits this long, so updates that follow are handled in one turn. Urgent updates wake it at once. 0: every update at once."
   },
   "archive": {
     "title": "Archive",

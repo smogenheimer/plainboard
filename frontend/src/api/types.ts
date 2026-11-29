@@ -181,6 +181,8 @@ export interface Agent {
   status: "idle" | "queued" | "running" | "background";
   running_jobs: number;
   job_commands: string[];
+  /** Its open assignment waits for a usage limit or an overload backoff (#5); null once it goes on. */
+  limit_wait?: LimitWait | null;
   open_todos: number;
   own_notes: number;
   context_tokens: number;
@@ -214,6 +216,8 @@ export interface Task {
   active_agent_ids: number[];
   manager_active: boolean;
   open_decisions: number;
+  /** Kinds of its open requests, each once (the action among them is user_action). */
+  open_kinds?: ("decision" | "review" | "action")[];
   /** Work is finished and only waits to land: its branch waits for a train, is checked, or is repaired. */
   landing: "waiting" | "checking" | "repairing" | "held" | null;
   /** Who it waits on (#19), derived on the server; with the pause or the landing phase as reason. */
@@ -309,6 +313,19 @@ export interface Assignment {
   created_at: string;
   finished_at: string | null;
   scratchpad?: string | null;
+  /** Waiting for a usage limit or after an overload (#5): reason, subscription, until when; "resumed" once its turn goes on. */
+  limit_wait?: LimitWait | null;
+}
+
+/** Why an assignment waits for a usage limit or after an overload (#5): the reason (a limit window, "limit" or
+ * "overload"), the subscription, until when (unix seconds; null: it goes on at once) and which retry this is. */
+export interface LimitWait {
+  reason: string;
+  account: string | null;
+  until: number | null;
+  tries?: number;
+  of?: number;
+  resumed?: boolean;
 }
 
 export interface DecisionOption {
@@ -349,7 +366,7 @@ export interface Message {
   id: number;
   conversation_id: number;
   role: "user" | "assistant" | "system";
-  kind: "text" | "tool" | "summary" | "event" | "error" | "files";
+  kind: "text" | "tool" | "summary" | "event" | "error" | "files" | "limit";
   content: string;
   meta: Record<string, any>;
   run_id: number | null;
@@ -657,6 +674,8 @@ export interface FlowFinding {
 /** What a period brought and cost; given for the period shown and the one right before it. */
 export interface StatsPeriod {
   tickets_done: number;
+  /** Divided by branches_landed: manager turns per landed branch. */
+  manager_turns: number;
   branches_landed: number;
   landing_seconds: number | null;
   check_runs: number;

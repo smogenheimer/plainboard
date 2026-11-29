@@ -186,6 +186,7 @@ function Speed({ days, current, previous, range, updates }: { days: StatsDay[]; 
   const passed = (p: StatsPeriod) => (p.check_runs ? t("stats.passedOf", { passed: p.check_runs - p.check_runs_failed, total: p.check_runs }) : "–");
   const perBranch = (p: { cost_usd: number; branches_landed: number }) => (p.branches_landed ? p.cost_usd / p.branches_landed : null);
   const price = (value: number | null) => (value === null ? "–" : money(value));
+  const turns = (p: StatsPeriod) => (p.branches_landed ? (p.manager_turns / p.branches_landed).toFixed(1) : "–");
   return (
     <section>
       <h2 className="caps rule-b pb-1.5">{t("stats.speed")}</h2>
@@ -193,11 +194,12 @@ function Speed({ days, current, previous, range, updates }: { days: StatsDay[]; 
         {t("stats.speedHint")}
         {updates > 0 && ` ${t("stats.updateMarks")}`}
       </p>
-      <div className="mb-7 grid grid-cols-2 gap-x-6 md:grid-cols-4">
+      <div className="mb-7 grid grid-cols-2 gap-x-6 md:grid-cols-5">
         <Tile label={t("stats.branchesLanded")} value={count(current.branches_landed)} hint={before(count(previous.branches_landed))} />
         <Tile label={t("stats.landingTime")} value={took(current)} hint={before(took(previous))} />
         <Tile label={t("stats.checkRunsPassed")} value={passed(current)} hint={before(passed(previous))} />
         <Tile label={t("stats.costPerBranch")} value={price(perBranch(current))} hint={before(price(perBranch(previous)))} />
+        <Tile label={t("stats.managerTurnsPerBranch")} value={turns(current)} hint={before(turns(previous))} />
       </div>
       <div className="grid gap-x-6 gap-y-7 md:grid-cols-3">
         <BarChart title={t("stats.branchesChart")} days={days} format={String} series={[{ label: t("stats.branchesLanded"), color: "bg-fg", pick: (d) => d.branches_landed }]} />

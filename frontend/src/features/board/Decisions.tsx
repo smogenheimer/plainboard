@@ -68,7 +68,9 @@ function OpenDecision({ decision, attachments, onView }: { decision: Decision; a
     setBusy(true);
     setError(null);
     try {
-      await api.post(`/decisions/${decision.id}/answer`, { option_index: optionIndex, text: note });
+      await api.post(`/decisions/${decision.id}/answer`, { option_index: optionIndex, text: note,
+        attachment_ids: [...decision.attachment_ids, ...decision.options.flatMap((o) => o.attachment_ids)],
+      });
       clearNote();
       qc.invalidateQueries({ queryKey: qk.task(decision.task_id) });
       qc.invalidateQueries({ queryKey: qk.tasks(project.id) });

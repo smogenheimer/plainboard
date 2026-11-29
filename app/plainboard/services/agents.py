@@ -5,7 +5,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..events import bus
-from ..models import ACTIVE_RUN_STATUSES, Agent, Attachment, Conversation, Job, JobStatus, McpServer, Message, Repository, Run, RunStatus
+from ..models import ACTIVE_RUN_STATUSES, Agent, Assignment, AssignmentStatus, Attachment, Conversation, Job, JobStatus, McpServer, Message, Repository, Run, RunStatus
 from ..schemas import AgentCreate, AgentOut, AgentUpdate, MessageOut
 from . import accounts as account_service
 from . import settings as settings_service
@@ -262,6 +262,12 @@ async def to_out(session: AsyncSession, agents: list[Agent]) -> list[AgentOut]:
     jobs: dict[int, list[str]] = {}
     for agent_id, command in (await session.execute(select(Job.agent_id, Job.command).where(Job.agent_id.in_(ids), Job.status == JobStatus.RUNNING).order_by(Job.id))).all():
         jobs.setdefault(agent_id, []).append(" ".join(command.split())[:120])
+    # An open assignment that waits for a usage limit or an overload backoff (#5): shown instead of "Queued".
+    waits: dict[int, dict] = {}
+    open_ = (AssignmentStatus.QUEUED, AssignmentStatus.RUNNING)
+    for agent_id, wait in (await session.execute(select(Assignment.agent_id, Assignment.limit_wait).where(Assignment.agent_id.in_(ids), Assignment.status.in_(open_)))).all():
+        if wait and not wait.get("resumed"):
+            waits[agent_id] = wait
     todos = await todo_service.open_counts(session, ids)
     own_notes = await own_note_service.counts(session, ids)
     convs = {c.agent_id: c for c in (await session.scalars(select(Conversation).where(Conversation.agent_id.in_(ids)))).all()}
@@ -275,6 +281,7 @@ async def to_out(session: AsyncSession, agents: list[Agent]) -> list[AgentOut]:
         item.job_commands = jobs.get(agent.id, [])[:10]
         item.running_jobs = len(jobs.get(agent.id, []))
         item.status = status.get(agent.id, "background" if item.running_jobs else "idle")  # type: ignore[assignment]
+        item.limit_wait = waits.get(agent.id) if item.status != "running" else None
         item.open_todos = todos.get(agent.id, 0)
         item.own_notes = own_notes.get(agent.id, 0)
         if conv:

@@ -1,14 +1,17 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowUp } from "lucide-react";
+import { ArrowUp, FileText } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../../api/client";
-import type { Conversation, Message } from "../../api/types";
+import type { Attachment, Conversation, Message } from "../../api/types";
+import { AttachmentLink } from "../../components/AttachmentLink";
 import { Markdown } from "../../components/Markdown";
+import { VideoThumb } from "../../components/VideoThumb";
 import { Button, ErrorText, Field, Input, Spinner, Textarea } from "../../components/ui";
+import { isMediaFile, isVideoFile, thumbSrc } from "../../lib/media";
 
 type Supervisor = { agent_id: number; project_id: number; provider: string; model: string; effort: string | null; account_id: number | null; instructions: string };
-type Proposal = { id: number; kind: string; project_id: number | null; run_id: number | null; summary: string; status: "open" | "working" | "done" | "declined" | "failed"; result: string };
+type Proposal = { id: number; kind: string; project_id: number | null; run_id: number | null; summary: string; status: "open" | "working" | "done" | "declined" | "failed"; result: string; attachment_ids: number[]; attachments: Attachment[] };
 type Sent = { run_id: number | null; plain: string };
 const PROPOSAL_PAGE = 50;
 
@@ -25,7 +28,11 @@ function ProposalCard({ proposal, onDone }: { proposal: Proposal; onDone: (sent?
     setBusy(true);
     setError(null);
     try {
-      const out = await api.post<{ proposal: Proposal; sent: Sent | null }>(`/supervisor/proposals/${proposal.id}`, { action, text });
+      const out = await api.post<{ proposal: Proposal; sent: Sent | null }>(`/supervisor/proposals/${proposal.id}`, {
+        action,
+        text,
+        attachment_ids: proposal.attachment_ids,
+      });
       onDone(out.sent);
     } catch (err) {
       setError(err);
@@ -38,6 +45,27 @@ function ProposalCard({ proposal, onDone }: { proposal: Proposal; onDone: (sent?
     <div className="rounded-md bg-sunk p-3 ring-1 ring-line-2">
       <div className="font-medium text-fg">{head}</div>
       {rest.length > 0 && <div className="mt-1 whitespace-pre-wrap text-fg-2">{rest.join("\n")}</div>}
+      {proposal.attachments.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-2">
+          {proposal.attachments.map((a) =>
+            isMediaFile(a) ? (
+              <a key={a.id} href={`/api/attachments/${a.id}`} target="_blank" rel="noreferrer" title={a.filename} className="block size-20 overflow-hidden rounded-sm ring-1 ring-line">
+                {isVideoFile(a) ? <VideoThumb src={`/api/attachments/${a.id}`} /> : <img src={thumbSrc(a.id, 200)} alt={a.filename} loading="lazy" decoding="async" className="size-full object-cover" />}
+              </a>
+            ) : (
+              <AttachmentLink
+                key={a.id}
+                file={a}
+                title={a.filename}
+                className="flex size-20 flex-col items-center justify-center gap-1 overflow-hidden rounded-sm bg-sunk px-1 text-fg-3 ring-1 ring-line"
+              >
+                <FileText className="size-4 shrink-0" />
+                <span className="w-full truncate text-center">{a.filename}</span>
+              </AttachmentLink>
+            ),
+          )}
+        </div>
+      )}
       {changing ? (
         <div className="mt-2 flex gap-2">
           <Input autoFocus value={text} onChange={(e) => setText(e.target.value)} placeholder={t("supervisor.changePlaceholder")} onKeyDown={(e) => e.key === "Enter" && text.trim() && decide("change")} />

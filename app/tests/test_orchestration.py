@@ -629,7 +629,7 @@ def test_user_decision_answer_reaches_the_manager(client, project):
     assert "a.png" in tool_msg["meta"]["result"] and "(for the user's review)" in tool_msg["meta"]["result"]
     assert f"Decision {decision['id']}: Which layout? (1. Compact; 2. Airy)" in tool_msg["meta"]["result"]
 
-    resp = client.post(f"/api/decisions/{decision['id']}/answer", json={"option_index": 1, "text": "but darker"})
+    resp = client.post(f"/api/decisions/{decision['id']}/answer", json={"option_index": 1, "text": "but darker", "attachment_ids": [attachment_id]})
     assert resp.status_code == 200, resp.text
     assert resp.json()["status"] == "answered" and resp.json()["answered_by"] == "user"
     wait_for(lambda: idle(client, pid))
@@ -661,7 +661,7 @@ def test_manager_records_or_withdraws_decision_from_chat(client, project):
     request_decision(client, pid, manager["id"], ticket["number"], attachment_id)
     first, second = client.get(f"/api/tasks/{ticket['id']}").json()["decisions"]
 
-    chat(client, manager["id"], f'TOOL resolve_decision {{"decision_id": {first["id"]}, "option": 1, "note": "said in chat"}}')
+    chat(client, manager["id"], f'TOOL resolve_decision {{"decision_id": {first["id"]}, "option": 1, "note": "said in chat", "attachment_ids": [{attachment_id}]}}')
     wait_for(lambda: idle(client, pid))
     chat(client, manager["id"], f'TOOL resolve_decision {{"decision_id": {second["id"]}, "withdraw": true}}')
     wait_for(lambda: idle(client, pid))

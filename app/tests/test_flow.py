@@ -829,6 +829,8 @@ def test_a_slow_command_says_what_it_cost_before_it_is_started_again(client, pro
     assert "40 min = 2 x 20 min: make test" in report and "Most of the time is waiting" in report
     assert "40 min waiting for jobs and checks" in timing.waiting_line(overview) or timing.waiting_line(overview) == ""
     assert "`make test` 20 min per run" in timing.facts_text(overview)
+    overview.manager_turns, overview.branches_landed, overview.check_rounds = 7, 2, 1
+    assert "Manager turns per landed branch: 3.5 (7 turns, 2 branches)." in timing.report_text(overview, [])
 
 
 # --- what the production data showed (2026-11-16) --------------------------------------------
@@ -1218,6 +1220,9 @@ def test_land_first_merges_at_once_and_a_red_base_is_repaired_by_one_assignment(
     assert events == ["train.landed", "base.red", "base.repair_ordered", "train.landed", "base.red", "base.still_red", "train.landed", "base.red", "base.repair_ordered"]
     report = client.get(f"/api/projects/{pid}/work-report?days=1").json()
     assert report["time"]["branches_landed"] == 4 and report["time"]["landing_check_runs_failed"] == 3
+    # Turns per landed branch (#32): the manager's turns of the period over the branches it landed.
+    turns = report["time"]["manager_turns"]
+    assert turns > 0 and report["time"]["manager_turns_per_branch"] == round(turns / 4, 2)
     # The statistics show the speed of it: per day, and this period against the one before.
     stats = client.get(f"/api/projects/{pid}/stats?days=7").json()
     days = stats["days"][-2:]  # the first landing is an hour back: shortly after midnight that is yesterday
@@ -1230,7 +1235,8 @@ def test_land_first_merges_at_once_and_a_red_base_is_repaired_by_one_assignment(
         assert (total("branches_landed"), total("check_runs"), total("check_runs_failed"), total("repairs")) == (4, 3, 3, 2)
         assert any(day["landing_seconds"] is not None for day in days)
     assert stats["current"]["branches_landed"] == 4 and stats["current"]["repairs"] == 2 and stats["current"]["assignments_done"] == 2
-    assert stats["previous"] == {"tickets_done": 0, "branches_landed": 0, "landing_seconds": None, "check_runs": 0, "check_runs_failed": 0, "assignments_done": 0, "repairs": 0, "cost_usd": 0.0}
+    assert stats["current"]["manager_turns"] == turns
+    assert stats["previous"] == {"tickets_done": 0, "branches_landed": 0, "landing_seconds": None, "check_runs": 0, "check_runs_failed": 0, "assignments_done": 0, "repairs": 0, "cost_usd": 0.0, "manager_turns": 0}
 
 
 def test_while_the_base_is_red_only_its_repair_lands_and_not_for_longer_than_the_hold(client, project):

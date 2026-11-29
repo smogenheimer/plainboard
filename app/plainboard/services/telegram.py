@@ -215,8 +215,100 @@ def esc(text: str | None) -> str:
     return html.escape(text or "", quote=False)
 
 
+_INLINE = re.compile(
+    r"`(?P<code>[^`\n]+)`"
+    r"|\[(?P<label>[^\]\n]+)\]\((?P<url>https?://[^)\s]+)\)"
+    r"|\*\*(?P<b1>.+?)\*\*|(?<!\w)__(?P<b2>.+?)__(?!\w)"
+    r"|~~(?P<s>.+?)~~"
+    r"|(?<![\w*])\*(?![\s*])(?P<i1>[^*\n]+?)(?<!\s)\*(?![\w*])|(?<!\w)_(?![\s_])(?P<i2>[^_\n]+?)(?<!\s)_(?!\w)"
+)
+_FENCE = re.compile(r"^\s*(```|~~~)")
+_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$")
+_BULLET = re.compile(r"^(\s*)[-*+]\s+(.*)$")
+_QUOTE = re.compile(r"^\s{0,3}>\s?(.*)$")
+_RULE = re.compile(r"^\s{0,3}([-*_])(\s*\1){2,}\s*$")
+
+
+def _inline(text: str) -> str:
+    out, at = [], 0
+    for m in _INLINE.finditer(text):
+        out.append(esc(text[at : m.start()]))
+        at = m.end()
+        g = m.groupdict()
+        if g["code"] is not None:
+            out.append(f"<code>{esc(g['code'])}</code>")
+        elif g["url"] is not None:
+            out.append(f'<a href="{html.escape(g["url"])}">{_inline(g["label"])}</a>')
+        elif (bold := g["b1"] or g["b2"]) is not None:
+            out.append(f"<b>{_inline(bold)}</b>")
+        elif g["s"] is not None:
+            out.append(f"<s>{_inline(g['s'])}</s>")
+        else:
+            out.append(f"<i>{_inline(g['i1'] or g['i2'])}</i>")
+    return "".join(out) + esc(text[at:])
+
+
+def md(text: str | None) -> str:
+    """Markdown as Telegram's HTML subset: bold, italic, strike, code, code blocks and links; headings as bold
+    lines, list items and quotes as plain lines; everything else escaped."""
+    lines, block = [], None
+    for line in (text or "").split("\n"):
+        if _FENCE.match(line):
+            if block is None:
+                block = []
+            else:
+                lines.append(f"<pre>{esc(chr(10).join(block))}</pre>")
+                block = None
+        elif block is not None:
+            block.append(line)
+        elif m := _HEADING.match(line):
+            lines.append(f"<b>{_inline(m[1])}</b>")
+        elif _RULE.match(line):
+            lines.append("")
+        elif m := _BULLET.match(line):
+            lines.append(f"{m[1]}• {_inline(m[2])}")
+        elif m := _QUOTE.match(line):
+            lines.append(f"│ {_inline(m[1])}")
+        else:
+            lines.append(_inline(line))
+    if block is not None:  # an unclosed fence runs to the end
+        lines.append(f"<pre>{esc(chr(10).join(block))}</pre>")
+    return "\n".join(lines)
+
+
 def cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+_HTML_TOKEN = re.compile(r"<[^>]+>|&(?:[a-z]+|#[0-9]+|#x[0-9a-f]+);|.", re.DOTALL | re.IGNORECASE)
+
+
+def _html_size(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def cut_html(text: str, limit: int = TEXT_LIMIT) -> str:
+    """Shorten our generated Telegram HTML, keeping whole entities and closing open tags."""
+    if _html_size(text) <= limit:
+        return text
+    out: list[str] = []
+    closing: list[str] = []
+    remaining = limit - 1  # reserve the ellipsis
+    for match in _HTML_TOKEN.finditer(text):
+        token = match[0]
+        end = ""
+        if token.startswith("</"):
+            remaining += len(closing.pop())
+        elif token.startswith("<"):
+            end = "</" + re.match(r"<([a-z]+)", token)[1] + ">"
+        cost = _html_size(token) + len(end)
+        if cost > remaining:
+            break
+        out.append(token)
+        remaining -= cost
+        if end:
+            closing.append(end)
+    return "".join([*out, "…", *reversed(closing)])
 
 
 async def web_link(session: AsyncSession, project_id: int | None = None, task_id: int | None = None, label: str = "Open in PlainBoard") -> str:
@@ -295,34 +387,41 @@ async def per_project(session: AsyncSession) -> list[tuple[str, int, int, int]]:
 async def status_text(session: AsyncSession, body: str) -> str:
     zone = await _zone(session)
     stamp = datetime.now(UTC).astimezone(zone)
-    return cut(f"{body}\n\n<i>As of {stamp:%H:%M}</i>", TEXT_LIMIT)
+    footer = f"\n\n<i>As of {stamp:%H:%M}</i>"
+    return cut_html(body, TEXT_LIMIT - len(footer)) + footer
 
 
-async def request_message(session: AsyncSession, decision: Decision) -> tuple[str, dict | None, list[Attachment]]:
+async def request_message(session: AsyncSession, decision: Decision, *, result: str | None = None) -> tuple[str, dict | None, list[Attachment]]:
     """The text, buttons and current pictures of a request."""
     task = await session.get(Task, decision.task_id)
     project = await session.get(Project, decision.project_id)
     where = f"{esc(project.name if project else '')} #{task.number if task else '?'} {esc(task.title if task else '')}"
-    lines = [f"<b>{TITLES.get(decision.kind, 'Request')}</b> · {where}", "", f"<b>{esc(decision.question)}</b>"]
+    lines = [f"<b>{TITLES.get(decision.kind, 'Request')}</b> · {where}", "", f"<b>{_inline(decision.question)}</b>"]
     if decision.details:
-        lines += ["", esc(cut(decision.details, 1500))]
-    for i, option in enumerate(decision.options, 1):
-        if option.get("description"):
-            lines.append(f"{i}. <b>{esc(option['label'])}</b>: {esc(cut(option['description'], 300))}")
+        lines += ["", md(cut(decision.details, 1500))]
+    if decision.kind != DecisionKind.ACTION and any(o.get("description") for o in decision.options):  # all of them, or the buttons say it
+        lines.append("")
+        for i, option in enumerate(decision.options, 1):
+            about = f": {md(cut(option['description'], 300))}" if option.get("description") else ""
+            lines.append(f"{i}. <b>{esc(option['label'])}</b>{about}")
     if link_ := await web_link(session, decision.project_id, decision.task_id):
         lines += ["", link_]
-    lines += ["", "<i>Reply to this message to answer or to ask about it.</i>" if decision.kind != DecisionKind.ACTION else "<i>Press Done when it is done; a reply adds a note.</i>"]
+    footer = result
+    if footer is None:
+        footer = "<i>Reply to this message to answer or to ask about it.</i>" if decision.kind != DecisionKind.ACTION else "<i>Press Done when it is done; a reply adds a note.</i>"
+    footer = "\n\n" + cut_html(footer, 600)
     if decision.kind == DecisionKind.ACTION:
         keyboard = {"inline_keyboard": [[{"text": "Done", "callback_data": f"a:{decision.id}:-1"}]]}
     elif decision.options:
         keyboard = {"inline_keyboard": [[{"text": cut(o["label"], 60), "callback_data": f"a:{decision.id}:{i}"}] for i, o in enumerate(decision.options)]}
     else:
         keyboard = None
-    ids = [*decision.attachment_ids, *(a for o in decision.options for a in o.get("attachment_ids", []))]
+    out = await board_service.decision_out(session, decision)  # an open request: the current versions (#21)
+    ids = [*out.attachment_ids, *(a for o in out.options for a in o.attachment_ids)]
     found = list(await session.scalars(select(Attachment).where(Attachment.id.in_(ids)))) if ids else []
     order = {i: n for n, i in enumerate(dict.fromkeys(ids))}
     pictures = sorted((a for a in found if not a.purged_at and a.content_type in IMAGE_TYPES and a.size <= PHOTO_BYTES), key=lambda a: order[a.id])
-    return cut("\n".join(lines), TEXT_LIMIT), keyboard, pictures[:PHOTO_LIMIT]
+    return cut_html("\n".join(lines), TEXT_LIMIT - _html_size(footer)) + footer, keyboard, pictures[:PHOTO_LIMIT]
 
 
 def outcome(decision: Decision, by_telegram: bool = False) -> str:
@@ -346,29 +445,7 @@ def photo_file(attachment: Attachment) -> tuple[str, bytes, str] | None:
 
 # --- the supervisor's chat (#29) ------------------------------------------------------------------
 
-_CODE = re.compile(r"```[^\n]*\n(.*?)```", re.S)
-_INLINE = re.compile(r"`([^`\n]+)`")
-_BOLD = re.compile(r"\*\*(.+?)\*\*", re.S)
-_HEADING = re.compile(r"^#{1,6} +(.+)$", re.M)
-_LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)")
 PROPOSAL_YES = {"ticket": "Create", "comment": "Comment", "answer": "Send", "message": "Send", "pause": "Pause", "resume": "Resume"}
-
-
-def md(text: str) -> str:
-    """The supervisor's Markdown as the little HTML Telegram shows: bold, code, links. The rest stays text."""
-    blocks: list[str] = []
-
-    def keep(html_: str) -> str:
-        blocks.append(html_)
-        return f"\x00{len(blocks) - 1}\x00"
-
-    text = _CODE.sub(lambda m: keep(f"<pre>{esc(m.group(1).rstrip())}</pre>"), text or "")
-    text = _INLINE.sub(lambda m: keep(f"<code>{esc(m.group(1))}</code>"), text)
-    text = esc(text)
-    text = _LINK.sub(lambda m: f'<a href="{m.group(2)}">{m.group(1)}</a>', text)
-    text = _HEADING.sub(r"<b>\1</b>", text)
-    text = _BOLD.sub(r"<b>\1</b>", text)
-    return re.sub(r"\x00(\d+)\x00", lambda m: blocks[int(m.group(1))], text)
 
 
 def pieces(text: str, limit: int = TEXT_LIMIT - 200) -> list[str]:

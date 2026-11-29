@@ -413,6 +413,27 @@ def test_tickets_left_in_review_go_to_the_manager_once_per_stale_period(client, 
     assert client.portal.call(tick) == []
 
 
+def test_finishing_an_action_takes_the_newest_one_the_ticket_shows(client, project):
+    from plainboard.db import sessionmaker
+    from plainboard.models import Decision, Task
+    from plainboard.services import board as board_service
+
+    pid = project["id"]
+    ticket = client.post(f"/api/projects/{pid}/tasks", json={"title": "Ship", "status": "review"}).json()
+
+    async def two_actions():
+        async with sessionmaker()() as s:
+            task = await s.get(Task, ticket["id"])
+            for question in ("First action", "Second action"):
+                s.add(Decision(project_id=pid, task_id=task.id, kind="action", question=question, options=[], attachment_ids=[]))
+                await s.commit()
+            shown = (await board_service.open_actions(s, [task.id]))[task.id]
+            done = (await board_service.finish_user_action(s, task)).question
+            return shown, done
+
+    assert client.portal.call(two_actions) == ("Second action", "Second action")
+
+
 def test_preview_opens_a_server_in_the_runner_through_plainboard(client, project, monkeypatch):
     import httpx
     from conftest import serve_preview

@@ -704,6 +704,7 @@ class AgentOut(ORM):
     status: Literal["idle", "queued", "running", "background"] = "idle"
     running_jobs: int = 0
     job_commands: list[str] = Field(default_factory=list)  # what the running jobs are (shortened)
+    limit_wait: dict | None = None  # its open assignment waits for a usage limit or an overload: reason, account, until
     open_todos: int = 0
     own_notes: int = 0
     context_tokens: int = 0
@@ -762,6 +763,7 @@ class TaskUpdate(BaseModel):
 
 class UserActionDone(BaseModel):
     note: str = ""
+    attachment_ids: list[int] = Field(default_factory=list)
 
 
 class TaskOut(ORM):
@@ -787,6 +789,7 @@ class TaskOut(ORM):
     active_agent_ids: list[int] = Field(default_factory=list)  # agents with open assignments
     manager_active: bool = False
     open_decisions: int = 0
+    open_kinds: list[str] = Field(default_factory=list)  # kinds of its open requests (decision, review, action), each once
     announced_requests: int = 0  # said ahead of time, not the user's turn yet (#18)
     # Work is finished and only waits to land (no open assignment): its branch waits for a train, is checked, or is repaired.
     landing: Literal["waiting", "checking", "repairing", "held"] | None = None
@@ -831,6 +834,7 @@ class StatsPeriod(BaseModel):
     assignments_done: int = 0
     repairs: int = 0
     cost_usd: float = 0.0
+    manager_turns: int = 0  # divided by branches_landed: how many manager turns one landed branch took (#32)
 
 
 class FlowFinding(BaseModel):
@@ -1005,6 +1009,7 @@ class AssignmentOut(ORM):
     created_at: UTCDateTime
     finished_at: UTCDateTime | None
     scratchpad: str | None = None
+    limit_wait: dict | None = None  # waiting for a usage limit or an overload: reason, account, until (unix seconds)
 
 
 class DecisionOption(BaseModel):
@@ -1016,6 +1021,7 @@ class DecisionOption(BaseModel):
 class DecisionAnswer(BaseModel):
     option_index: int | None = Field(default=None, ge=0)
     text: str = ""
+    attachment_ids: list[int] = Field(default_factory=list, description="Version IDs shown for the request and its options")
 
 
 class DecisionOut(ORM):
@@ -2261,6 +2267,8 @@ class ProposalOut(ORM):
     result: str
     created_at: UTCDateTime
     decided_at: UTCDateTime | None
+    attachment_ids: list[int] = []  # the evidence of the request an answer is about (#20, #31)
+    attachments: list[AttachmentOut] = []  # those files, to show before their IDs are sent as what was seen
 
 
 class SupervisorOut(BaseModel):
@@ -2294,6 +2302,7 @@ class SupervisorSent(BaseModel):
 class ProposalDecision(BaseModel):
     action: Literal["yes", "no", "change"]
     text: str = Field(default="", max_length=4000)
+    attachment_ids: list[int] | None = None  # what the user was shown of an answer's evidence; None: nothing to match
 
 
 class ProposalDecided(BaseModel):

@@ -39,6 +39,7 @@ from ..schemas import CustomerTextIn, HealthOut
 from ..services import access
 from ..services import agents as agent_service
 from ..services import board as board_service
+from ..services import decisions as decision_service
 from ..services import health as health_service
 from ..services import landings as landing_service
 from ..services import personal_tokens as token_service
@@ -305,7 +306,7 @@ async def add_comment(project: ProjectRef, number: Number, body: Annotated[str, 
     return f"Comment added to #{number}."
 
 
-@tool("Mark what a ticket waited for you to do (user action) as done.", read=False)
+@tool("Mark a user action done. For actions with files, use answer_decision.", read=False)
 async def user_action_done(project: ProjectRef, number: Number, note: Annotated[str, Field(description="What you did or found")] = "") -> str:
     async with sessionmaker()() as session:
         task = await ticket_of(session, await project_of(session, project), number)
@@ -324,21 +325,27 @@ async def list_decisions(project: ProjectRef) -> str:
         rows = (await session.execute(
             select(Decision, Task.number).join(Task, Task.id == Decision.task_id).where(Decision.project_id == p.id, Decision.status == DecisionStatus.OPEN).order_by(Decision.id)
         )).all()  # fmt: skip
+        shown = [(await board_service.decision_out(session, d), number) for d, number in rows]
     lines = []
-    for d, number in rows:
-        options = "".join(f"\n  {i}. {o['label']}" + (f": {truncate(o.get('description') or '', 200)}" if o.get("description") else "") for i, o in enumerate(d.options, 1))
-        lines.append(f"{d.kind.capitalize()} {d.id} on #{number}: {d.question}" + (f"\n  {truncate(d.details, 600)}" if d.details else "") + options)
+    for d, number in shown:
+        options = "".join(f"\n  {i}. {o.label}" + (f": {truncate(o.description, 200)}" if o.description else "") for i, o in enumerate(d.options, 1))
+        files = decision_service.evidence_ids(d)
+        evidence = f"\n  Attachment version IDs: {', '.join(map(str, files))}" if files else ""
+        lines.append(f"{d.kind.capitalize()} {d.id} on #{number}: {d.question}" + (f"\n  {truncate(d.details, 600)}" if d.details else "") + options + evidence)
     return "\n".join(lines) or "No open decisions."
 
 
-@tool("Answer a request: an option's number and/or your own words; an action: done, with an optional note.", read=False)
-async def answer_decision(decision_id: int, option: Annotated[int | None, Field(ge=1, description="Number of the chosen option")] = None, text: str = "") -> str:
+@tool("Answer or complete a request. Use attachment IDs from list_decisions.", read=False)
+async def answer_decision(
+    decision_id: int, option: Annotated[int | None, Field(ge=1, description="Number of the chosen option")] = None, text: str = "",
+    attachment_ids: list[int] | None = None,
+) -> str:
     async with sessionmaker()() as session:
         decision = await session.get(Decision, decision_id)
         _project_of_call.set(decision.project_id if decision else None)
     if option is None and not text.strip() and (decision is None or decision.kind != "action"):
         raise ToolError("Give an option or a text.")
-    await api("POST", f"/api/decisions/{decision_id}/answer", json={"option_index": option - 1 if option else None, "text": text})
+    await api("POST", f"/api/decisions/{decision_id}/answer", json={"option_index": option - 1 if option else None, "text": text, "attachment_ids": attachment_ids or []})
     return f"{decision.kind.capitalize() if decision else 'Request'} {decision_id} answered."
 
 

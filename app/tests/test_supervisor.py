@@ -114,6 +114,46 @@ def test_an_answer_to_a_request(client, project):
     wait_for(lambda: idle(client, project["id"]))
 
 
+def _review_with_evidence(client, project) -> tuple[dict, dict]:
+    from plainboard.db import sessionmaker
+    from plainboard.models import Task
+    from plainboard.services import decisions
+
+    task = client.post(f"/api/projects/{project['id']}/tasks", json={"title": "Menu", "status": "review"}).json()
+    shot = client.post(f"/api/tasks/{task['id']}/attachments", files={"files": ("menu.png", b"\x89PNG", "image/png")}).json()[0]
+
+    async def make():
+        async with sessionmaker()() as s:
+            return (await decisions.create(s, await s.get(Task, task["id"]), "Menu ok?", kind="review", attachment_ids=[shot["id"]])).id
+
+    assert client.portal.call(make)
+    return task, shot
+
+
+def test_an_answer_proposal_carries_the_evidence_it_was_shown(client, project):
+    task, shot = _review_with_evidence(client, project)
+    (action,) = client.get(f"/api/tasks/{task['id']}").json()["decisions"]
+    _say(client, _tool("propose_answer", id=action["id"], option=0))
+    (proposal,) = client.get("/api/supervisor/proposals", params={"open": True}).json()
+    assert proposal["attachment_ids"] == [shot["id"]] and [a["id"] for a in proposal["attachments"]] == [shot["id"]]
+    done = client.post(f"/api/supervisor/proposals/{proposal['id']}", json={"action": "yes", "attachment_ids": [shot["id"]]}).json()["proposal"]
+    assert done["status"] == "done"
+    (decision,) = client.get(f"/api/tasks/{task['id']}").json()["decisions"]
+    assert (decision["status"], decision["attachment_ids"]) == ("answered", [shot["id"]])
+
+
+def test_an_answer_proposal_with_changed_evidence_is_refused(client, project):
+    task, shot = _review_with_evidence(client, project)
+    (action,) = client.get(f"/api/tasks/{task['id']}").json()["decisions"]
+    _say(client, _tool("propose_answer", id=action["id"], option=0))
+    (proposal,) = client.get("/api/supervisor/proposals", params={"open": True}).json()
+    client.post(f"/api/tasks/{task['id']}/attachments", files={"files": ("menu.png", b"\x89PNG newer", "image/png")})  # a newer version
+    out = client.post(f"/api/supervisor/proposals/{proposal['id']}", json={"action": "yes", "attachment_ids": proposal["attachment_ids"]}).json()
+    assert out["proposal"]["status"] == "failed" and "changed" in out["proposal"]["result"]
+    (decision,) = client.get(f"/api/tasks/{task['id']}").json()["decisions"]
+    assert decision["status"] == "open"
+
+
 def test_without_room_it_answers_with_the_plain_status(client, project, monkeypatch):
     import time
 

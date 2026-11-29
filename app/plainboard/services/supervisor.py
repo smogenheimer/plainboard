@@ -228,7 +228,9 @@ async def _tell(session: AsyncSession, proposal: Proposal) -> None:
     await inbox.push(session, (await agent(session)).id, f"P{proposal.id} ({proposal.kind}): {proposal.status}. {proposal.result}")
 
 
-async def carry_out(session: AsyncSession, runs, proposal: Proposal, user: User | None) -> Proposal:
+async def carry_out(
+    session: AsyncSession, runs, proposal: Proposal, user: User | None, *, attachment_ids: list[int] | None = None, shown_only: bool = False
+) -> Proposal:
     """The user said yes: do it the way the web UI does. A proposal is carried out once."""
     from . import board as board_service
     from . import decisions as decision_service
@@ -257,7 +259,10 @@ async def carry_out(session: AsyncSession, runs, proposal: Proposal, user: User 
             decision = await decision_service.get(session, int(data["request_id"]))
             if decision.status != DecisionStatus.OPEN:
                 raise ServiceError("That request is no longer open")
-            await decision_service.respond(session, runs, decision, option_index=data.get("option"), text=data.get("text") or "", author=author)
+            await decision_service.respond(
+                session, runs, decision, option_index=data.get("option"), text=data.get("text") or "", author=author,
+                attachment_ids=attachment_ids, shown_only=shown_only,
+            )
             result = f"Answered R{decision.id}"
         elif proposal.kind == "message":
             to = await session.get(Agent, int(data["agent_id"])) if data.get("agent_id") else await agent_service.get_manager(session, target.id)
@@ -359,12 +364,12 @@ async def start_fresh(session: AsyncSession, runs) -> None:
     await agent_service.publish(session, me)
 
 
-async def decide(session: AsyncSession, runs, proposal: Proposal, action: str, user: User | None, text: str = "", *, channel: str = "web") -> tuple[Proposal, Run | None, str]:
+async def decide(session: AsyncSession, runs, proposal: Proposal, action: str, user: User | None, text: str = "", *, channel: str = "web", attachment_ids: list[int] | None = None, shown_only: bool = False) -> tuple[Proposal, Run | None, str]:
     """A press on a proposal: yes carries it out, no drops it, change drops it and asks the supervisor for a new one."""
     if proposal.status != ProposalStatus.OPEN:
         return proposal, None, ""
     if action == "yes":
-        return await carry_out(session, runs, proposal, user), None, ""
+        return await carry_out(session, runs, proposal, user, attachment_ids=attachment_ids, shown_only=shown_only), None, ""
     if action == "no":
         await decline(session, proposal)
         await session.refresh(proposal)

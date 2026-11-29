@@ -954,6 +954,8 @@ class Decision(Timestamps, Base):
     answer_text: Mapped[str] = mapped_column(Text, default="")
     answered_by: Mapped[str | None] = mapped_column(String(10))  # user | agent
     answered_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # A train's review (#31): one request per ticket on it, answered together (services/decisions.answer).
+    train_id: Mapped[int | None] = mapped_column(Integer, index=True)
 
 
 class Proposal(Timestamps, Base):
@@ -995,6 +997,9 @@ class Assignment(Timestamps, Base):
     # The agent's scratchpad for this piece of work (services/scratchpad.py): it survives context
     # compression, stays archived for a while after the assignment ended, then goes.
     scratchpad: Mapped[str | None] = mapped_column(Text)
+    # While a usage limit or an overload holds it (#5): why ("five_hour", ..., "overload"), the subscription,
+    # until when (unix seconds), its one notice in the chat and whether the turn went on ("resumed").
+    limit_wait: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
 
 
 class Landing(Timestamps, Base):
@@ -1064,6 +1069,8 @@ class Train(Timestamps, Base):
     escalated: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())  # the manager was told the base stays red
     rerun_at: Mapped[datetime | None] = mapped_column(DateTime)  # a look at the base branch (size 0): its failed jobs were run once more
     review_decision_id: Mapped[int | None] = mapped_column(Integer)  # the user's review it waits for (#31, Repository.review_gate)
+    # Per branch on it what it adds (BranchSummary: files with line counts, commit subjects), shown in its review (#31).
+    summary: Mapped[dict[str, Any] | None] = mapped_column(JSON, default=dict)
 
 
 class PromotionStatus(StrEnum):
@@ -1204,6 +1211,7 @@ class Run(Base):
     context_tokens: Mapped[int] = mapped_column(Integer, default=0)
     job_wait_seconds: Mapped[int] = mapped_column(Integer, default=0)  # part of the turn spent waiting for jobs
     limited: Mapped[bool] = mapped_column(Boolean, default=False)  # failed because a usage limit or an overload ended it: waiting, not a failure
+    retrying_limit: Mapped[bool] = mapped_column(Boolean, default=False)  # this cutoff will retry the assignment
     account_key: Mapped[str | None] = mapped_column(String(40))  # the provider account it ran on (the prompt cache is per account)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     started_at: Mapped[datetime | None] = mapped_column(DateTime)

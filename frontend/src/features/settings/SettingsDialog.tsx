@@ -103,7 +103,7 @@ export function SettingsDialog({ open, onClose, section }: { open: boolean; onCl
     setGithubToken(null);
   };
   const MODELS = ["default_provider", "default_manager_model", "default_worker_model", "default_summary_model", "default_manager_effort", "default_worker_effort", "default_summary_effort", "default_context_limit", "default_keep_recent"];
-  const PACE = ["max_parallel_runs", "manager_parallel_limit"];
+  const PACE = ["max_parallel_runs", "manager_parallel_limit", "limit_retries", "wake_gather_seconds"];
   const GENERAL = ["timezone", "member_chat", "update_check"];
   const RETENTION = ["attachment_retention_days", "attachment_retention_min_mb"];
   // The default's preview covers every project that follows it; saved only after that.
@@ -369,6 +369,12 @@ export function SettingsDialog({ open, onClose, section }: { open: boolean; onCl
               </Field>
               <Field label={t("settings.managerParallel")} hint={t("settings.managerParallelHint")}>
                 <Input type="number" min={0} max={20} className="w-28" value={values.manager_parallel_limit ?? 6} onChange={(e) => set({ manager_parallel_limit: Number(e.target.value) })} />
+              </Field>
+              <Field label={t("settings.limitRetries")} hint={t("settings.limitRetriesHint")}>
+                <Input type="number" min={0} max={20} className="w-28" value={values.limit_retries ?? 3} onChange={(e) => set({ limit_retries: Number(e.target.value) })} />
+              </Field>
+              <Field label={t("settings.wakeGather")} hint={t("settings.wakeGatherHint")}>
+                <Input type="number" min={0} max={3600} className="w-28" value={values.wake_gather_seconds ?? 90} onChange={(e) => set({ wake_gather_seconds: Number(e.target.value) })} />
               </Field>
               <SaveRow dirty={dirty(...PACE)} onSave={() => save(PACE)} />
             </div>

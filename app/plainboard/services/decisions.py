@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..events import bus
@@ -32,7 +32,7 @@ async def get_in_project(session: AsyncSession, project_id: int, decision_id: in
 
 
 async def _publish(session: AsyncSession, decision: Decision, task: Task) -> None:
-    bus.publish(decision.project_id, "decision.upserted", DecisionOut.model_validate(decision))
+    bus.publish(decision.project_id, "decision.upserted", await board_service.decision_out(session, decision))
     await board_service.publish_task(session, task)
 
 
@@ -50,6 +50,8 @@ async def create(
     no_evidence_reason: str = "",
     announce: bool = False,
     announced_id: int | None = None,
+    train_id: int | None = None,
+    defer_publish: bool = False,
 ) -> Decision:
     """``evidence``: a decision or review must show what it is about (#20): an attachment or a link, else
     ``no_evidence_reason`` says why there is none (shown to the user). An action asks the user for it instead.
@@ -94,13 +96,19 @@ async def create(
             setattr(decision, key, value)
         decision.created_at = utcnow()
     else:
-        decision = Decision(project_id=task.project_id, task_id=task.id, requested_by_agent_id=agent_id, **values)
+        decision = Decision(project_id=task.project_id, task_id=task.id, requested_by_agent_id=agent_id, train_id=train_id, **values)
         session.add(decision)
-    await session.commit()
-    await _publish(session, decision, task)
-    text = "\n\n".join([question, details, *(f"{o.label}: {o.description}" for o in options)])
-    await mention_service.record(session, task.project_id, text, kind="decision", author=await mention_service.agent_name(session, agent_id), task_id=task.id)
+    if not defer_publish:
+        await session.commit()
+        await publish_created(session, decision, task)
     return decision
+
+
+async def publish_created(session: AsyncSession, decision: Decision, task: Task) -> None:
+    """Publish a request after its transaction has committed."""
+    await _publish(session, decision, task)
+    text = "\n\n".join([decision.question, decision.details, *(f"{o['label']}: {o.get('description', '')}" for o in decision.options)])
+    await mention_service.record(session, task.project_id, text, kind="decision", author=await mention_service.agent_name(session, decision.requested_by_agent_id), task_id=task.id)
 
 
 def answer_summary(decision: Decision) -> str:
@@ -115,7 +123,7 @@ def answer_summary(decision: Decision) -> str:
 
 async def answer(
     session: AsyncSession, decision: Decision, *, option_index: int | None = None, text: str = "", by: str = "user", agent_id: int | None = None,
-    author_name: str | None = None,
+    author_name: str | None = None, attachment_ids: list[int] | None = None, shown_only: bool = False,
 ) -> Decision:  # fmt: skip
     """``author_name``: the person who answered, where several work in the project (``users.author``)."""
     text = text.strip()
@@ -125,29 +133,68 @@ async def answer(
         raise ServiceError("Pick an option or write an answer")
     if option_index is not None and option_index >= len(decision.options):
         raise ServiceError("Unknown option")
-    decision.status = DecisionStatus.ANSWERED
-    decision.answer_option = option_index
-    decision.answer_text = text
-    decision.answered_by = by
-    decision.answered_at = utcnow()
+    together = [decision]
+    if decision.train_id is not None:  # a train's review asks on each of its tickets (#31): answered on one, answered on all
+        others = select(Decision).where(Decision.train_id == decision.train_id, Decision.id != decision.id, Decision.status == DecisionStatus.OPEN).order_by(Decision.id)
+        together += list(await session.scalars(others))
+    viewed = await viewed_evidence(session, decision, attachment_ids, shown_only=shown_only)
+    # Close the group in id order, each row only while it is still open: two answers that raced must not
+    # overwrite each other, and a train answer writes no decision someone else already answered.
+    answered_at = utcnow()
+    for one in sorted(together, key=lambda d: d.id):
+        values = dict(status=DecisionStatus.ANSWERED, answer_option=option_index, answer_text=text, answered_by=by, answered_at=answered_at)
+        if one.id == decision.id:
+            # The validated snapshot belongs to the request this answer was given on.
+            values.update(attachment_ids=viewed.attachment_ids, options=[o.model_dump() for o in viewed.options])
+        else:
+            # The other tickets share the outcome, but their evidence was not shown by this answer: clear it
+            # rather than present creation-time files (possibly replaced since) as what was decided on.
+            values.update(attachment_ids=[], options=[{**option, "attachment_ids": []} for option in one.options])
+        closed = await session.execute(update(Decision).where(Decision.id == one.id, Decision.status == DecisionStatus.OPEN).values(**values))
+        if not closed.rowcount:
+            await session.rollback()
+            raise ServiceError("This decision is already closed", 409)
     await session.commit()
-    task = await board_service.get_task(session, decision.task_id)
-    # The comment keeps the outcome in the ticket history that agents read.
-    await board_service.add_comment(session, task, f"**Decision:** {decision.question}\n\n{answer_summary(decision)}", author_kind=by, agent_id=agent_id, author_name=author_name, mention_text=answer_summary(decision))
-    await _publish(session, decision, task)
+    for one in together:
+        task = await board_service.get_task(session, one.task_id)
+        # The comment keeps the outcome in the ticket history that agents read.
+        await board_service.add_comment(session, task, f"**Decision:** {one.question}\n\n{answer_summary(one)}", author_kind=by, agent_id=agent_id, author_name=author_name, mention_text=answer_summary(one))
+        await _publish(session, one, task)
     return decision
 
 
-async def respond(session: AsyncSession, runs, decision: Decision, *, option_index: int | None = None, text: str = "", author: str | None = None) -> Decision:
-    """The user answers a request, from the web UI or Telegram: an action is done, anything else is answered;
-    the agent that asked hears it (``runs``: the RunManager)."""
-    if decision.kind == DecisionKind.ACTION:  # done: as the ticket's user action always was
+def evidence_ids(decision: DecisionOut) -> list[int]:
+    """The version IDs in a rendered request, including evidence specific to its options."""
+    return list(dict.fromkeys([*decision.attachment_ids, *(i for option in decision.options for i in option.attachment_ids)]))
+
+
+async def viewed_evidence(
+    session: AsyncSession, decision: Decision, attachment_ids: list[int] | None, *, shown_only: bool = False
+) -> DecisionOut:
+    """Keep the evidence snapshot supplied at answer time if it still matches the request.
+
+    ``shown_only``: the channel showed only part of the evidence (Telegram cannot send every file), so the
+    supplied IDs must be among the current ones rather than cover all of them; a replaced shown file still fails."""
+    out = await board_service.decision_out(session, decision)
+    current = set(evidence_ids(out))
+    shown = set(attachment_ids or [])
+    if (not shown <= current) if shown_only else (shown != current):
+        raise ServiceError("The request's attachments changed or were not shown. Refresh the request in PlainBoard before answering.", 409)
+    return out
+
+
+async def respond(
+    session: AsyncSession, runs, decision: Decision, *, option_index: int | None = None, text: str = "", author: str | None = None,
+    attachment_ids: list[int] | None = None, shown_only: bool = False,
+) -> Decision:
+    """Record the user's answer (or completed action) in the web UI or Telegram and notify the agent."""
+    if decision.kind == DecisionKind.ACTION:
         task = await board_service.get_task(session, decision.task_id)
-        await board_service.finish_user_action(session, task, text, author, decision=decision)
+        await board_service.finish_user_action(session, task, text, author, decision=decision, attachment_ids=attachment_ids, shown_only=shown_only)
         await board_service.publish_task(session, task)
         await runs.user_action_done(session, task, decision.question, text, author)
         return decision
-    await answer(session, decision, option_index=option_index, text=text, author_name=author)
+    await answer(session, decision, option_index=option_index, text=text, author_name=author, attachment_ids=attachment_ids, shown_only=shown_only)
     await runs.decision_answered(session, decision, author)
     return decision
 

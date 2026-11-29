@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, CircleDashed, Lightbulb, Play, Send, Trash2, X } from "lucide-react";
+import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, CircleDashed, Hourglass, Lightbulb, Play, Send, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { api, errorMessage } from "../../api/client";
@@ -14,6 +14,7 @@ import { AgentSquare, AgentDot, Badge, Button, ErrorText, IconButton, Input, Mod
 import { formatDateTime, timeAgo } from "../../lib/format";
 import { useDuration, useWorkSeconds } from "../../lib/time";
 import { useDraft } from "../../lib/drafts";
+import { limitWaitText, waitOf } from "../../lib/limitWait";
 import { useShell } from "../layout/shell-context";
 import { STATUSES } from "./Board";
 import { Decisions, isMedia, reviewAttachmentIds } from "./Decisions";
@@ -495,8 +496,20 @@ function Assignments({ assignments, canWrite }: { assignments: Assignment[]; can
                     {t("ticket.effort", { effort: a.effort })}
                   </Badge>
                 )}
-                <Badge tone={assignmentTone[a.status]}>{t(`assignment.${a.status}`)}</Badge>
+                {waitOf(a) ? (
+                  <Badge tone="amber">
+                    {t("limitWait.badge")}
+                  </Badge>
+                ) : (
+                  <Badge tone={assignmentTone[a.status]}>{t(`assignment.${a.status}`)}</Badge>
+                )}
               </button>
+              {waitOf(a) && (
+                <div data-part="limit-wait" role="status" className="flex items-center gap-1.5 px-3 pb-2 pl-9 text-xs text-fg-3">
+                  <Hourglass className="size-3.5 shrink-0" />
+                  {limitWaitText(t, waitOf(a)!)}
+                </div>
+              )}
               {expanded && (
                 <div className="space-y-3 border-t border-line bg-sunk px-4 py-3">
                   <div>

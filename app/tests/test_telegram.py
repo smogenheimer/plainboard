@@ -121,6 +121,29 @@ def test_a_request_is_pushed_once_with_buttons_and_answered_from_telegram(client
     assert "✅ <b>Blue</b>" in fake.sent("editMessageText")[-1]["text"]
 
 
+def test_markdown_becomes_telegrams_html_and_the_rest_is_escaped():
+    from plainboard.services.telegram import md
+
+    text = "## Plan\n- **Bold** and *it* <b>raw</b> & `a<b`\n1. [Docs](https://x.example/?a=1&b=2)\n```\nif a < b:\n```"
+    assert md(text) == (
+        "<b>Plan</b>\n• <b>Bold</b> and <i>it</i> &lt;b&gt;raw&lt;/b&gt; &amp; <code>a&lt;b</code>\n"
+        '1. <a href="https://x.example/?a=1&amp;b=2">Docs</a>\n<pre>if a &lt; b:</pre>'
+    )
+    assert md("snake_case_name and 2 * 3 * 4") == "snake_case_name and 2 * 3 * 4"
+
+
+def test_a_request_lists_every_option_once_one_is_described(client, project):
+    from plainboard.schemas import DecisionOption
+
+    fake, watcher = link(client)
+    options = [DecisionOption(label="Approve"), DecisionOption(label="Request changes", description="Say **what**")]
+    ask(client, project["id"], question="Menu ok?", kind="review", details="See `menu.png`", options=options, no_evidence_reason="Text only")
+    client.portal.call(watcher.tick)
+    (pushed,) = [p for p in fake.sent() if "Menu ok?" in p["text"]]
+    assert "1. <b>Approve</b>\n2. <b>Request changes</b>: Say <b>what</b>" in pushed["text"]
+    assert "See <code>menu.png</code>" in pushed["text"]
+
+
 def test_a_reply_goes_to_the_supervisor_which_proposes_the_answer(client, project):
     """A reply to a request is about that request (#29): the supervisor proposes the answer, a press sends it."""
     fake, watcher = link(client)
@@ -179,7 +202,7 @@ def test_a_message_asks_the_supervisor_and_a_proposal_can_be_changed_or_dropped(
     assert "New conversation" in fake.sent()[-1]["text"]
 
 
-def test_without_a_model_a_reply_answers_the_request_directly(client, project, monkeypatch):
+def test_without_a_model_a_reply_is_only_proposed_as_the_answer(client, project, monkeypatch):
     import time
 
     from plainboard.services import accounts
@@ -193,9 +216,20 @@ def test_without_a_model_a_reply_answers_the_request_directly(client, project, m
         return int(time.time()) + 3600
 
     monkeypatch.setattr(accounts, "used_up_until", used_up)
+    client.portal.call(watcher.handle, message("What are my options here?", reply_to=state["open"][str(first)]))
+    assert _decision(client, first)["status"] == "open"  # a question is never taken as the answer
+    note, proposal = fake.sent()[-2:]
+    assert "no model right now" in note["text"]
+    assert "What are my options here?" in proposal["text"]
+    no = proposal["reply_markup"]["inline_keyboard"][0][2]["callback_data"]
+    client.portal.call(watcher.handle, {"update_id": 2, "callback_query": {"id": "q1", "from": ADMIN_TG, "data": no}})
+    assert _decision(client, first)["status"] == "open"
+
     client.portal.call(watcher.handle, message("Neon Harbor", reply_to=state["open"][str(first)]))
-    assert _decision(client, first)["answer_text"] == "Neon Harbor"
-    assert "no model right now" in fake.sent()[-1]["text"]
+    assert _decision(client, first)["status"] == "open"
+    send = fake.sent()[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    client.portal.call(watcher.handle, {"update_id": 3, "callback_query": {"id": "q2", "from": ADMIN_TG, "data": send}})
+    assert (_decision(client, first)["status"], _decision(client, first)["answer_text"]) == ("answered", "Neon Harbor")
     client.portal.call(watcher.handle, message("what is going on?"))
     assert "plain status" in fake.sent()[-1]["text"]
 
@@ -270,7 +304,80 @@ def test_a_request_shows_its_current_pictures(client, project):
     client.portal.call(make)
     client.portal.call(watcher.tick)
     assert len(fake.sent("sendPhoto")) == 1
+
+    async def ask_old():  # asked before a newer version came: the app shows the current one (#21)
+        async with sessionmaker()() as s:
+            draft = (await decisions.create(s, await s.get(Task, task["id"]), "Hud ok?", kind="review", attachment_ids=[hud["id"]])).id
+        return draft
+
+    hud = client.post(f"/api/tasks/{task['id']}/attachments", files={"files": ("hud.png", b"\x89PNG one", "image/png")}).json()[0]
+    client.portal.call(ask_old)
+    hud2 = client.post(f"/api/tasks/{task['id']}/attachments", files={"files": ("hud.png", b"\x89PNG two", "image/png")}).json()[0]
+    client.cookies.clear()
+    body = client.get("/api/telegram/app/overview", headers={"X-Telegram-Init-Data": signed(ADMIN_TG)}).json()
+    assert [r["decision"]["attachment_ids"] for r in body["requests"] if r["decision"]["question"] == "Hud ok?"] == [[hud2["id"]]]
     assert [b[0]["text"] for b in [p for p in fake.sent() if "Menu ok?" in p["text"]][0]["reply_markup"]["inline_keyboard"]] == ["Approve", "Request changes"]
+
+
+def test_evidence_telegram_cannot_photograph_is_still_answerable_in_the_chat(client, project):
+    from plainboard.db import sessionmaker
+    from plainboard.models import Task
+    from plainboard.services import decisions
+
+    fake, watcher = link(client)
+    pid = project["id"]
+    task = client.post(f"/api/projects/{pid}/tasks", json={"title": "Menu", "status": "review"}).json()
+    spec = client.post(f"/api/tasks/{task['id']}/attachments", files={"files": ("spec.pdf", b"%PDF-1.4", "application/pdf")}).json()[0]
+
+    async def make():
+        async with sessionmaker()() as s:
+            return (await decisions.create(s, await s.get(Task, task["id"]), "Spec ok?", kind="review", attachment_ids=[spec["id"]])).id
+
+    decision_id = client.portal.call(make)
+    client.portal.call(watcher.tick)
+    (pushed,) = [p for p in fake.sent() if "Spec ok?" in p["text"]]
+    assert not fake.sent("sendPhoto")  # a PDF is evidence, but no picture
+    approve = pushed["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    client.portal.call(watcher.handle, {"update_id": 2, "callback_query": {"id": "q1", "from": ADMIN_TG, "data": approve}})
+    (answered,) = [d for d in client.get(f"/api/tasks/{task['id']}").json()["decisions"] if d["id"] == decision_id]
+    assert answered["status"] == "answered"
+
+
+def test_a_request_from_before_evidence_was_tracked_is_shown_again(client, project):
+    from plainboard.db import sessionmaker
+    from plainboard.models import Task
+    from plainboard.services import decisions, telegram
+
+    fake, watcher = link(client)
+    pid = project["id"]
+    task = client.post(f"/api/projects/{pid}/tasks", json={"title": "Menu", "status": "review"}).json()
+    old = client.post(f"/api/tasks/{task['id']}/attachments", files={"files": ("menu.png", b"\x89PNG one", "image/png")}).json()[0]
+
+    async def make():
+        async with sessionmaker()() as s:
+            return (await decisions.create(s, await s.get(Task, task["id"]), "Menu ok?", kind="review", attachment_ids=[old["id"]])).id
+
+    decision_id = client.portal.call(make)
+    client.portal.call(watcher.tick)
+    assert len(fake.sent("sendPhoto")) == 1
+
+    async def forget():  # what an answer from the version before this tracking looks like
+        async with sessionmaker()() as s:
+            st = await telegram.state(s)
+            st["request_files"] = {}
+            await telegram.save_state(s, st)
+
+    client.portal.call(forget)
+    new = client.post(f"/api/tasks/{task['id']}/attachments", files={"files": ("menu.png", b"\x89PNG two", "image/png")}).json()[0]
+    press = {"update_id": 2, "callback_query": {"id": "q1", "from": ADMIN_TG, "data": f"a:{decision_id}:0"}}
+    client.portal.call(watcher.handle, press)
+    assert len(fake.sent("sendPhoto")) == 2  # shown again, now with the current picture
+    (decision,) = [d for d in client.get(f"/api/tasks/{task['id']}").json()["decisions"] if d["id"] == decision_id]
+    assert decision["status"] == "open"  # the old press did not confirm evidence it never saw
+
+    client.portal.call(watcher.handle, press)  # now the evidence in the chat is the one the answer matches
+    (answered,) = [d for d in client.get(f"/api/tasks/{task['id']}").json()["decisions"] if d["id"] == decision_id]
+    assert (answered["status"], answered["attachment_ids"]) == ("answered", [new["id"]])
 
 
 def signed(user: dict, bot_token: str = "123:abc", age: int = 0) -> str:
@@ -323,3 +430,108 @@ def test_the_mini_app_address_must_be_https_and_sets_the_menu_button(client):
     assert menu["menu_button"]["web_app"]["url"] == "https://board.example/tg"
     status = fake.sent("editMessageText")[-1] if fake.sent("editMessageText") else fake.sent()[-1]
     assert status["reply_markup"]["inline_keyboard"][0][1]["web_app"]["url"] == "https://board.example/tg"
+
+
+def test_long_request_has_complete_telegram_html(client, project):
+    from html.parser import HTMLParser
+
+    from plainboard.schemas import DecisionOption
+
+    class Balanced(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=False)
+            self.tags = []
+
+        def handle_starttag(self, tag, attrs):
+            self.tags.append(tag)
+
+        def handle_endtag(self, tag):
+            assert self.tags.pop() == tag
+
+        def handle_data(self, data):
+            assert "&" not in data  # an ampersand always belongs to a complete entity
+
+    fake, watcher = link(client)
+    options = [DecisionOption(label="Review", description="**" + "😂&" * 110 + "**")] * 10
+    ask(client, project["id"], question="Long Telegram review", details="**" + "&" * 1400 + "**", options=options)
+    client.portal.call(watcher.tick)
+    (text,) = [p["text"] for p in fake.sent() if "Long Telegram review" in p["text"]]
+    assert len(text.encode("utf-16-le")) // 2 <= 4096
+    assert "…" in text and text.endswith("</i>")
+    parser = Balanced()
+    parser.feed(text)
+    parser.close()
+    assert not parser.tags
+
+
+def test_telegram_notifies_only_terminal_cutoffs(client, project, monkeypatch):
+    from plainboard.models import Assignment, Run, RunStatus, RunTrigger
+    from plainboard.orchestration.run_manager import Outcome
+    from plainboard.services import telegram as tg
+    from test_mcp_server import db
+
+    fake, watcher = link(client)
+    runs = client.app_ref.state.runs
+    agents = client.get(f"/api/projects/{project['id']}/agents").json()
+    agent = agents[0]["id"]
+    assert client.put("/api/settings", json={"values": {"limit_retries": 1}}).status_code == 200
+
+    async def report_before_assignment_hook(s, run, limit_attempt=None):
+        # Poll after the failed run is visible, before any further assignment work can commit.
+        await watcher._failed_runs(s, tg.Bot("123:abc", watcher.client))
+
+    monkeypatch.setattr(runs, "_after_run", report_before_assignment_hook)
+
+    async def finish(s):
+        a = Assignment(project_id=project["id"], agent_id=agent, title="Test cutoff", instructions="")
+        chat_assignment = Assignment(project_id=project["id"], agent_id=agent, title="Chat cutoff", instructions="")
+        s.add_all([a, chat_assignment])
+        await s.flush()
+        for trigger, assigned, error in [
+            (RunTrigger.ASSIGNMENT, None, "Unassigned cutoff"),
+            (RunTrigger.CHAT, chat_assignment.id, "Chat cutoff"),
+            (RunTrigger.ASSIGNMENT, a.id, "Quiet cutoff"),
+            (RunTrigger.WAKE, a.id, "Last cutoff"),
+        ]:
+            run = Run(project_id=project["id"], agent_id=agent, status=RunStatus.RUNNING, trigger=trigger, assignment_id=assigned)
+            s.add(run)
+            await s.commit()
+            await runs._finish(run.id, Outcome(error=error, limited=True))
+
+    # Keep the assignment's retry count independent of the chat and no-assignment cases.
+    db(finish)
+    sent = "\n".join(p["text"] for p in fake.sent() if "Turn failed" in p["text"])
+    assert "Unassigned cutoff" in sent and "Chat cutoff" in sent
+    assert "Quiet cutoff" not in sent
+    assert "limit retries exhausted" in sent and "Last cutoff" in sent
+
+
+def test_bot_and_mini_app_reject_evidence_replaced_after_display(client, project):
+    from plainboard.models import Task
+    from plainboard.services import decisions
+    from test_mcp_server import db
+
+    fake, watcher = link(client)
+    task = client.post(f"/api/projects/{project['id']}/tasks", json={"title": "Menu"}).json()
+
+    def upload(data: bytes) -> int:
+        response = client.post(f"/api/tasks/{task['id']}/attachments", files={"files": ("menu.png", data, "image/png")})
+        assert response.status_code == 201
+        return response.json()[0]["id"]
+
+    old = upload(b"first")
+
+    async def request(s):
+        return (await decisions.create(s, await s.get(Task, task["id"]), "Approve this menu?", kind="review", attachment_ids=[old])).id
+
+    decision_id = db(request)
+    client.portal.call(watcher.tick)
+    assert fake.sent("sendPhoto")
+    new = upload(b"second")
+    client.portal.call(watcher.handle, {"update_id": 9, "callback_query": {"id": "stale", "from": ADMIN_TG, "data": f"a:{decision_id}:0"}})
+    assert "attachments changed" in fake.sent("answerCallbackQuery")[-1]["text"]
+    url = f"/api/telegram/app/decisions/{decision_id}/answer"
+    headers = {"X-Telegram-Init-Data": signed(ADMIN_TG)}
+    assert client.post(url, headers=headers, json={"option_index": 0, "attachment_ids": [old]}).status_code == 409
+    answer = client.post(url, headers=headers, json={"option_index": 0, "attachment_ids": [new]})
+    assert answer.status_code == 200 and answer.json()["attachment_ids"] == [new]

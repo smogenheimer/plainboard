@@ -183,6 +183,7 @@ class Overview:
     check_median: int = 0
     branches_landed: int = 0
     message_turns: int = 0
+    manager_turns: int = 0
 
 
 async def overview(session: AsyncSession, project_id: int, hours: int = 24, now: datetime | None = None) -> Overview:
@@ -192,11 +193,14 @@ async def overview(session: AsyncSession, project_id: int, hours: int = 24, now:
 
     runs = (
         await session.execute(
-            select(Run.assignment_id, Run.created_at, Run.started_at, Run.finished_at, Run.job_wait_seconds, Run.trigger).where(Run.project_id == project_id, Run.created_at >= since)
+            select(Run.assignment_id, Run.created_at, Run.started_at, Run.finished_at, Run.job_wait_seconds, Run.trigger, Agent.is_manager)
+            .outerjoin(Agent, Agent.id == Run.agent_id)
+            .where(Run.project_id == project_id, Run.created_at >= since)
         )
     ).all()
     by_assignment: dict[int, list[tuple]] = defaultdict(list)
-    for assignment_id, created_at, started_at, finished_at, job_wait, trigger in runs:
+    for assignment_id, created_at, started_at, finished_at, job_wait, trigger, is_manager in runs:
+        out.manager_turns += bool(is_manager)
         out.queued += _span(created_at, started_at or now)
         out.work += max(_span(started_at, finished_at or now) - (job_wait or 0), 0) if started_at else 0
         out.message_turns += trigger == RunTrigger.MESSAGE
@@ -261,6 +265,8 @@ def report_text(o: Overview, waiting_prs: list[str]) -> str:
         lines += [f"- {duration(c.total)} = {c.runs} x {duration(c.median)}: {truncate(c.command, 100)}" for c in o.commands[:6]]
     if o.check_rounds:
         lines.append(f"Landing: {o.check_rounds} check runs of about {duration(o.check_median)} brought {o.branches_landed} branches to the base branch; {o.check_failed} runs failed.")
+    if o.branches_landed and o.manager_turns:
+        lines.append(f"Manager turns per landed branch: {o.manager_turns / o.branches_landed:.1f} ({o.manager_turns} turns, {o.branches_landed} branches).")
     if waiting_prs:
         lines.append("Being checked now: " + "; ".join(waiting_prs[:8]) + ".")
     if o.loops:

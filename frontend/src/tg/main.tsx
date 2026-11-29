@@ -82,14 +82,14 @@ function RequestCard({ request, onDone }: { request: Request; onDone: () => void
   const [srcs, setSrcs] = useState<Record<number, string>>({});
   const byId = new Map(request.attachments.map((a) => [a.id, a]));
   const ids = [...decision.attachment_ids, ...decision.options.flatMap((o) => o.attachment_ids)];
-  const shown = [...new Set(ids)].map((i) => byId.get(i)).filter((a): a is Attachment => !!a && isImage(a));
+  const shown = [...new Set(ids)].map((i) => byId.get(i)).filter((a): a is Attachment => !!a);
   const announced = decision.status === "announced";
 
   const send = async (option: number | null) => {
     setBusy(true);
     setError("");
     try {
-      await call(`/decisions/${decision.id}/answer`, { option_index: option, text });
+      await call(`/decisions/${decision.id}/answer`, { option_index: option, text, attachment_ids: ids });
       onDone();
     } catch (err) {
       setError(String((err as Error).message));
@@ -119,13 +119,20 @@ function RequestCard({ request, onDone }: { request: Request; onDone: () => void
         <div className="grid grid-cols-2 gap-2">
           {shown.map((a) => (
             <figure key={a.id} className="space-y-1">
-              <Picture id={a.id} w={600} alt={a.filename} className="h-32 w-full rounded-sm object-cover ring-1 ring-line" />
+              {isImage(a) && <Picture id={a.id} w={600} alt={a.filename} className="h-32 w-full rounded-sm object-cover ring-1 ring-line" />}
               <figcaption className="flex items-center justify-between text-fg-3">
                 <span className="truncate">
                   {(a.version ?? 1) > 1 ? `v${a.version} · ` : ""}
-                  {a.filename}
+                  {!isImage(a) && !a.purged_at ? (
+                    <button type="button" className="underline" onClick={() => void picture(a.id).then((href) => {
+                      const link = document.createElement("a");
+                      link.href = href;
+                      link.download = a.filename;
+                      link.click();
+                    }, (err) => setError(String(err)))}>{a.filename}</button>
+                  ) : a.filename}
                 </span>
-                {a.replaces_id && byId.has(a.replaces_id) && (
+                {isImage(a) && a.replaces_id && byId.has(a.replaces_id) && (
                   <button type="button" className="underline" onClick={() => void compare(a)}>
                     {t("ticket.compare")}
                   </button>

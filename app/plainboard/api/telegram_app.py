@@ -76,7 +76,7 @@ async def overview(session: Session, runs: Runs, x_telegram_init_data: str | Non
     )
     for decision, task, project in (await session.execute(q)).all():
         files = board_service.attachment_outs(await board_service.list_attachments(session, task.id))
-        out.append(AppRequest(decision=DecisionOut.model_validate(decision), project_id=project.id, project=project.name, task_id=task.id,
+        out.append(AppRequest(decision=await board_service.decision_out(session, decision), project_id=project.id, project=project.name, task_id=task.id,
                               task_number=task.number, task_title=task.title, attachments=files))  # fmt: skip
     return AppOverview(
         user=user.name,
@@ -102,5 +102,5 @@ async def answer(decision_id: int, body: DecisionAnswer, session: Session, runs:
     user = await _user(session, x_telegram_init_data)
     decision = await decision_service.get(session, decision_id)
     author = await user_service.author(session, user, decision.project_id)
-    await decision_service.respond(session, runs, decision, option_index=body.option_index, text=body.text, author=author)
+    await decision_service.respond(session, runs, decision, option_index=body.option_index, text=body.text, author=author, attachment_ids=body.attachment_ids)
     return DecisionOut.model_validate(decision)

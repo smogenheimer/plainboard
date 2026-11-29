@@ -627,6 +627,27 @@ class TrainSpec(BaseModel):
     body: str = ""
 
 
+class ChangedFile(BaseModel):
+    path: str
+    added: int = 0
+    deleted: int = 0
+
+
+class BranchSummary(BaseModel):
+    """What one branch adds to its train, for the user's review (#31): its changed files with their line
+    counts (the first ``SUMMARY_FILES``; the totals count all), and its commits' subjects."""
+
+    files: list[ChangedFile] = Field(default_factory=list)
+    file_count: int = 0
+    insertions: int = 0
+    deletions: int = 0
+    subjects: list[str] = Field(default_factory=list)
+
+
+SUMMARY_FILES = 30
+SUMMARY_SUBJECTS = 20
+
+
 class TrainResult(BaseModel):
     base: str = ""
     head_sha: str = ""
@@ -642,6 +663,7 @@ class TrainResult(BaseModel):
     missing: list[str] = Field(default_factory=list)  # not on the remote
     unchanged: list[str] = Field(default_factory=list)  # left out: see TrainSpec.skip_unchanged
     landed: list[str] = Field(default_factory=list)  # already contained in the base branch
+    summaries: dict[str, BranchSummary] = Field(default_factory=dict)  # merged branch -> what it adds (#31)
 
 
 class TrainCheckSpec(BaseModel):

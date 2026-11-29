@@ -48,6 +48,8 @@ SETTINGS: dict[str, SettingDef] = {
     "wake_gather_seconds": SettingDef(90),
     # Up to how many parallel agents a manager may set for its project (0: managers can't change it).
     "manager_parallel_limit": SettingDef(6),
+    # An assignment cut off by a usage limit or an overload goes on by itself this often, then fails ("limit retries exhausted").
+    "limit_retries": SettingDef(3),
     "timezone": SettingDef("Europe/Berlin"),
     # The user may also write to members, not only to the manager (api/chat.py). Agents among themselves are not affected.
     "member_chat": SettingDef(False),

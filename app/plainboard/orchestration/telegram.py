@@ -158,7 +158,7 @@ class TelegramWatcher:
                 await self._change(s, bot, changing.get(replied) or proposed[replied], text)
             elif replied in asked:
                 # A reply to a request goes to the supervisor with that request (#29): "2" becomes a proposed
-                # answer, "what is the difference?" an explanation. Without a model it answers, as before.
+                # answer, "what is the difference?" an explanation. Without a model it is a proposal to confirm.
                 await self._talk(s, bot, f"About request R{asked[replied]} (I replied to its message): {text}", request=(asked[replied], text))
             else:
                 await self._talk(s, bot, text)
@@ -187,7 +187,10 @@ class TelegramWatcher:
             user = await s.get(User, linked["user_id"]) if linked else None
             author = await user_service.author(s, user, decision.project_id)
             try:
-                await decision_service.respond(s, self._runs, decision, option_index=option, text=text, author=author)
+                shown = await self._shown_files(s, bot, decision)
+                if shown is None:  # sent before we tracked it: shown again, this press confirms it
+                    return "Evidence sent again. Press the button again to answer."
+                await decision_service.respond(s, self._runs, decision, option_index=option, text=text, author=author, attachment_ids=shown, shown_only=True)
             except ServiceError as exc:
                 return str(exc)[:190]
         await self._close(s, bot, decision, by_telegram=True)
@@ -203,7 +206,8 @@ class TelegramWatcher:
 
     async def _talk(self, s: AsyncSession, bot: Bot, text: str, request: tuple[int, str] | None = None) -> None:
         """A message to the supervisor. Its answer follows when its turn is over (``_answers``). When no
-        subscription has room, the plain status comes at once, and a reply to a request answers it directly."""
+        subscription has room, the plain status comes at once; a reply to a request becomes a proposal to send it as
+        the answer, never the answer itself: it may be a question."""
         chat_id = (await tg.link(s))["chat_id"]
         try:
             run, plain = await supervisor_service.send(s, self._runs, text, await self._user(s), channel="telegram")
@@ -212,13 +216,29 @@ class TelegramWatcher:
             return
         if run is None:
             if request is not None:
-                note = await self._answer(s, bot, request[0], None, request[1])
-                await self._send(bot, chat_id, f"<i>The supervisor has no model right now, so your reply went to the request as your answer: {esc(note)}.</i>")
+                await self._offer_answer(s, bot, request[0], request[1])
             else:
                 for piece in tg.pieces(plain):
                     await self._send(bot, chat_id, esc(piece))
             return
         await self._expect(s, bot, run.id)
+
+    async def _offer_answer(self, s: AsyncSession, bot: Bot, decision_id: int, text: str) -> None:
+        """No model: the reply is proposed as the answer, with buttons. Nothing is sent until the press."""
+        chat_id = (await tg.link(s))["chat_id"]
+        decision = await s.get(Decision, decision_id)
+        if decision is None or decision.status != DecisionStatus.OPEN:
+            await self._send(bot, chat_id, "<i>That request is no longer open.</i>")
+            return
+        await self._send(bot, chat_id, "<i>The supervisor has no model right now, so it can't answer questions. Send your reply as the answer? "
+                                       "Or answer with the request's buttons.</i>")  # fmt: skip
+        summary = f"Answer R{decision.id} ({tg.cut(decision.question, 120)}): {text.strip()}"
+        proposal = await supervisor_service.propose(s, "answer", summary, {"request_id": decision.id, "option": None, "text": text}, project_id=decision.project_id, run_id=None)
+        body, keyboard = tg.proposal_message(proposal)
+        message_id = await self._send(bot, chat_id, body, keyboard)
+        st = await tg.state(s)
+        st["props"] = dict(list({**st.get("props", {}), str(proposal.id): message_id}.items())[-KEEP:])
+        await tg.save_state(s, st)
 
     async def _expect(self, s: AsyncSession, bot: Bot, run_id: int) -> None:
         st = await tg.state(s)
@@ -310,7 +330,16 @@ class TelegramWatcher:
             st["change"] = dict(list({**st.get("change", {}), str(prompt["message_id"]): proposal.id}.items())[-20:])
             await tg.save_state(s, st)
             return ""
-        proposal, _, _ = await supervisor_service.decide(s, self._runs, proposal, "yes" if action == "y" else "no", await self._user(s), channel="telegram")
+        shown = None
+        if action == "y" and proposal.kind == "answer":
+            decision = await s.get(Decision, int(proposal.data["request_id"]))
+            if decision is not None:
+                shown = await self._shown_files(s, bot, decision)
+                if shown is None:  # shown again with its current evidence: ask for a fresh press
+                    return "Evidence sent again. Press again to send the answer."
+        proposal, _, _ = await supervisor_service.decide(
+            s, self._runs, proposal, "yes" if action == "y" else "no", await self._user(s), channel="telegram", attachment_ids=shown, shown_only=True,
+        )
         await self._proposal_closed(s, bot, proposal)
         return tg.cut(proposal.result or proposal.status, 190)
 
@@ -444,19 +473,38 @@ class TelegramWatcher:
             return
         chat_id = (await tg.link(s))["chat_id"]
         opened = dict(st.get("open", {}))
+        request_files = dict(st.get("request_files", {}))
         for decision in new:
             text, keyboard, pictures = await tg.request_message(s, decision)
-            await self._photos(bot, chat_id, pictures)
+            request_files[str(decision.id)] = await self._photos(bot, chat_id, pictures)
             opened[str(decision.id)] = await self._send(bot, chat_id, text, keyboard)
             asked.append(decision.id)
         st = await tg.state(s)
-        st["asked"], st["open"] = asked[-KEEP:], opened
+        st["asked"], st["open"], st["request_files"] = asked[-KEEP:], opened, request_files
         await tg.save_state(s, st)
 
-    async def _photos(self, bot: Bot, chat_id: int, pictures) -> None:
-        files = {f"f{i}": f for i, a in enumerate(pictures) if (f := tg.photo_file(a))}
+    async def _shown_files(self, s: AsyncSession, bot: Bot, decision: Decision) -> list[int] | None:
+        """The evidence this chat showed for the request. One sent before we tracked it is shown again with
+        its current evidence and ``None`` comes back: that press does not count, the user must confirm the
+        evidence now in the chat with a fresh one."""
+        tracked = (await tg.state(s)).get("request_files", {})
+        if str(decision.id) in tracked:
+            return tracked[str(decision.id)]
+        chat_id = (await tg.link(s))["chat_id"]
+        text, keyboard, pictures = await tg.request_message(s, decision)
+        sent = await self._photos(bot, chat_id, pictures)
+        message_id = await self._send(bot, chat_id, text, keyboard, quiet=True)
+        st = await tg.state(s)
+        st["request_files"] = dict(list({**st.get("request_files", {}), str(decision.id): sent}.items())[-KEEP:])
+        st["open"] = dict(list({**st.get("open", {}), str(decision.id): message_id}.items())[-KEEP:])
+        await tg.save_state(s, st)
+        return None
+
+    async def _photos(self, bot: Bot, chat_id: int, pictures) -> list[int]:
+        sent = [(a.id, f) for a in pictures if (f := tg.photo_file(a))]
+        files = {f"f{i}": f for i, (_, f) in enumerate(sent)}
         if not files:
-            return
+            return []
         try:
             if len(files) == 1:
                 (data,) = files.values()
@@ -466,6 +514,8 @@ class TelegramWatcher:
                 await bot.call("sendMediaGroup", files=files, chat_id=str(chat_id), media=media, disable_notification="true")
         except TelegramError as exc:
             log.info("Telegram: pictures not sent: %s", exc)
+            return []
+        return [attachment_id for attachment_id, _ in sent]
 
     async def _closed(self, s: AsyncSession, bot: Bot) -> None:
         """Requests answered or withdrawn elsewhere: their message says so, the buttons go."""
@@ -482,14 +532,15 @@ class TelegramWatcher:
         if message_id is None:
             return
         if decision is not None:
-            text, _, _ = await tg.request_message(s, decision)
+            text, _, _ = await tg.request_message(s, decision, result=tg.outcome(decision, by_telegram))
             try:
                 await bot.call("editMessageText", chat_id=(await tg.link(s))["chat_id"], message_id=message_id, parse_mode="HTML",
-                               text=tg.cut(text.rsplit("\n\n", 1)[0] + "\n\n" + tg.outcome(decision, by_telegram), tg.TEXT_LIMIT), link_preview_options={"is_disabled": True})  # fmt: skip
+                               text=text, link_preview_options={"is_disabled": True})  # fmt: skip
             except TelegramError as exc:
                 log.info("Telegram: request message not updated: %s", exc)
         st = await tg.state(s)
         st.get("open", {}).pop(key, None)
+        st.get("request_files", {}).pop(key, None)
         await tg.save_state(s, st)
 
     async def _flow(self, s: AsyncSession, bot: Bot) -> None:
@@ -519,6 +570,8 @@ class TelegramWatcher:
             .join(Agent, Agent.id == Run.agent_id)
             .join(Project, Project.id == Run.project_id)
             .where(Run.status == RunStatus.FAILED, Run.finished_at > since, Run.finished_at <= now)
+            # A turn a usage limit or an overload cut off waits, it did not fail (#5): only the one that gives up is told.
+            .where(~Run.retrying_limit)
             .order_by(Run.id)
         )
         failed = (await s.execute(q)).all()
@@ -567,7 +620,7 @@ async def _flow_text(s: AsyncSession, event: FlowEvent) -> str:
         names = ", ".join(f"#{n} {esc(t)}" for n, t in tickets) or esc(", ".join(data.get("branches", [])))
         return f"✅ <b>Landed</b> · {where}: {names}"
     if event.kind == "train.failed":
-        return f"❌ <b>Check run failed</b> · {where}: {esc(', '.join(data.get('branches', [])))}\n{esc(tg.cut(data.get('summary') or '', 600))}"
+        return f"❌ <b>Check run failed</b> · {where}: {esc(', '.join(data.get('branches', [])))}\n{tg.md(tg.cut(data.get('summary') or '', 600))}"
     if event.kind == "manager.told_of_standstill":
         return f"⏸ <b>Standstill</b> · {where}: nothing moved; the manager was told."
     return ""
