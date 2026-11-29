@@ -4,6 +4,7 @@ import json
 
 from conftest import agents_by_slug, idle, wait_for
 from plainboard_protocol import JobState
+from test_own_accounts import inbox
 from test_flow import assignments, chat, delegate, finish_check, job_tick, land_tick, make_member, manager_of, runner, tool_results
 
 from plainboard.services import reviews as review_service
@@ -122,6 +123,7 @@ def test_findings_go_to_the_author_as_one_repair_then_it_lands_without_a_second_
     assert "Without approval" in verdict(client, pid, rev, approve=False)
     # The repair's turn hands the branch over again (its instructions carry the findings): no second review, no diff job.
     jobs = len(fake.job_specs)
+    fake.branches["feat-a"] = "fed9876cba"  # the repair's commit
     result = verdict(client, pid, rev, approve=False, findings="The downgrade drops the wrong column.\n" + merge())
     assert "went to Dev as one repair" in result and "lands after that without another review" in result
     wait_for(lambda: idle(client, pid))
@@ -129,6 +131,33 @@ def test_findings_go_to_the_author_as_one_repair_then_it_lands_without_a_second_
     prompt = next(s.prompt for s in fake.specs if f"Assignment #{repair['id']} " in s.prompt)
     assert "From Rev:\nThe downgrade drops the wrong column." in prompt
     assert len(fake.job_specs) == jobs and len(reviews_of(client, pid, rev)) == 1
+    land_tick(client)
+    assert [t.members for t in fake.train_specs] == [["feat-a"]]
+    finish_check(client, fake)
+    assert len(fake.land_specs) == 1
+
+
+def test_after_findings_the_reviewed_commit_does_not_land_until_a_repair_is_handed_over(client, project):
+    pid = project["id"]
+    dev, rev = setup(client, pid)
+    fake = runner(client)
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), [MIGRATION])
+    # The repair's turn ends without a new commit handed over: the reviewed commit must not land.
+    assert "went to Dev as one repair" in verdict(client, pid, rev, approve=False, findings="The downgrade drops the wrong column.")
+    land_tick(client)
+    land_tick(client)
+    assert fake.train_specs == [] and flow_branch(client, pid)["held"] == "review"
+    assert flow_branch(client, pid)["held_reason"] == "waits for the repair by Dev"
+    assert len([t for t in inbox(client, pid) if "its repair ended without a repaired commit" in t]) == 1
+    # The same commit handed over again does not end the wait either.
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), None)
+    assert "this is the commit its review had findings on" in tool_results(client, dev["id"])[-1]
+    land_tick(client)
+    assert fake.train_specs == []
+    # The repaired commit: it lands after its checks, without a second review.
+    fake.branches["feat-a"] = "fed9876cba"
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), None)
+    assert flow_branch(client, pid)["held"] is None and len(reviews_of(client, pid, rev)) == 1
     land_tick(client)
     assert [t.members for t in fake.train_specs] == [["feat-a"]]
     finish_check(client, fake)

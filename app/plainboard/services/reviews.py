@@ -149,7 +149,7 @@ def waits_for(landing: Landing) -> list[str]:
 
 def reason(landing: Landing) -> str:
     names = waits_for(landing)
-    return f"waits for review by {', '.join(names)}" if names else ""
+    return f"waits for review by {', '.join(names)}" if names else (landing.hold_reason if landing.hold == REVIEW else "")
 
 
 def again(review: dict[str, Any] | None) -> list[dict[str, Any]]:

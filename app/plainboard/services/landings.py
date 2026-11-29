@@ -126,6 +126,12 @@ def release(landing: Landing) -> None:
     landing.hold, landing.held_at, landing.hold_reason, landing.hold_told_at = "", None, "", None
 
 
+def repaired(landing: Landing, head_sha: str) -> bool:
+    """Whether a branch held after findings of its area review (#29) comes with another commit than the reviewed one."""
+    review = landing.review or {}
+    return review.get("state") == "findings" and bool(head_sha) and head_sha != review.get("head")
+
+
 async def hold_for_message(session: AsyncSession, agent_id: int, text: str, reason: str, now: datetime) -> list[Landing]:
     """Someone wrote to an agent while branches it handed over have not landed: they may be about to
     change (#95: a correction arrived after the hand-over). Those branches are held until the agent
@@ -168,6 +174,8 @@ async def hand_over(
         release(landing)
         if checked is not None and checked != head_sha:
             landing.hold = NEXT
+    elif landing is not None and landing.hold == REVIEW and repaired(landing, head_sha):
+        release(landing)  # its findings' repair: it lands after its checks, a second round only if asked for
     if landing is None or landing.status == LandingStatus.MERGED:
         landing = Landing(project_id=repo.project_id, repository_id=repo.id, branch=branch)
         session.add(landing)
