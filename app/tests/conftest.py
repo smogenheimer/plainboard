@@ -110,6 +110,8 @@ class FakeRunner:
         self.notices: list[tuple[int, str]] = []
         self.limit_windows: list[LimitWindow] = []
         self.limit_calls: list = []
+        self.limits_fail = False  # reading the limits fails (the runner is down)
+        self.limits_hang = 0.0  # seconds a reading of the limits takes (a frozen runner)
         self.limit_plans: dict[str, tuple[str, float | None]] = {}  # by token: the plan the provider names
         self.limit_models: dict[str, list[ModelInfo]] = {}  # Codex, by codex_auth_mode: what the subscription may use
         self.unavailable = 0  # how many starts of a turn fail because the runner is not up yet
@@ -244,8 +246,12 @@ class FakeRunner:
     async def cancel(self, run_id: int) -> None:
         pass
 
-    async def limits(self, provider, credentials) -> LimitsEvent:
+    async def limits(self, provider, credentials, *, strict: bool = False) -> LimitsEvent:
         self.limit_calls.append((provider, credentials))
+        if self.limits_hang:
+            await asyncio.sleep(self.limits_hang)
+        if self.limits_fail and strict:
+            raise RunnerError("runner down")
         plan, size = self.limit_plans.get(credentials.claude_oauth_token or "", (None, None))
         if provider == "codex":
             windows = [w for w in self.limit_windows if w.name.startswith("codex_")]
