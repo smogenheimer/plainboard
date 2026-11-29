@@ -45,10 +45,13 @@ def _validate(server: McpServer, *, disabling: bool = False) -> None:
         if disabling:
             return  # An existing malformed or insecure URL may be disabled without editing it.
         try:
-            scheme = urlsplit(server.url.strip()).scheme
+            url = urlsplit(server.url.strip())
+            _ = url.port  # urllib checks the port only when accessed.
         except ValueError as exc:
             raise ServiceError(f"{server.transport} servers need a valid URL") from exc
-        if _load(server.headers_enc) and scheme != "https":
+        if url.scheme not in ("http", "https") or not url.hostname:
+            raise ServiceError(f"{server.transport} servers need a valid URL with an HTTP(S) scheme and a hostname")
+        if _load(server.headers_enc) and url.scheme != "https":
             raise ServiceError(f"{server.transport} servers with headers must use an https:// url")
 
 

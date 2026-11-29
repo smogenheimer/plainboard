@@ -192,6 +192,9 @@ def test_notes_and_mcp_servers(client, project):
     plain_http = client.post(f"/api/projects/{pid}/mcp-servers", json={"name": "local-open", "transport": "http", "url": "http://localhost:9000/mcp"}).json()
     assert client.patch(f"/api/projects/{pid}/mcp-servers/{plain_http['id']}", json={"headers": {"Authorization": "Bearer y"}}).status_code == 400
     assert client.patch(f"/api/projects/{pid}/mcp-servers/{plain_http['id']}", json={"url": "https://mcp.example/mcp", "headers": {"Authorization": "Bearer y"}}).status_code == 200
+    for url in ("https://", "https://mcp.example:abc", "https://mcp.example:65536"):
+        assert client.patch(f"/api/projects/{pid}/mcp-servers/{plain_http['id']}", json={"url": url}).status_code == 400
+    assert client.post(f"/api/projects/{pid}/mcp-servers", json={"name": "bad-scheme", "transport": "sse", "url": "ftp://localhost"}).status_code == 400
 
 
 def test_legacy_mcp_server_can_be_disabled_without_editing_settings(client, project):

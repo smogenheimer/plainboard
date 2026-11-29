@@ -1780,7 +1780,7 @@ class OpenCodeGoProvider(Provider):
     async def run(self, spec: RunSpec, bridge: ToolBridge) -> AsyncIterator[RunEvent]:
         # OpenCode handles model requests inside session/prompt; ACP has no model request budget.
         if spec.max_turns is not None:
-            raise RuntimeError("OpenCode Go does not support max_turns")
+            log.warning("OpenCode Go cannot enforce max_turns=%s for run %s. Continuing without a turn limit.", spec.max_turns, spec.run_id)
         bridge_file = BRIDGE_DIR / f"{uuid.uuid4().hex}.json"
         env = {**tool_env(spec.credentials), **spec.env}
         data_home = SHARED_HOME / "data"

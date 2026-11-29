@@ -666,7 +666,7 @@ async def test_review_edge_cases_permissions_race_interrupted_and_refusal(tmp_pa
     assert list((tmp_path / "bridge_fail").glob("*.json")) == []
 
 
-async def test_end_to_end_fake_acp_subprocess_run_resume_complete_and_check(tmp_path, monkeypatch):
+async def test_end_to_end_fake_acp_subprocess_run_resume_complete_and_check(tmp_path, monkeypatch, caplog):
     """Spawn a real Python subprocess implementing OpenCode's ACP protocol over stdio to verify
     AcpServer framing, session/new, session/resume, session-not-found, complete(), and check()."""
     fake_script = tmp_path / "fake_opencode.py"
@@ -779,8 +779,9 @@ async def test_end_to_end_fake_acp_subprocess_run_resume_complete_and_check(tmp_
     bridge = ToolBridge(spec().bridge, ws)
 
     # 1. Fresh run with partial 2-window report -> complete=False, covers=[]
-    run_spec = spec(effort="high")
+    run_spec = spec(effort="high", max_turns=40)
     events = [e async for e in provider.run(run_spec, bridge)]
+    assert "cannot enforce max_turns=40" in caplog.text
     assert events[0].type == "session" and events[0].session_id == "ses_new_1"
     assert any(e.type == "limits" and not e.complete and e.covers == [] and len(e.windows) == 2 for e in events)
     assert events[-1].type == "result" and not events[-1].is_error and events[-1].text == "OK" and events[-1].output_tokens == 8
@@ -848,22 +849,6 @@ async def test_end_to_end_fake_acp_subprocess_run_resume_complete_and_check(tmp_
     )
     assert check.ok and check.detail == "deepseek-v4.1-flash: OK"
     assert await provider.plan(Credentials(opencode_auth_mode="go_key", opencode_api_key="oc-test-key")) == ("OpenCode Go", 1.0)
-
-
-async def test_opencode_rejects_max_turns_before_starting_acp(tmp_path, monkeypatch):
-    def unexpected_start(*args, **kwargs):
-        pytest.fail("A budgeted run must be rejected before starting ACP")
-
-    monkeypatch.setattr(opencode_go, "AcpServer", unexpected_start)
-    monkeypatch.setattr(opencode_go, "BRIDGE_DIR", tmp_path / "bridge")
-    run = spec(max_turns=1)
-    bridge = ToolBridge(run.bridge, tmp_path)
-    try:
-        with pytest.raises(RuntimeError, match="does not support max_turns"):
-            async for _ in OpenCodeGoProvider().run(run, bridge):
-                pytest.fail("A budgeted run must not emit events")
-    finally:
-        await bridge.aclose()
 
 
 async def test_opencode_cli_updater(tmp_path, monkeypatch):
