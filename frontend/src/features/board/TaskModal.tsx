@@ -43,6 +43,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
       await api.patch(`/tasks/${taskId}`, body);
       qc.invalidateQueries({ queryKey: qk.task(taskId) });
       qc.invalidateQueries({ queryKey: qk.tasks(project.id) });
+      qc.invalidateQueries({ queryKey: qk.epics(project.id) }); // their progress and tickets (#47)
     } catch (err) {
       setError(err);
     }
@@ -112,6 +113,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
       await api.post(`/tasks/${taskId}/to-idea`);
       qc.invalidateQueries({ queryKey: qk.tasks(project.id) });
       qc.invalidateQueries({ queryKey: qk.ideas(project.id) });
+      qc.invalidateQueries({ queryKey: qk.epics(project.id) });
       onClose();
     } catch (err) {
       setError(err);
@@ -122,6 +124,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
     if (!confirm(t("ticket.confirmDelete", { number: data.number }))) return;
     await api.del(`/tasks/${taskId}`);
     qc.invalidateQueries({ queryKey: qk.tasks(project.id) });
+    qc.invalidateQueries({ queryKey: qk.epics(project.id) });
     onClose();
   };
 
