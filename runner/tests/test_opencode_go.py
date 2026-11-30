@@ -1121,3 +1121,35 @@ async def test_opencode_cli_updater(tmp_path, monkeypatch):
     setup_fake("2.8.0", have="2.5.0")
     monkeypatch.setenv("PLAINBOARD_OPENCODE_BIN", "/opt/my-opencode")
     assert await opencode_cli.update(tmp_path, check=passes) is None and opencode_cli.binary(tmp_path) == "/opt/my-opencode"
+
+
+async def test_steered_notices_keep_their_keys_and_count_as_read_once_delivered(monkeypatch):
+    """PlainBoard's notice keys (#204): a steered notice is reported read; one the steering refused keeps its key
+    and is reported read only when the follow-up prompt hands it over."""
+    notices.discard("oc1")
+    monkeypatch.setattr(opencode_go, "NOTICE_CHECK_SECONDS", 0.01)
+    monkeypatch.setattr(opencode_go, "NOTICE_GRACE_SECONDS", 0)
+    steered = FakeAcpServer(
+        script=[lambda: notices.push("oc1", "Also check lint", key="k1") or "wait", "finish_prompt"],
+        prompt_results=[{"stopReason": "end_turn"}],
+        steering_outcomes=[{"outcome": "steered"}],
+    )
+    [e async for e in TurnRunner(steered, EventMapper("s1"), spec(), "Start").run()]
+    assert notices.read("oc1") == ["k1"]
+
+    before_delivery: list[list[str]] = []
+    refused = FakeAcpServer(
+        script=[
+            lambda: notices.push("oc1", "Also check docs", key="k2") or "wait",
+            "wait",
+            lambda: before_delivery.append(notices.read("oc1")) or "finish_prompt",  # refused, not yet handed over
+            "finish_prompt",
+        ],
+        prompt_results=[{"stopReason": "end_turn"}, {"stopReason": "end_turn"}],
+        steering_outcomes=[{"outcome": "promptRequired"}],
+    )
+    [e async for e in TurnRunner(refused, EventMapper("s1"), spec(), "Start").run()]
+    assert [p["prompt"][0]["text"] for m, p in refused.requests if m == "session/prompt"] == ["Start", "Also check docs"]
+    assert any(m == "_session/steering" for m, _ in refused.requests)
+    assert before_delivery == [[]]
+    assert notices.read("oc1") == ["k2"]
