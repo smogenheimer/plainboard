@@ -826,6 +826,64 @@ def test_pull_request_state_is_read_from_githubs_roll_up():
     assert parse_state({"state": "OPEN", "mergeable": "CONFLICTING"}).mergeable == "conflict"
 
 
+async def test_a_pull_request_is_read_without_the_roll_up_when_the_token_may_not_read_it(monkeypatch):
+    """Issue #50: with a fine-grained token `gh pr view --json statusCheckRollup` fails as a whole. Green train
+    pull requests stayed open for hours, and one merged by hand was still listed as being checked."""
+    from plainboard_runner import github
+
+    calls = []
+    answers = {"state": "OPEN", "mergeable": "MERGEABLE", "headRefOid": "abc", "url": "u"}
+    actions = True
+
+    async def fake_run(args, cwd, env, timeout=600):
+        calls.append(" ".join(args[:3]) + " " + args[-1] if args[1] == "pr" else args[2])
+        if args[1] == "pr":
+            if "statusCheckRollup" in args[-1]:
+                raise WorkspaceError("gh pr failed: GraphQL: Resource not accessible by personal access token (node.statusCheckRollup.nodes.0.commit.statusCheckRollup.contexts.nodes.0)")
+            return json.dumps(answers)
+        if "/check-runs" in args[2] or ("/actions/runs" in args[2] and not actions):
+            raise WorkspaceError("gh api failed: Resource not accessible by personal access token (HTTP 403)")
+        if "/actions/runs" in args[2]:
+            return '{"name": "ci", "status": "completed", "conclusion": "success", "html_url": "l1"}\n{"name": "lint", "status": "completed", "conclusion": "cancelled", "html_url": "l2"}'
+        return '{"context": "deploy", "state": "pending", "target_url": "l3"}'
+
+    monkeypatch.setattr(github, "run_cmd", fake_run)
+    state = await github.pull_request(Credentials(github_token="t"), "acme/api", 7)
+    assert (state.state, state.mergeable, state.head_sha) == ("open", "yes", "abc")
+    assert [(c.name, c.state) for c in state.checks] == [("ci", "pass"), ("lint", "fail"), ("deploy", "pending")]
+    assert "abc" in calls[2] and "check-runs" in calls[2]  # the checks of the head commit
+
+    # Merged by hand: noticed without a single check being read.
+    answers["state"], calls[:] = "MERGED", []
+    state = await github.pull_request(Credentials(github_token="t"), "acme/api", 7)
+    assert state.state == "merged" and len(calls) == 2
+
+    # Open, and its checks cannot be read any way: that is said, so the app can tell someone.
+    answers["state"], actions = "OPEN", False
+    with pytest.raises(WorkspaceError, match="the runs of Actions neither"):
+        await github.pull_request(Credentials(github_token="t"), "acme/api", 7)
+
+
+async def test_a_pull_request_whose_statuses_cannot_be_read_is_not_green(monkeypatch):
+    """Its check runs passed, but a status of a service outside Actions may be failing: what is merged on must
+    not leave that out. A base branch's checks still do (the commits have landed already)."""
+    from plainboard_runner import github
+
+    async def fake_run(args, cwd, env, timeout=600):
+        if args[1] == "pr":
+            if "statusCheckRollup" in args[-1]:
+                raise WorkspaceError("gh pr failed: GraphQL: Resource not accessible by personal access token")
+            return json.dumps({"state": "OPEN", "mergeable": "MERGEABLE", "headRefOid": "abc", "url": "u"})
+        if "/check-runs" in args[2]:
+            return '{"name": "ci", "status": "completed", "conclusion": "success", "html_url": "l1"}'
+        raise WorkspaceError("gh api failed: Resource not accessible by personal access token (HTTP 403)")
+
+    monkeypatch.setattr(github, "run_cmd", fake_run)
+    with pytest.raises(WorkspaceError, match="statuses cannot be read"):
+        await github.pull_request(Credentials(github_token="t"), "acme/api", 7)
+    assert [(c.name, c.state) for c in await github.commit_checks(Credentials(github_token="t"), "acme/api", "abc")] == [("ci", "pass")]
+
+
 async def test_merge_tries_the_methods_a_repository_allows(monkeypatch):
     from plainboard_runner import github
 
@@ -1299,10 +1357,30 @@ async def test_a_token_that_cannot_read_check_runs_reads_the_runs_of_actions(mon
     monkeypatch.setattr(github, "run_cmd", host)
     checks = {c.name: (c.state, c.link) for c in await github.commit_checks(Credentials(github_token="fine"), "acme/api", "abc")}
     assert checks == {"Deploy": ("pass", "https://ci/1"), "Tests": ("pending", "https://ci/2"), "security/scan": ("fail", "https://scan/1")}
-    assert asked == ["repos/acme/api/commits/abc/check-runs?per_page=100", "repos/acme/api/actions/runs?head_sha=abc&per_page=100", "repos/acme/api/commits/abc/status"]
+    assert asked == ["repos/acme/api/commits/abc/check-runs?per_page=100", "repos/acme/api/actions/runs?head_sha=abc&per_page=100", "repos/acme/api/commits/abc/status?per_page=100"]
     # Neither can be read: the error names both, so the user sees what the token lacks.
     with pytest.raises(WorkspaceError, match="the runs of Actions neither"):
         await github.commit_checks(Credentials(github_token="nothing"), "acme/api", "abc")
+
+
+async def test_a_failed_status_counts_next_to_green_check_runs(monkeypatch):
+    """The check runs of a commit could be read and were green; a failed status of a service outside Actions was
+    never asked for, so the commit looked green."""
+    from plainboard_runner import github
+
+    async def host(args, cwd, env, timeout=600):
+        if "check-runs" in args[2]:
+            return '{"name":"Tests","status":"completed","conclusion":"success","html_url":"https://ci/1"}'
+        assert "/status?per_page=100" in args[2] and "--paginate" in args  # all of them, not GitHub's first 30
+        if env.get("GH_TOKEN") == "no-statuses":
+            raise WorkspaceError("gh api failed: Resource not accessible by personal access token (HTTP 403)")
+        return '{"context":"deploy","state":"failure","target_url":"https://deploy/1"}\n{"context":"Tests","state":"failure","target_url":"x"}'
+
+    monkeypatch.setattr(github, "run_cmd", host)
+    checks = {c.name: (c.state, c.link) for c in await github.commit_checks(Credentials(github_token="fine"), "acme/api", "abc")}
+    assert checks == {"Tests": ("pass", "https://ci/1"), "deploy": ("fail", "https://deploy/1")}  # a check run wins over a status of its name
+    # A token that may not read statuses: the check runs are what there is.
+    assert [c.name for c in await github.commit_checks(Credentials(github_token="no-statuses"), "acme/api", "abc")] == ["Tests"]
 
 
 async def test_an_agent_cannot_leave_work_running_in_the_background_when_its_turn_ends():

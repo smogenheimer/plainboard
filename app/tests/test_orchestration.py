@@ -1907,3 +1907,45 @@ def test_tool_code_is_capped_per_step_and_redacted():
     assert code_meta("Bash", {"command": "echo hunter2"}, lambda text: text.replace("hunter2", "***"))["command"] == "echo ***"
     assert code_meta("Edit", {"files": ["a.py"]}, lambda text: text) is None  # Codex edits name files only
     assert cap_text("abc", 2) == ("ab", True)
+
+
+def test_a_new_assignment_on_a_ticket_goes_on_in_a_fresh_session_when_the_stored_one_is_gone(client, project):
+    """Issue #34: the provider no longer had the session of a ticket (Antigravity: "session not found"). Every new
+    assignment on that ticket resumed it with its first turn and failed after seconds, without having done anything."""
+    from plainboard.db import sessionmaker
+    from plainboard.orchestration import inbox
+
+    pid = project["id"]
+    dev = make_dev(client, pid)
+    manager = agents_by_slug(client, pid)["manager"]
+    ticket = client.post(f"/api/projects/{pid}/tasks", json={"title": "Endpoints"}).json()
+    order = lambda title: "TOOL delegate " + json.dumps({"agent": dev["slug"], "title": title, "instructions": "SAY finished", "ticket_number": ticket["number"], "effort": "high"})  # noqa: E731
+    chat(client, manager["id"], order("First part"))
+    wait_for(lambda: idle(client, pid) and [a["status"] for a in client.get(f"/api/projects/{pid}/assignments").json()] == ["done"])
+    fake = runner(client)
+    turns = lambda: [s for s in fake.specs if int(s.run_id) in {r["id"] for r in runs_of(client, pid) if r["agent_id"] == dev["id"]}]  # noqa: E731
+    session = f"session-{turns()[-1].run_id}"
+    fake.dead_sessions.add(session)
+
+    # The same ticket again: its first turn resumes the stored session, which is gone.
+    # An update waits for the member (a comment on its ticket, say): the turn that fails takes it from the inbox.
+    async def update() -> None:
+        async with sessionmaker()() as s:
+            await inbox.push(s, dev["id"], "The user commented: use the v2 endpoints")
+
+    client.portal.call(update)
+    chat(client, manager["id"], order("Second part"))
+    wait_for(lambda: idle(client, pid) and sorted(a["status"] for a in client.get(f"/api/projects/{pid}/assignments").json()) == ["done", "done"])
+    before, after = turns()[-2:]
+    assert before.resume_session_id == session and after.resume_session_id is None
+    assert "use the v2 endpoints" in before.prompt and "use the v2 endpoints" in after.prompt  # the new session gets it as well
+    assert "Second part" in after.prompt and "SAY finished" in after.prompt  # the new session got the order again
+    assert (before.effort, after.effort) == ("high", "high")  # and works with the assignment's effort, not the agent's
+    second = max(client.get(f"/api/projects/{pid}/assignments").json(), key=lambda a: a["id"])
+    assert "finished" in second["result"]
+
+    # A fresh session that is lost as well is a failure: it goes to the manager.
+    fake.dead_sessions.add(f"session-{after.run_id}")
+    fake.dead_sessions.add(None)  # and so is every new one
+    chat(client, manager["id"], order("Third part"))
+    wait_for(lambda: idle(client, pid) and sorted(a["status"] for a in client.get(f"/api/projects/{pid}/assignments").json()) == ["done", "done", "failed"])

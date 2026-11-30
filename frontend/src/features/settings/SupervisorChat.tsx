@@ -9,6 +9,7 @@ import { Markdown } from "../../components/Markdown";
 import { VideoThumb } from "../../components/VideoThumb";
 import { Button, ErrorText, Field, Input, Spinner, Textarea } from "../../components/ui";
 import { isMediaFile, isVideoFile, thumbSrc } from "../../lib/media";
+import { MessageFiles } from "../chat/MessageItem";
 
 type Supervisor = { agent_id: number; project_id: number; provider: string; model: string; effort: string | null; account_id: number | null; instructions: string };
 type Proposal = { id: number; kind: string; project_id: number | null; run_id: number | null; summary: string; status: "open" | "working" | "done" | "declined" | "failed"; result: string; attachment_ids: number[]; attachments: Attachment[] };
@@ -125,7 +126,8 @@ export function SupervisorChat() {
   const [model, setModel] = useState<string | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
 
-  const messages = (conversation.data?.messages ?? []).filter((m) => (m.kind === "text" && m.content.trim()) || m.kind === "error" || m.kind === "summary");
+  // "files": what the supervisor showed with an answer (show_files, #51), e.g. the pictures a decision is about.
+  const messages = (conversation.data?.messages ?? []).filter((m) => (m.kind === "text" && m.content.trim()) || m.kind === "error" || m.kind === "summary" || m.kind === "files");
   const last = messages[messages.length - 1];
   const newestOpenId = pending.data?.pages[0]?.[0]?.id;
   const open = pending.data?.pages.flat().reverse() ?? [];
@@ -133,7 +135,7 @@ export function SupervisorChat() {
 
   useEffect(() => {
     // The answer is there once the newest message is the supervisor's and newer than what we sent after.
-    if (waiting !== null && last && last.id > waiting && last.role === "assistant") setWaiting(null);
+    if (waiting !== null && last && last.id > waiting && last.role === "assistant" && last.kind !== "files") setWaiting(null);
   }, [waiting, last]);
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: "end" });
@@ -173,6 +175,10 @@ export function SupervisorChat() {
           m.kind === "summary" ? (
             <div key={m.id} className="text-center text-sm text-fg-3">
               {t("supervisor.fresh")}
+            </div>
+          ) : m.kind === "files" ? (
+            <div key={m.id} className="mr-8">
+              <MessageFiles files={m.meta.attachments ?? []} />
             </div>
           ) : (
             <div key={m.id} className={m.role === "user" ? "ml-8 self-end rounded-md bg-sunk px-3 py-2 whitespace-pre-wrap" : m.kind === "error" ? "text-you-fg" : "mr-8"}>

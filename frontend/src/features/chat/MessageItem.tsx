@@ -252,7 +252,7 @@ function Note({
   );
 }
 
-function MessageFiles({ files }: { files: { id: number; filename: string; content_type: string }[] }) {
+export function MessageFiles({ files }: { files: { id: number; filename: string; content_type: string }[] }) {
   const [viewing, setViewing] = useState<number | null>(null);
   const images = files.filter(isMediaFile);
   const others = files.filter((f) => !isMediaFile(f));

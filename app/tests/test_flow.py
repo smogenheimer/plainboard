@@ -4,6 +4,7 @@ measured; pull requests watched and merged without any agent's turn."""
 import asyncio
 import gzip
 import json
+import time
 from datetime import timedelta
 
 import pytest
@@ -103,9 +104,10 @@ def test_the_manager_is_asked_to_split_a_ticket_that_keeps_getting_assignments(c
 
 def test_an_assignment_stays_open_while_its_job_runs_and_reports_once(client, project):
     pid = project["id"]
-    make_member(client, pid)
+    member = make_member(client, pid)
+    assert client.patch(f"/api/agents/{member['id']}", json={"effort": "low"}).status_code == 200  # the agent's own: not the assignment's
     manager = manager_of(client, pid)
-    chat(client, manager["id"], delegate("dev", "Fix it", "TOOL start_job " + json.dumps({"command": "make test"})))
+    chat(client, manager["id"], delegate("dev", "Fix it", "TOOL start_job " + json.dumps({"command": "make test"}), effort="high"))
     wait_for(lambda: idle(client, pid) and runner(client).job_specs)
     (assignment,) = assignments(client, pid)
     assert assignment["status"] == "running" and assignment["result"] is None
@@ -123,6 +125,8 @@ def test_an_assignment_stays_open_while_its_job_runs_and_reports_once(client, pr
     assert (turn["trigger"], turn["assignment_id"]) == ("wake", assignment["id"])  # the job's result continues the assignment
     going_on = next(s.prompt for s in runner(client).specs if "Go on with assignment #1" in s.prompt)
     assert "exit code 0 after" in going_on and "So far it took" in going_on and "waiting for 1 job" in going_on
+    # The wake-up was queued for the job's result, not for the assignment: it still works with the assignment's effort.
+    assert next(s.effort for s in runner(client).specs if "Go on with assignment #1" in s.prompt) == "high"
     assert report["agent_id"] == manager["id"] and report["trigger"] == "wake"
     update = runner(client).specs[-1].prompt
     assert 'Assignment #1 "Fix it" (Dev) done after' in update and "of work in 2 turns" in update and "All green" in update
@@ -629,6 +633,121 @@ def test_on_github_a_pull_request_for_the_whole_train_is_checked_and_merged(clie
     wait_for(lambda: idle(client, pid) and "Landed on main in api: feat-a (Dev1); feat-b (Dev2)" in last_update(fake))
     ((repo, merged, options),) = fake.merged
     assert (repo, merged) == ("acme/api", number) and options["methods"][0] == "merge" and options["delete_branches"] == {"feat-a": "sha-feat-a", "feat-b": "sha-feat-b"}
+
+
+def test_a_branch_on_a_train_that_cannot_be_read_can_be_taken_off_the_list(client, project):
+    """Issue #50: the token could not read the train's pull request. The train waited for hours, its branches stayed
+    "being checked", and forget_branch refused them for that reason, so nothing could clear them from the board."""
+    from plainboard.models import utcnow
+
+    pid = project["id"]
+    manager = agents_by_slug(client, pid)["manager"]
+    fake = team_with_branches(client, pid, ["feat-a", "feat-b"], url="https://github.com/acme/api.git", check_command="")
+    land_tick(client)
+    number = fake.train_results[-1].number
+    forget = "TOOL forget_branch " + json.dumps({"repository": "api", "branch": "feat-a"})
+    fake.pull_error = "gh pr failed: GraphQL: Resource not accessible by personal access token"
+    land_tick_at(client, utcnow() + timedelta(minutes=1))
+    chat(client, manager["id"], forget)
+    wait_for(lambda: idle(client, pid) and tool_results(client, manager["id"]))
+    assert "feat-a is being checked right now" in tool_results(client, manager["id"])[-1]  # a short failure is waited out
+
+    # It lasts: the manager hears it once, and from then on a branch can be taken off the train.
+    land_tick_at(client, utcnow() + timedelta(minutes=11))
+    wait_for(lambda: idle(client, pid) and "cannot be read from the git host" in last_update(fake))
+    chat(client, manager["id"], forget)
+    wait_for(lambda: idle(client, pid) and "off the list" in tool_results(client, manager["id"])[-1])
+    assert "Branch feat-a is off the list (it was on a train that does not go on)" in tool_results(client, manager["id"])[-1]
+    assert f"pull request #{number} still contains its commits" in tool_results(client, manager["id"])[-1]
+
+    # It can be read again, open and green. Its head still holds feat-a's commits: PlainBoard must not merge it.
+    fake.pull_error = ""
+    fake.pulls[("acme/api", number)] = fake.pulls[("acme/api", number)].model_copy(update={"checks": [PullRequestCheck(name="ci / test", state="pass")]})
+    land_tick(client)
+    land_tick(client)
+    assert not fake.merged  # feat-b stays on its train until the pull request is merged or closed
+    assert [(b["branch"], b["status"]) for b in client.get(f"/api/projects/{pid}/flow").json()["branches"]] == [("feat-b", "checking")]
+
+    # Someone merged the pull request by hand: the rest of the train has landed.
+    fake.pulls[("acme/api", number)] = fake.pulls[("acme/api", number)].model_copy(update={"state": "merged"})
+    land_tick(client)
+    wait_for(lambda: idle(client, pid) and "Landed on main in api: feat-b (Dev2)" in last_update(fake))
+    assert [(b["branch"], b["status"]) for b in client.get(f"/api/projects/{pid}/flow").json()["branches"]] == [("feat-b", "merged")]
+
+
+def test_a_branch_taken_off_a_train_with_a_check_command_ends_that_train(client, project):
+    """A train checked by a command has no pull request someone could merge or close by hand. Its head still holds
+    the commits of a branch that was taken off it, and the check ending green would have pushed them."""
+    from plainboard.models import utcnow
+
+    pid = project["id"]
+    manager = agents_by_slug(client, pid)["manager"]
+    fake = team_with_branches(client, pid, ["feat-a", "feat-b"])
+    land_tick(client)
+    assert sorted(fake.train_results[-1].merged) == ["feat-a", "feat-b"]
+    fake.reachable = False  # the check cannot be read for long: the manager hears it, the train does not go on
+    land_tick_at(client, utcnow() + timedelta(minutes=11))
+    fake.reachable = True
+    wait_for(lambda: idle(client, pid) and "cannot be read" in last_update(fake))
+    chat(client, manager["id"], "TOOL forget_branch " + json.dumps({"repository": "api", "branch": "feat-a"}))
+    wait_for(lambda: idle(client, pid) and "off the list" in tool_results(client, manager["id"])[-1])
+    assert "Its train was given up" in tool_results(client, manager["id"])[-1]
+
+    # The old check ends green: nothing of it lands. feat-b leaves again, alone.
+    fake.jobs[fake.check_specs[-1].id] = JobState(running=False, exit_code=0, log_path="/jobs/check.log", tail="all passed")
+    land_tick(client)
+    wait_for(lambda: idle(client, pid))
+    assert not fake.land_specs
+    assert sorted(fake.train_results[-1].merged) == ["feat-b"] and len(fake.train_results) == 2
+    finish_check(client, fake)
+    assert [spec.delete_branches for spec in fake.land_specs] == [{"feat-b": "sha-feat-b"}]
+
+
+@pytest.mark.parametrize("github", [True, False])
+def test_a_branch_is_not_taken_off_a_train_while_the_watcher_lands_it(client, project, github):
+    """The watcher had read the train and its branches and was asking the runner for the check's result when the
+    manager took a branch off: the train then landed with the branches read before, the one taken off among them,
+    which stayed closed on the list. Now one waits for the other, and the tool sees what the watcher did."""
+    import asyncio
+
+    from plainboard.models import utcnow
+
+    pid = project["id"]
+    manager = agents_by_slug(client, pid)["manager"]
+    fake = team_with_branches(client, pid, ["feat-a", "feat-b"], **({"url": "https://github.com/acme/api.git", "check_command": ""} if github else {}))
+    land_tick(client)
+    # Not readable for long, so its branches may be taken off; then readable again, and green.
+    if github:
+        fake.pull_error = "gh pr failed: GraphQL: Resource not accessible by personal access token"
+    else:
+        fake.reachable = False
+    land_tick_at(client, utcnow() + timedelta(minutes=11))
+    fake.pull_error, fake.reachable = "", True
+    wait_for(lambda: idle(client, pid) and "cannot be read" in last_update(fake))
+    if github:
+        number = fake.train_results[-1].number
+        fake.pulls[("acme/api", number)] = fake.pulls[("acme/api", number)].model_copy(update={"checks": [PullRequestCheck(name="ci / test", state="pass")]})
+    else:
+        fake.jobs[fake.check_specs[-1].id] = JobState(running=False, exit_code=0, log_path="/jobs/check.log", tail="all passed")
+
+    # The watcher is in the middle of it: it has read the train and waits for the runner's answer.
+    fake.hold_reads = asyncio.Event()
+    watching = client.portal.start_task_soon(client.app_ref.state.landing.tick)
+    assert fake.reading.wait(10)
+    before = len(tool_results(client, manager["id"]))
+    chat(client, manager["id"], "TOOL forget_branch " + json.dumps({"repository": "api", "branch": "feat-a"}))
+    time.sleep(0.5)
+    assert len(tool_results(client, manager["id"])) == before  # the tool waits for the watcher
+    held, fake.hold_reads = fake.hold_reads, None
+    client.portal.call(held.set)
+    watching.result(30)
+    wait_for(lambda: idle(client, pid) and len(tool_results(client, manager["id"])) > before)
+
+    # The train landed whole, and the tool says so instead of closing a branch that is on the base branch.
+    assert "feat-a has landed" in tool_results(client, manager["id"])[-1]
+    landed = fake.merged[-1][2]["delete_branches"] if github else fake.land_specs[-1].delete_branches
+    assert sorted(landed) == ["feat-a", "feat-b"]
+    assert sorted((b["branch"], b["status"]) for b in client.get(f"/api/projects/{pid}/flow").json()["branches"]) == [("feat-a", "merged"), ("feat-b", "merged")]
 
 
 def test_on_github_failed_checks_of_a_single_branch_go_back_with_their_names(client, project):

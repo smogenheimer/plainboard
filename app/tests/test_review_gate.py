@@ -55,6 +55,37 @@ def test_a_green_train_lands_only_after_the_user_approves(client, project):
     assert "Landed on main in api" in last_update(fake)
 
 
+def test_a_branch_taken_off_a_waiting_train_withdraws_its_review_also_an_older_one(client, project):
+    """Older trains have one review request that does not carry the train: the train points at it. Giving the
+    train up left that request open, for a train that no longer exists."""
+    from plainboard.db import sessionmaker
+    from plainboard.models import Decision, Train
+    from plainboard.services import landings
+    from sqlalchemy import select, update
+
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a", "feat-b"])
+    gate(client, pid)
+    task = tie_to_ticket(client, pid)
+    land_tick(client)
+    finish_check(client, fake)
+    review = review_of(client, task["id"])
+    assert review["status"] == "open"
+
+    async def take_off() -> str:
+        async with sessionmaker()() as s:
+            train = (await s.scalars(select(Train).order_by(Train.id.desc()))).first()
+            assert train.review_decision_id == review["id"]
+            await s.execute(update(Decision).where(Decision.id == review["id"]).values(train_id=None))  # as an older train asked
+            train.escalated = True  # it does not go on: its branches may be taken off
+            await s.commit()
+            landing = await landings.find(s, train.repository_id, "feat-a")
+            return await landings.take_off(s, train, landing)
+
+    assert "Its train was given up" in client.portal.call(take_off)
+    assert review_of(client, task["id"])["status"] == "withdrawn"
+
+
 def test_sent_back_the_branches_go_to_their_authors_with_the_note(client, project):
     pid = project["id"]
     fake = team_with_branches(client, pid, ["feat-a"])

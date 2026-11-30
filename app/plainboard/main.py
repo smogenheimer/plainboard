@@ -30,12 +30,15 @@ from .orchestration.limit_pause import LimitPauseWatcher
 from .orchestration.standstill import StandstillWatcher
 from .orchestration.telegram import TelegramWatcher
 from .models import utcnow
+from . import logsafe
 from .security import init_security
 from .services import preview as preview_service
 from .services import version as version_service
 from .services.errors import ServiceError
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
+logsafe.install(LOG_FORMAT)  # httpx logs every request's URL, and Telegram's carries the bot's token
 log = logging.getLogger("plainboard")
 
 @asynccontextmanager

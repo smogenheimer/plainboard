@@ -299,38 +299,41 @@ class LandingWatcher:
         if r is None:
             return
         repo, project = r.repo, r.project
-        if repo.land_first:
-            train = await landing_service.running_train(s, repo.id)
-        else:
-            # Trains of branches don't wait for a look at the base branch: both go on side by side.
-            # Nothing waits for that look either, so it is left to the tick.
-            if not quick and (guard := await landing_service.running_train(s, repo.id, direct=True)):
+        # The train is read, looked at and landed behind the repository's gate: no branch is taken off it in
+        # between (forget_branch), which would land with the members read before.
+        async with self._runs.train_gate(repo.id):
+            if repo.land_first:
+                train = await landing_service.running_train(s, repo.id)
+            else:
+                # Trains of branches don't wait for a look at the base branch: both go on side by side.
+                # Nothing waits for that look either, so it is left to the tick.
+                if not quick and (guard := await landing_service.running_train(s, repo.id, direct=True)):
+                    try:
+                        await self._watch_base(s, r, guard, now)
+                    except RunnerError as exc:
+                        await s.rollback()
+                        log.info("Checks of the base branch of %s not read: %s", repo.name, exc)
+                train = await landing_service.running_train(s, repo.id, direct=False)
+            if train is not None:
                 try:
-                    await self._watch_base(s, r, guard, now)
+                    over = await (self._watch_base(s, r, train, now) if train.direct else self._watch(s, r, train, now))
                 except RunnerError as exc:
-                    await s.rollback()
-                    log.info("Checks of the base branch of %s not read: %s", repo.name, exc)
-            train = await landing_service.running_train(s, repo.id, direct=False)
-        if train is not None:
-            try:
-                over = await (self._watch_base(s, r, train, now) if train.direct else self._watch(s, r, train, now))
-            except RunnerError as exc:
-                # A train whose state cannot be read for long (e.g. a token that may not read checks): it can
-                # only wait, but not silently. The manager hears it once.
-                if not train.direct and not train.escalated and (now - train.created_at).total_seconds() >= landing_service.UNREADABLE_GRACE_SECONDS:
-                    train.escalated = True
-                    await s.commit()
-                    await flow_log.record(s, project.id, "train.unreadable", train_id=train.id, what=truncate(str(exc), 300))
-                    await self._tell_manager(
-                        s, r,
-                        f"The train of {repo.name} cannot be read from the git host ({truncate(str(exc), 200)}), so nothing of {repo.name} lands until it can.{permissions.github_hint(r.credentials)} "
-                        "Most likely the access token may not read checks or pull requests. Tell the user; or set a check command for this repository "
-                        "(update_repository), which needs no checks of the host.",
-                    )
-                raise
-            if not over:
-                await self._again(s, r, train, now)
-                return
+                    # A train whose state cannot be read for long (e.g. a token that may not read checks): it can
+                    # only wait, but not silently. The manager hears it once.
+                    if not train.direct and not train.escalated and (now - train.created_at).total_seconds() >= landing_service.UNREADABLE_GRACE_SECONDS:
+                        train.escalated = True
+                        await s.commit()
+                        await flow_log.record(s, project.id, "train.unreadable", train_id=train.id, what=truncate(str(exc), 300))
+                        await self._tell_manager(
+                            s, r,
+                            f"The train of {repo.name} cannot be read from the git host ({truncate(str(exc), 200)}), so nothing of {repo.name} lands until it can.{permissions.github_hint(r.credentials)} "
+                            "Most likely the access token may not read checks or pull requests. Tell the user; or set a check command for this repository "
+                            "(update_repository), which needs no checks of the host.",
+                        )
+                    raise
+                if not over:
+                    await self._again(s, r, train, now)
+                    return
         if self._runs.paused or project.paused_at is not None or project.limit_paused_at is not None:
             return  # paused (everything, or this project): the train on its way is watched to its end, no new one leaves
         if not self._runs.runners.accepts(project.id):
