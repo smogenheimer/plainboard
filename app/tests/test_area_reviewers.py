@@ -8,6 +8,7 @@ from test_own_accounts import inbox
 from test_flow import assignments, chat, delegate, finish_check, job_tick, land_tick, make_member, manager_of, runner, tool_results
 
 from plainboard.services import reviews as review_service
+from sqlalchemy import select
 
 MIGRATION = "app/plainboard/migrations/versions/fork_0099_x.py"
 
@@ -63,6 +64,20 @@ def test_globs_cover_folders_and_paths():
     assert match("app/plainboard/auth/**", "app/plainboard/auth/login.py") and not match("app/plainboard/auth/**", "app/plainboard/authz.py")
     assert match("app/plainboard/auth", "app/plainboard/auth/x/y.py") and match("*.sql", "drop.sql") and not match("*.sql", "db/drop.sql")
     assert match("**/*.sql", "db/drop.sql") and match("app/*/x.py", "app/a/x.py") and not match("app/*/x.py", "app/a/b/x.py")
+
+
+def test_paths_are_limited_per_glob_so_that_every_reviewer_keeps_its_evidence():
+    import os
+    import subprocess
+    from types import SimpleNamespace
+
+    script = review_service.diff_script("api", "feat-a", "abc1234def", "main", ["a/**", "z/**"])
+    matched = script.splitlines()[-2]  # what reads the matching paths out of $files
+    files = "\n".join([*(f"a/{i}.py" for i in range(150)), "z/one.py"])
+    out = subprocess.run(["sh", "-c", matched], env={**os.environ, "files": files}, capture_output=True, text=True, check=True).stdout.split()
+    assert "z/one.py" in out and len([f for f in out if f.startswith("a/")]) == review_service.CHANGED_LIMIT
+    a, z = SimpleNamespace(reviews=[], reviews_risky=["a/**"]), SimpleNamespace(reviews=[], reviews_risky=["z/**"])
+    assert [(agent, files) for agent, files, _ in review_service.chosen([a, z], out, False)][1] == (z, ["z/one.py"])
 
 
 def test_without_a_risky_path_or_reviewer_nothing_changes(client, project):
@@ -169,6 +184,10 @@ def test_a_reviewer_who_asks_for_it_reviews_the_repair_once_more(client, project
     dev, rev = setup(client, pid)
     hand_over(client, pid, lambda: chat(client, dev["id"], merge()), [MIGRATION])
     verdict(client, pid, rev, approve=False, findings="Missing index.", review_again=True)
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), None)  # the commit with the findings: no second round yet
+    assert "this is the commit its review had findings on" in tool_results(client, dev["id"])[-1]
+    assert len(reviews_of(client, pid, rev)) == 1 and flow_branch(client, pid)["held"] == "review"
+    runner(client).branches["feat-a"] = "fed9876cba"  # the repair's commit
     hand_over(client, pid, lambda: chat(client, dev["id"], merge()), None)  # the repair: no diff job, the same reviewer
     assert len(reviews_of(client, pid, rev)) == 2 and flow_branch(client, pid)["held"] == "review"
     assert "Approved" in verdict(client, pid, rev, approve=True)
@@ -198,3 +217,92 @@ def test_the_owner_lets_it_land_anyway_and_the_open_review_ends(client, project)
     land_tick(client)
     assert [t.members for t in fake.train_specs] == [["feat-a"]]
     assert "let it land without it" in verdict(client, pid, rev, approve=True)
+
+
+def test_on_land_first_a_risky_branch_never_lands_while_its_paths_are_read(client, project):
+    pid = project["id"]
+    dev, rev = setup(client, pid)
+    (repo,) = client.get(f"/api/projects/{pid}/repositories").json()
+    assert client.patch(f"/api/repositories/{repo['id']}", json={"land_first": True}).status_code == 200
+    fake = runner(client)
+
+    def send() -> None:
+        chat(client, dev["id"], merge())
+        wait_for(lambda: fake.job_specs and client.app_ref.state.runs._job_waiters)
+        land_tick(client)  # the watcher looks while the hand-over reads the diff
+        assert fake.train_specs == []
+
+    hand_over(client, pid, send, [MIGRATION])
+    land_tick(client)
+    assert fake.train_specs == [] and flow_branch(client, pid)["held"] == "review"
+    assert "Approved" in verdict(client, pid, rev, approve=True)
+    land_tick(client)
+    assert [t.members for t in fake.train_specs] == [["feat-a"]]
+
+
+def test_findings_are_on_the_commit_the_round_reviewed_not_one_handed_over_meanwhile(client, project):
+    pid = project["id"]
+    dev, rev = setup(client, pid)
+    fake = runner(client)
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), [MIGRATION])  # abc1234def is reviewed
+    fake.branches["feat-a"] = "bbb2222bbb"
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), None)  # handed over while the review waits
+    assert "went to Dev as one repair" in verdict(client, pid, rev, approve=False, findings="The downgrade drops the wrong column.")
+    fake.branches["feat-a"] = "abc1234def"
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), None)  # the reviewed commit again: no repair
+    assert flow_branch(client, pid)["held"] == "review"
+    land_tick(client)
+    assert fake.train_specs == []
+
+
+def test_a_review_whose_assignment_was_never_made_reaches_the_manager(client, project):
+    from datetime import timedelta
+
+    from plainboard.db import sessionmaker
+    from plainboard.models import Landing, utcnow
+
+    pid = project["id"]
+    dev, rev = setup(client, pid)
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), [MIGRATION])
+
+    async def restarted_before_the_assignment(held_at) -> None:  # the state a restart between the hold and the delegation leaves
+        async with sessionmaker()() as s:
+            landing = await s.scalar(select(Landing).where(Landing.branch == "feat-a"))
+            landing.review = {**landing.review, "reviewers": [{k: v for k, v in r.items() if k != "assignment"} for r in landing.review["reviewers"]]}
+            landing.held_at = held_at
+            await s.commit()
+
+    client.portal.call(restarted_before_the_assignment, utcnow())
+    land_tick(client)
+    assert not [t for t in inbox(client, pid) if "never made" in t]  # it may still be on its way
+    client.portal.call(restarted_before_the_assignment, utcnow() - timedelta(hours=1))
+    land_tick(client)
+    land_tick(client)
+    assert len([t for t in inbox(client, pid) if "Rev (its assignment was never made)" in t]) == 1
+
+
+def test_verdicts_that_come_in_together_both_count(client, project):
+    import asyncio
+
+    from plainboard.db import sessionmaker
+    from plainboard.models import Agent, Landing, Project, Repository
+    from plainboard.orchestration import reviews as review_flow
+
+    pid = project["id"]
+    dev, rev = setup(client, pid)
+    other = make_member(client, pid, "Rev2")
+    assert client.patch(f"/api/agents/{other['id']}", json={"reviews_risky": ["**/migrations/**"]}).status_code == 200
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), [MIGRATION])
+    assert len(reviews_of(client, pid, rev)) == 1 and len(reviews_of(client, pid, other)) == 1
+
+    async def together() -> list[str]:  # each reviewer's tool call in its own session, both read before either writes
+        async with sessionmaker()() as a, sessionmaker()() as b:
+            calls = []
+            for s, agent_id in ((a, rev["id"]), (b, other["id"])):
+                landing = await s.scalar(select(Landing).where(Landing.branch == "feat-a"))
+                repo = await s.get(Repository, landing.repository_id)
+                calls.append(review_flow.verdict(s, client.app_ref.state.runs, await s.get(Project, pid), repo, landing, await s.get(Agent, agent_id), True, "", False))
+            return await asyncio.gather(*calls)
+
+    results = client.portal.call(together)
+    assert any("Approved" in r for r in results) and flow_branch(client, pid)["held"] is None

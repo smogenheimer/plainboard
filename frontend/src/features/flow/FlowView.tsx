@@ -76,13 +76,13 @@ function ApprovalWait({ train }: { train: FlowTrain }) {
 }
 
 /** A risky branch that waits for its area review (#29); its project's owner can let it land without it. */
-function ReviewWait({ landingId }: { landingId: number }) {
+function ReviewWait({ landingId, className = "px-2.5 pb-2" }: { landingId: number; className?: string }) {
   const { t } = useTranslation();
   const { project, isOwner } = useShell();
   const land = useLandWithoutReview(project.id);
   if (!isOwner) return null;
   return (
-    <div className="px-2.5 pb-2" data-part="flow-review">
+    <div className={className} data-part="flow-review">
       <Button size="sm" onClick={() => land.mutate(landingId)} disabled={land.isPending}>
         {t("flow.landAnyway")}
       </Button>
@@ -239,13 +239,19 @@ export function FlowView() {
                       {!!train.approval_waits?.length && <ApprovalWait train={train} />}
                       {train.repaired_group && <p className="mt-1 text-fg-3">{t("flow.repairedGroup")}</p>}
                       <div className="mt-2 space-y-1.5">
-                        {train.branches.map((name) => (
-                          <div key={name} className="flex min-w-0 items-center gap-2">
-                            <Who agent={agentById(m.branchByName(repo.id, name)?.agent_id)} className="shrink-0" />
-                            <Branch name={name} className="flex-1" />
-                            <Held branch={m.branchByName(repo.id, name)} />
-                          </div>
-                        ))}
+                        {train.branches.map((name) => {
+                          const branch = m.branchByName(repo.id, name);
+                          return (
+                            <div key={name}>
+                              <div className="flex min-w-0 items-center gap-2">
+                                <Who agent={agentById(branch?.agent_id)} className="shrink-0" />
+                                <Branch name={name} className="flex-1" />
+                                <Held branch={branch} />
+                              </div>
+                              {branch?.held === "review" && <ReviewWait landingId={branch.id} className="pt-1" />}
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   ))}

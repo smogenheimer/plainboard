@@ -302,6 +302,14 @@ def test_files_move_through_one_time_signed_addresses(client, project, monkeypat
     got = client.get(download)
     assert got.status_code == 200 and got.content == b"v2"
     assert client.get(download.replace(f"/download/{second}/", f"/download/{first}/")).status_code == 403
+    # A file gone from the disk: the download fails, and the audit says so.
+    async def lose(session):
+        from plainboard.services import board as board_service
+
+        board_service.storage_path(await session.get(Attachment, second)).unlink()
+
+    db(lose)
+    assert client.get(download).status_code == 404
     # A revoked token's addresses stop working with it.
     upload = address("late.png")
     sign_in(client, "admin", ADMIN_PASSWORD)
@@ -312,9 +320,10 @@ def test_files_move_through_one_time_signed_addresses(client, project, monkeypat
 
     async def stored(session):
         rows = list(await session.scalars(select(Attachment).where(Attachment.task_id == ticket["id"]).order_by(Attachment.id)))
-        calls = [c.tool for c in await session.scalars(select(McpCall).where(McpCall.tool.in_(("upload_file", "download_file"))))]
-        return [(a.filename, a.replaces_id) for a in rows], calls
+        calls = list(await session.scalars(select(McpCall).where(McpCall.tool.in_(("upload_file", "download_file"))).order_by(McpCall.id)))
+        return [(a.filename, a.replaces_id) for a in rows], [(c.tool, c.ok, c.error) for c in calls]
 
     rows, calls = db(stored)
     assert rows == [("shot.png", None), ("shot.png", first)]
-    assert calls.count("upload_file") >= 3 and "download_file" in calls
+    assert [c[0] for c in calls].count("upload_file") >= 3
+    assert [c for c in calls if c[0] == "download_file"] == [("download_file", True, ""), ("download_file", False, "File missing on disk")]

@@ -93,6 +93,23 @@ def test_a_checked_train_waits_for_approval_on_its_head_commit_then_lands(client
     assert number not in fake.closed
 
 
+def test_approvals_of_a_commit_pushed_to_the_pull_request_later_do_not_land_the_checked_one(client, project):
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a"], url=GITHUB)
+    with_token(client, pid)
+    assert require(client, pid, ["octocat"]).status_code == 200
+    land_tick(client)
+    number = fake.train_results[-1].number
+    finish_check(client, fake)
+    key = ("acme/api", number)
+    fake.pulls[key] = fake.pulls[key].model_copy(update={"head_sha": "pushed-later"})  # GitHub's "Update branch", say
+    review(fake, number, "octocat", "APPROVED")  # of the commit pushed later
+    land_tick(client)
+    assert fake.land_specs == [] and number in fake.closed
+    land_tick(client)
+    assert len(fake.train_specs) == 2 and fake.train_specs[-1].members == ["feat-a"]  # assembled and checked again
+
+
 def test_without_approvers_nothing_changes(client, project):
     pid = project["id"]
     fake = team_with_branches(client, pid, ["feat-a"], url=GITHUB)
@@ -170,3 +187,27 @@ def test_with_the_review_gate_the_approvers_come_first_then_the_user(client, pro
     land_tick(client)
     wait_for(lambda: idle(client, pid_of(client)))
     assert len(fake.land_specs) == 1
+
+
+def test_a_ticket_whose_branch_a_repair_branch_carries_shows_that_trains_approval_wait(client, project):
+    from plainboard.models import Landing, LandingStatus, Train
+    from test_mcp_server import db
+
+    pid = project["id"]
+    assert client.post(f"/api/projects/{pid}/repositories", json={"url": GITHUB}).status_code == 201
+    repo_id = repo_of(client, pid)["id"]
+    task = client.post(f"/api/projects/{pid}/tasks", json={"title": "Carried"}).json()
+
+    async def carry(s):
+        train = Train(project_id=pid, repository_id=repo_id, mode="github", approval_waits=["octocat"])
+        s.add(train)
+        await s.flush()
+        carrier = Landing(project_id=pid, repository_id=repo_id, branch="repair", status=LandingStatus.TRAIN, train_id=train.id)
+        s.add(carrier)
+        await s.flush()
+        s.add(Landing(project_id=pid, repository_id=repo_id, branch="ticket", task_id=task["id"], status=LandingStatus.CLOSED, carried_by=carrier.id))
+        await s.commit()
+
+    db(carry)
+    (row,) = [t for t in client.get(f"/api/projects/{pid}/tasks").json() if t["id"] == task["id"]]
+    assert row["landing"] == "approval"

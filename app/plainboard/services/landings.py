@@ -161,11 +161,12 @@ async def held_long(session: AsyncSession, now: datetime, project_id: int | None
 
 async def hand_over(
     session: AsyncSession, repo: Repository, branch: str, head_sha: str, *, agent_id: int, task_id: int | None, fresh_start: bool, assignment_id: int | None = None,
-    releases: bool = False,
+    releases: bool = False, review: dict | None = None,
 ) -> Landing:
     """Put a branch on the list for the next train. ``fresh_start`` (the manager hands it over, or
     it comes with new commits after it had landed) forgets its failed rounds. ``releases``: a hold
-    ends with this hand-over (see ``held``); on a train with another commit, it lands with the next one."""
+    ends with this hand-over (see ``held``); on a train with another commit, it lands with the next one.
+    ``review``: the round of its area review (#29, reviews.opened) holds it in the same step, so it is never ready without it."""
     landing = await find(session, repo.id, branch)
     # A held branch on a train keeps the commit that train checks (head_sha): released with another one, it
     # must not land with that train.
@@ -192,6 +193,10 @@ async def hand_over(
     # together with the branches it failed with.
     if landing.status not in (LandingStatus.TRAIN, LandingStatus.BACK):
         landing.status, landing.train_id, landing.group_no = LandingStatus.WAITING, None, None
+    if review is not None:
+        from .reviews import hold as hold_for_review  # it imports this module
+
+        hold_for_review(landing, review, utcnow())
     await session.commit()
     return landing
 

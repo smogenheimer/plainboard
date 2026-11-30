@@ -73,6 +73,7 @@ async def create_tasks(session: AsyncSession, project_id: int, items: list[TaskC
     if project is None:
         raise NotFound("Project not found")
     tasks = []
+    done_in: dict[int, Task] = {}  # epic id → its last ticket created done
     for data in items:
         if data.preferred_agent_id is not None:
             await check_preferred(session, project_id, data.preferred_agent_id)
@@ -102,9 +103,11 @@ async def create_tasks(session: AsyncSession, project_id: int, items: list[TaskC
         session.add(task)
         session.add(TaskTransition(project_id=project_id, task_number=task.number, from_status=None, status=task.status))
         await session.flush()  # the next ticket's position counts this one
-        if task.status == TaskStatus.DONE:
-            await epic_service.ticket_done(session, task)
+        if task.status == TaskStatus.DONE and task.epic_id:
+            done_in[task.epic_id] = task
         tasks.append(task)
+    for task in done_in.values():  # once per epic, with the whole batch there: a later open ticket counts
+        await epic_service.ticket_done(session, task)
     await session.commit()
     for task in tasks:
         await publish_task(session, task)
@@ -723,7 +726,15 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
         landing[task_id] = max(landing.get(task_id, "waiting"), phase, key=LANDING_ORDER.index)
     if landing:  # passed its checks, waits for required approvers on GitHub (#28)
         on_trains = select(Landing.task_id, Train.approval_waits).join(Train, Train.id == Landing.train_id)
-        for task_id, waits in (await session.execute(on_trains.where(Landing.task_id.in_(list(landing)), Landing.status == LandingStatus.TRAIN, Train.status == TrainStatus.CHECKING))).all():
+        waiting = on_trains.where(Landing.task_id.in_(list(landing)), Landing.status == LandingStatus.TRAIN, Train.status == TrainStatus.CHECKING)
+        carrier = aliased(Landing)  # a branch a repair branch carries waits with that one's train
+        by_carrier = (
+            select(Landing.task_id, Train.approval_waits)
+            .join(carrier, carrier.id == Landing.carried_by)
+            .join(Train, Train.id == carrier.train_id)
+            .where(Landing.task_id.in_(list(landing)), Landing.status == LandingStatus.CLOSED, carrier.status == LandingStatus.TRAIN, Train.status == TrainStatus.CHECKING)
+        )
+        for task_id, waits in (*(await session.execute(waiting)).all(), *(await session.execute(by_carrier)).all()):
             if waits and landing.get(task_id) == "checking":
                 landing[task_id] = "approval"
     actions = await open_actions(session, ids)
@@ -863,14 +874,11 @@ async def add_comment(
 
 async def may_edit_comment(session: AsyncSession, user: User, task: Task, comment: Comment) -> bool:
     """Who may edit a comment (#35): the person who wrote it, and an owner of the project (or an admin) any,
-    also those of agents and the system. A comment from before authors were stored is the person's of its name."""
+    also those of agents and the system. One without a stored author (imported, its author deleted) only an owner:
+    a name names no one (migration fork_0020 gave the ones from before authors were stored theirs)."""
     if await user_service.role_in(session, user, task.project_id) == ProjectRole.OWNER:
         return True
-    if comment.author_kind != "user":
-        return False
-    if comment.author_user_id is not None:
-        return comment.author_user_id == user.id
-    return bool(comment.author_name) and comment.author_name == user.name
+    return comment.author_kind == "user" and comment.author_user_id is not None and comment.author_user_id == user.id
 
 
 async def edit_comment(session: AsyncSession, task: Task, comment_id: int, body: str, *, by: User) -> Comment:

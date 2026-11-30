@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime, timedelta
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,25 +16,32 @@ from . import prompts
 from .run_manager import RunManager
 
 FINDINGS_CHARS = 6000  # of one reviewer's findings, in the repair
+UNDELEGATED_SECONDS = 600  # held for its review this long with a reviewer's assignment never made: the manager hears it
+_locks: dict[int, asyncio.Lock] = {}  # per branch (Landing.id), see _lock
 
 
-async def start(
-    s: AsyncSession, runs: RunManager, project: Project, repo: Repository, landing: Landing, picked: list[tuple[Agent, list[str], str]], round_no: int = 1
-) -> list[str]:
-    """Hold the branch and give each reviewer one assignment with the diff and the ticket. Returns their names."""
+def _lock(landing_id: int) -> asyncio.Lock:
+    """One change of a branch's review at a time: verdicts that come in together each read what the other wrote."""
+    return _locks.setdefault(landing_id, asyncio.Lock())
+
+
+async def start(s: AsyncSession, runs: RunManager, project: Project, repo: Repository, landing: Landing, picked: list[tuple[Agent, list[str], str]]) -> list[str]:
+    """Give each reviewer of the round the branch is held for (landings.hand_over, reviews.opened) one assignment with the diff
+    and the ticket. Returns their names."""
     author = await s.get(Agent, landing.agent_id) if landing.agent_id else None
     ticket = await s.get(Task, landing.task_id) if landing.task_id else None
-    why = "paths" if any(w == "paths" for _, _, w in picked) else "flag"
-    review = {"state": review_service.WAITING, "why": why, "round": round_no, "reviewers": [{"id": a.id, "name": a.name, "files": files, "verdict": ""} for a, files, _ in picked]}
-    review_service.hold(landing, review, utcnow())
-    await s.commit()
+    review = dict(landing.review or {})
+    round_no, why = int(review.get("round", 1)), review.get("why", "")
     base = repo.default_branch or "HEAD"
-    for entry, (agent, files, reason) in zip(review["reviewers"], picked, strict=True):
+    for agent, files, reason in picked:
         instructions = prompts.area_review_instructions(repo.name, landing.branch, base, author.name if author else "its author", reason, files, round_no)
         assignment = await runs.delegate(s, None, agent, truncate(f"Review {landing.branch} before it lands", 300), instructions, ticket, source="PlainBoard")
-        entry["assignment"] = assignment.id
-    landing.review = {**review, "reviewers": [dict(r) for r in review["reviewers"]]}
-    await s.commit()
+        async with _lock(landing.id):  # each as it is made: one never made (a restart in between) the manager hears of (missed)
+            await s.refresh(landing)
+            current = dict(landing.review or {})
+            current["reviewers"] = [{**r, "assignment": assignment.id} if r.get("id") == agent.id else dict(r) for r in current.get("reviewers", [])]
+            landing.review = current
+            await s.commit()
     await flow_log.record(
         s, project.id, "landing.review_waits", landing_id=landing.id, task_id=landing.task_id, branch=landing.branch, why=why, round=round_no,
         reviewers=[a.id for a, _, _ in picked], files=sorted({f for _, files, _ in picked for f in files}),
@@ -44,6 +54,14 @@ async def verdict(
 ) -> str:
     """One reviewer's verdict. When the last one is in: all approved, the branch lands; else all findings go to the
     author as one repair, after which it lands without another round unless a reviewer asked for one."""
+    async with _lock(landing.id):
+        await s.refresh(landing)  # read behind the lock: another verdict may have come in since the tool read it
+        return await _verdict(s, runs, project, repo, landing, reviewer, approve, findings, again)
+
+
+async def _verdict(
+    s: AsyncSession, runs: RunManager, project: Project, repo: Repository, landing: Landing, reviewer: Agent, approve: bool, findings: str, again: bool
+) -> str:
     review = dict(landing.review or {})
     mine = next((r for r in review_service.pending(review) if r.get("id") == reviewer.id), None) if landing.hold == review_service.REVIEW else None
     if mine is None:
@@ -72,7 +90,8 @@ async def verdict(
         return f"Approved: {landing.branch} lands with the next train. Finish and report."
     # It stays held until a repaired commit is handed over (landings.hand_over): the reviewed one must not land.
     author = await s.get(Agent, landing.agent_id) if landing.agent_id else None
-    landing.review = {**review, "state": review_service.FINDINGS, "head": landing.head_sha or ""}
+    # The commit the round reviewed (reviews.opened), not one handed over while it waited: only another one is its repair.
+    landing.review = {**review, "state": review_service.FINDINGS, "head": review.get("head") or landing.head_sha or ""}
     landing.hold_reason = truncate(f"waits for the repair by {author.name if author else 'its author'}", 300)
     await s.commit()
     asked = any(r.get("again") for r in objections)
@@ -91,10 +110,12 @@ async def verdict(
     return f"Your findings on {landing.branch} went to {author.name} as one repair." + (" You review it again afterwards." if asked else " It lands after that without another review.") + " Finish and report."
 
 
-async def missed(s: AsyncSession, runs: RunManager) -> None:
-    """A reviewer's assignment that ended without a verdict: the manager hears it once per round."""
+async def missed(s: AsyncSession, runs: RunManager, now: datetime | None = None) -> None:
+    """A reviewer's assignment that ended without a verdict, or was never made (a restart while the review started):
+    the manager hears it once per round."""
     from .landing import label, tell_manager
 
+    now = now or utcnow()
     for landing in await s.scalars(select(Landing).where(Landing.hold == review_service.REVIEW, Landing.status.in_((LandingStatus.WAITING, LandingStatus.BACK)))):
         review = dict(landing.review or {})
         if review.get("told"):
@@ -104,7 +125,9 @@ async def missed(s: AsyncSession, runs: RunManager) -> None:
             continue
         ids = [r["assignment"] for r in review_service.pending(review) if r.get("assignment")]
         ended = list(await s.scalars(select(Assignment).where(Assignment.id.in_(ids), Assignment.status.not_in((AssignmentStatus.QUEUED, AssignmentStatus.RUNNING))))) if ids else []
-        if not ended:
+        late = bool(landing.held_at and landing.held_at <= now - timedelta(seconds=UNDELEGATED_SECONDS))
+        never = [r.get("name", "?") for r in review_service.pending(review) if not r.get("assignment")] if late else []
+        if not ended and not never:
             continue
         landing.review = {**review, "told": True}
         await s.commit()
@@ -112,11 +135,11 @@ async def missed(s: AsyncSession, runs: RunManager) -> None:
         if project is None:
             continue
         names = {a.id: a.name for a in await s.scalars(select(Agent).where(Agent.id.in_([e.agent_id for e in ended])))}
-        who = ", ".join(f"{names.get(e.agent_id, '?')} (assignment #{e.id}, {e.status})" for e in ended)
-        await flow_log.record(s, project.id, "landing.review_missed", landing_id=landing.id, branch=landing.branch, assignments=[e.id for e in ended])
+        who = ", ".join([*(f"{names.get(e.agent_id, '?')} (assignment #{e.id}, {e.status})" for e in ended), *(f"{n} (its assignment was never made)" for n in never)])
+        await flow_log.record(s, project.id, "landing.review_missed", landing_id=landing.id, branch=landing.branch, assignments=[e.id for e in ended], never=never)
         await tell_manager(
             s, runs, project,
-            f"{await label(s, landing)} waits for its area review, but the review of {who} ended without a verdict (review_verdict). "
+            f"{await label(s, landing)} waits for its area review, but {who} gave no verdict (review_verdict). "
             "Delegate the review to them again (they give it with review_verdict), or the project's owner lets it land anyway in Flow.",
         )  # fmt: skip
 

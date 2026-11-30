@@ -46,6 +46,8 @@ def test_an_author_and_an_owner_edit_a_comment_others_do_not(client, project):
 
 
 def test_an_owner_edits_system_comments_and_an_author_only_their_own(client, project):
+    import importlib
+
     from sqlalchemy import select
 
     from plainboard.db import sessionmaker
@@ -67,7 +69,14 @@ def test_an_owner_edits_system_comments_and_an_author_only_their_own(client, pro
             await session.commit()
             assert await board.may_edit_comment(session, admin, task, system)
             assert not await board.may_edit_comment(session, member, task, system)
-            assert await board.may_edit_comment(session, member, task, legacy)  # from before authors were stored: by name
+            # No stored author (imported, its author deleted): a name names no one, only an owner edits it.
+            assert not await board.may_edit_comment(session, member, task, legacy)
+            # One from before authors were stored got its author from the migration: the one member of its name.
+            migration = importlib.import_module("plainboard.migrations.versions.fork_0020_comment_authors")
+            await session.execute(migration.BACKFILL)
+            await session.commit()
+            await session.refresh(legacy)
+            assert legacy.author_user_id == member.id and await board.may_edit_comment(session, member, task, legacy)
             edited = await board.edit_comment(session, task, system.id, "changed", by=admin)
             assert edited.body == "changed" and edited.edited_at is not None and edited.edited_by == "Admin"
 

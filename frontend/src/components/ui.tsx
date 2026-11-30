@@ -207,6 +207,8 @@ export function Select({
       const room = window.innerWidth - 2 * LIST_GUTTER;
       const minWidth = Math.min(Math.max(rect.width, LIST_MIN_WIDTH), room);
       const maxWidth = Math.max(Math.min(LIST_MAX_WIDTH, room), minWidth);
+      // Measured under these bounds, not the previous ones (the screen may have grown or shrunk since).
+      Object.assign(list.style, { width: "max-content", minWidth: `${minWidth}px`, maxWidth: `${maxWidth}px` });
       const width = Math.min(Math.max(list.offsetWidth, minWidth), maxWidth);
       setPosition({
         left: Math.max(LIST_GUTTER, Math.min(rect.left, window.innerWidth - width - LIST_GUTTER)),

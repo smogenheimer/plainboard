@@ -48,6 +48,10 @@ async def upload(task_id: int, signed: str, request: Request, session: Session) 
     except ServiceError as exc:
         error = str(exc)
         raise
+    except Exception as exc:  # e.g. the client went away mid-upload, or the database failed
+        error = type(exc).__name__
+        await session.rollback()  # the audit below writes with this session
+        raise
     finally:
         await token_service.audit(session, user_id, token_id, "upload_file", project_id, error)
     return PlainTextResponse(f"Attached {attachment.id} {attachment.filename} ({attachment.size} bytes) to #{task.number}.\n", status_code=201)
@@ -57,11 +61,14 @@ async def upload(task_id: int, signed: str, request: Request, session: Session) 
 async def download(attachment_id: int, signed: str, session: Session) -> FileResponse:
     link = await file_links.redeem(session, signed, file_links.DOWNLOAD, "a", attachment_id, "GET", "/api/attachments/{attachment_id}", "attachment_id")
     attachment = await board_service.get_attachment(session, attachment_id)
-    await token_service.audit(session, link.user.id, link.principal.token_id or 0, "download_file", attachment.project_id)
     path = board_service.storage_path(attachment)
+    failure: ServiceError | None = None
     if attachment.purged_at is not None:
-        raise ServiceError(board_service.purged_text(attachment), 410)
-    if not path.exists():
-        raise NotFound("File missing on disk")
+        failure = ServiceError(board_service.purged_text(attachment), 410)
+    elif not path.exists():
+        failure = NotFound("File missing on disk")
+    await token_service.audit(session, link.user.id, link.principal.token_id or 0, "download_file", attachment.project_id, str(failure) if failure else "")
+    if failure:
+        raise failure
     headers = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; sandbox"}
     return FileResponse(path, media_type=attachment.content_type, filename=attachment.filename, content_disposition_type="attachment", headers=headers)

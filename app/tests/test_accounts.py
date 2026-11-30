@@ -987,3 +987,15 @@ def test_update_usage_limits_reports_a_failed_or_frozen_reading(client, monkeypa
     assert client.post("/api/limits/refresh").status_code == 502
     assert time.monotonic() - started < 0.9
     wait_for(lambda: runs._limits_task.done())
+    # The reading went on and succeeded: within the minute it is the answer, not the timeout.
+    fake.limits_hang, calls = 0.0, len(fake.limit_calls)
+    assert client.post("/api/limits/refresh").status_code == 200 and len(fake.limit_calls) == calls
+
+    # A reading without a timeout (the limit pause's) hides a failure: the button does not take it for its own.
+    runs._limits_read, fake.limits_fail = 0.0, True
+
+    async def unseen():
+        await runs.read_limits_now()
+
+    client.portal.call(unseen)
+    assert client.post("/api/limits/refresh").status_code == 502

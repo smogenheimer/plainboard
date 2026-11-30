@@ -46,6 +46,24 @@ def test_a_ticket_sits_in_a_column_of_its_status_and_leaves_it_with_a_status_cha
     assert [c["name"] for c in client.get(f"/api/projects/{pid}/columns").json()] == ["Someday", "Testing"]
 
 
+def test_a_name_two_requests_take_at_once_is_refused_by_the_database(client, project, monkeypatch):
+    """The service's check reads before it writes: two requests at once both pass it, the unique index stops the second."""
+    from plainboard.services import columns
+
+    pid = project["id"]
+    other = column(client, pid, "todo", "Other")
+    column(client, pid, "todo", "Testing")
+
+    async def free(*_args, **_kwargs):  # what the second request saw before the first committed
+        return None
+
+    monkeypatch.setattr(columns, "_check_free", free)
+    taken = client.post(f"/api/projects/{pid}/columns", json={"status": "in_progress", "name": "testing"})
+    assert taken.status_code == 409 and "already" in taken.text
+    assert client.patch(f"/api/projects/{pid}/columns/{other['id']}", json={"name": "TESTING"}).status_code == 409
+    assert [c["name"] for c in client.get(f"/api/projects/{pid}/columns").json()] == ["Other", "Testing"]
+
+
 def test_owners_change_columns_and_members_move_tickets_into_them(client, project):
     pid = project["id"]
     testing = column(client, pid, "todo", "Ready")
@@ -115,3 +133,18 @@ def test_agents_see_and_set_a_tickets_column_by_name(client, project):
     wait_for(lambda: idle(client, pid))
     messages = client.get(f"/api/agents/{manager['id']}/conversation").json()["messages"]
     assert any("#1 [in_progress/Testing]" in (m["content"] or "") for m in messages)
+
+
+def test_the_migration_numbers_names_that_are_there_twice():
+    import importlib
+
+    from sqlalchemy import create_engine, text
+
+    migration = importlib.import_module("plainboard.migrations.versions.fork_0021_unique_column_names")
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE board_columns (id INTEGER PRIMARY KEY, project_id INTEGER, name VARCHAR(60))"))
+        rows = [(1, 1, "Testing"), (2, 1, "testing"), (3, 1, "Testing 2"), (4, 2, "Testing"), (5, 1, "TESTING")]
+        conn.execute(text("INSERT INTO board_columns VALUES (:id, :p, :name)"), [{"id": i, "p": p, "name": n} for i, p, n in rows])
+        migration.number_duplicates(conn)
+        assert conn.execute(text("SELECT name FROM board_columns ORDER BY id")).scalars().all() == ["Testing", "testing 3", "Testing 2", "Testing", "TESTING 4"]

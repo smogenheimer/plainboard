@@ -246,10 +246,11 @@ async def ticket_done(session: AsyncSession, task: Task) -> None:
     (in the same transaction, with its next turn; nobody is woken). The manager moves the epic; nothing does by itself."""
     if not task.epic_id:
         return
-    epic = await session.get(Epic, task.epic_id)
+    await session.flush()
+    # Locked until the commit (PostgreSQL; SQLite has one writer anyway): two tickets done at once count each other.
+    epic = await session.get(Epic, task.epic_id, with_for_update=True)
     if epic is None or epic.status == TaskStatus.DONE or epic.archived_at:
         return
-    await session.flush()
     done, total = (await progress(session, task.project_id)).get(epic.id, (0, 0))
     if total == 0 or done < total:
         return

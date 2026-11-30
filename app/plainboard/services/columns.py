@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..events import bus
@@ -68,12 +69,20 @@ async def publish(session: AsyncSession, project_id: int) -> None:
     bus.publish(project_id, "columns.updated", {"columns": columns})
 
 
-async def _changed(session: AsyncSession, project_id: int, commit: bool) -> None:
+async def _changed(session: AsyncSession, project_id: int, commit: bool, name: str = "") -> None:
+    """``name``: the column's new name, which another request may have just taken (uq_board_columns_project_name)."""
+    try:
+        if commit:
+            await session.commit()
+        else:
+            await session.flush()
+    except IntegrityError:
+        if not name:
+            raise
+        await session.rollback()
+        raise ServiceError(f'There is a column "{name}" already', 409) from None
     if commit:
-        await session.commit()
         await publish(session, project_id)
-    else:
-        await session.flush()
 
 
 async def create(session: AsyncSession, project_id: int, status: str, name: str, *, commit: bool = True) -> BoardColumn:
@@ -82,7 +91,7 @@ async def create(session: AsyncSession, project_id: int, status: str, name: str,
     last = await session.scalar(select(func.max(BoardColumn.position)).where(BoardColumn.project_id == project_id, BoardColumn.status == status))
     column = BoardColumn(project_id=project_id, status=status, name=name, position=(last or 0) + 1)
     session.add(column)
-    await _changed(session, project_id, commit)
+    await _changed(session, project_id, commit, name)
     return column
 
 
@@ -90,7 +99,8 @@ async def rename(session: AsyncSession, column: BoardColumn, name: str, *, commi
     name = _clean(name)
     await _check_free(session, column.project_id, name, except_id=column.id)
     column.name = name
-    await _changed(session, column.project_id, commit)
+    project_id = column.project_id  # a rollback expires the column
+    await _changed(session, project_id, commit, name)
     return column
 
 

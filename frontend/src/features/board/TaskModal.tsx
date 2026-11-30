@@ -3,7 +3,7 @@ import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, CircleDashed, 
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { api, errorMessage } from "../../api/client";
-import { qk, useEpics, useMe, useTask } from "../../api/queries";
+import { qk, useMe, useTask } from "../../api/queries";
 import type { Assignment, Attachment, Comment, Priority, TaskDetail, TaskStatus } from "../../api/types";
 import { AttachmentGrid } from "../../components/AttachmentGrid";
 import { Lightbox } from "../../components/Lightbox";
@@ -23,7 +23,7 @@ import { Decisions, isMedia, reviewAttachmentIds } from "./Decisions";
 import { FlowTicket } from "../flow/Integrations";
 import { Label } from "./TaskCard";
 import { PreferredMemberSelect } from "./PreferredMember";
-import { EpicSelect } from "./Epics";
+import { EpicSelect, useEpicsWith } from "./Epics";
 import { languageName } from "../projects/CustomerLanguages";
 
 const PRIORITIES: Priority[] = ["low", "medium", "high", "urgent"];
@@ -33,7 +33,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
   const { project, canWrite, agentById } = useShell();
   const qc = useQueryClient();
   const task = useTask(taskId);
-  const epics = useEpics(project.id);
+  const epics = useEpicsWith(task.data?.epic_id);
   const [error, setError] = useState<unknown>(null);
   const [viewing, setViewing] = useState<number | null>(null);
 
@@ -229,7 +229,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
             {canWrite ? (
               <EpicSelect value={data.epic_id} onChange={(id) => patch({ epic_id: id })} />
             ) : (
-              <div className="break-words">{(data.epic_id && epics.data?.find((e) => e.id === data.epic_id)?.title) || t("epics.none")}</div>
+              <div className="break-words">{(data.epic_id && epics.find((e) => e.id === data.epic_id)?.title) || t("epics.none")}</div>
             )}
           </SideField>
           <SideField label={t("ticket.preferred")}>
@@ -680,13 +680,21 @@ function mergeComments(a: Comment[], b: Comment[]) {
 }
 
 // Editing a comment in place: Save, Cancel or Escape (which leaves the ticket open).
-function CommentEditor({ taskId, comment, onSaved, onCancel }: { taskId: number; comment: Comment; onSaved: (c: Comment) => void; onCancel: () => void }) {
+function CommentEditor({ taskId, comment, onSaved, onCancel }: { taskId: number; comment: Comment; onSaved: (c: Comment, close: boolean) => void; onCancel: () => void }) {
   const { t } = useTranslation();
   const [text, setText] = useState(comment.body);
   const [saving, setSaving] = useState(false);
   const busy = useRef(false); // set at once: a second Ctrl+Enter before the next render sends nothing
   const [error, setError] = useState<string | null>(null);
   const field = useRef<HTMLTextAreaElement>(null);
+  // False once this editor is closed: a save that answers later must not close an editor opened since.
+  const open = useRef(true);
+  useEffect(() => {
+    open.current = true;
+    return () => {
+      open.current = false;
+    };
+  }, []);
 
   // The modal closes on Escape at the window: catch it before, while the editor is open.
   useEffect(() => {
@@ -706,7 +714,8 @@ function CommentEditor({ taskId, comment, onSaved, onCancel }: { taskId: number;
     setSaving(true);
     setError(null);
     try {
-      onSaved(await api.patch<Comment>(`/tasks/${taskId}/comments/${comment.id}`, { body: text }));
+      const saved = await api.patch<Comment>(`/tasks/${taskId}/comments/${comment.id}`, { body: text });
+      onSaved(saved, open.current);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -721,6 +730,8 @@ function CommentEditor({ taskId, comment, onSaved, onCancel }: { taskId: number;
         ref={field}
         autoFocus
         rows={3}
+        aria-label={t("ticket.editComment")}
+        readOnly={saving}
         value={text}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
@@ -789,11 +800,11 @@ function Comments({ taskId, comments, total, canWrite }: { taskId: number; comme
     canWrite &&
     (isOwner || (c.author_kind === "user" && !!me && (c.author_user_id != null ? c.author_user_id === me.id : !!c.author_name && c.author_name === me.name)));
 
-  const saved = (c: Comment) => {
+  const saved = (c: Comment, close: boolean) => {
     setSeen((prev) => mergeComments(prev, [c]));
     // The ticket's newest comments win over seen ones in shown: they carry the saved text too until the refetch.
     qc.setQueryData<TaskDetail>(qk.task(taskId), (old) => (old ? { ...old, comments: old.comments.map((o) => (o.id === c.id ? c : o)) } : old));
-    setEditing((open) => (open === c.id ? null : open)); // another comment's editor opened meanwhile stays open
+    if (close) setEditing(null); // not when its editor was closed meanwhile: one opened since stays open
     qc.invalidateQueries({ queryKey: qk.task(taskId) });
   };
 

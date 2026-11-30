@@ -35,7 +35,8 @@ export function EpicsView() {
   const [shown, setShown] = useState<Shown>("active");
   const active = useEpics(project.id);
   const archived = useArchivedEpics(project.id, shown === "archived");
-  const epics = (shown === "active" ? active : archived).data;
+  const query = shown === "active" ? active : archived;
+  const epics = query.data;
   const [open, setOpen] = useState<number[]>([]);
   const [editing, setEditing] = useState<Editing>(null);
   const [error, setError] = useState<unknown>(null);
@@ -94,7 +95,16 @@ export function EpicsView() {
       <ErrorText error={error} />
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
         {!epics ? (
-          <div className="p-6"><Spinner /></div>
+          query.isError ? (
+            <div className="space-y-2 p-6">
+              <ErrorText error={query.error} />
+              <Button size="sm" loading={query.isFetching} onClick={() => void query.refetch()}>
+                {t("common.retry")}
+              </Button>
+            </div>
+          ) : (
+            <div className="p-6"><Spinner /></div>
+          )
         ) : epics.length === 0 ? (
           <EmptyState icon={<Flag className="size-10" />} title={t(shown === "active" ? "epics.empty" : "epics.emptyArchived")}>
             {t(shown === "active" ? "epics.hint" : "epics.hintArchived")}

@@ -2,7 +2,7 @@ import clsx from "clsx";
 import { Flag } from "lucide-react";
 import { createContext } from "react";
 import { useTranslation } from "react-i18next";
-import { useEpics } from "../../api/queries";
+import { useArchivedEpics, useEpics } from "../../api/queries";
 import type { Epic } from "../../api/types";
 import { Select } from "../../components/ui";
 import { useShell } from "../layout/shell-context";
@@ -10,11 +10,19 @@ import { useShell } from "../layout/shell-context";
 /** The epic the board is filtered to: a ticket added there goes into it. */
 export const BoardEpicContext = createContext<number | null>(null);
 
-/** Picks a ticket's epic (#47): those not done yet, and the current one even when it is done. */
+/** The project's active epics, and a ticket's own epic when it is archived: archiving keeps its tickets in it. */
+export function useEpicsWith(current: number | null | undefined): Epic[] {
+  const { project } = useShell();
+  const active = useEpics(project.id).data;
+  const missing = current != null && !!active && !active.some((e) => e.id === current);
+  const archived = useArchivedEpics(project.id, missing).data?.find((e) => e.id === current);
+  return [...(active ?? []), ...(missing && archived ? [archived] : [])];
+}
+
+/** Picks a ticket's epic (#47): those not done yet, and the current one even when it is done or archived. */
 export function EpicSelect({ value, onChange, className }: { value: number | null | undefined; onChange: (id: number | null) => void; className?: string }) {
   const { t } = useTranslation();
-  const { project } = useShell();
-  const epics = (useEpics(project.id).data ?? []).filter((e) => e.status !== "done" || e.id === value);
+  const epics = useEpicsWith(value).filter((e) => e.status !== "done" || e.id === value);
   return (
     <Select value={value ?? ""} onChange={(e) => onChange(e.target.value ? Number(e.target.value) : null)} className={className} aria-label={t("epics.epic")}>
       <option value="">{t("epics.none")}</option>

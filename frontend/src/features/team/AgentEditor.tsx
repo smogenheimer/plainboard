@@ -12,8 +12,8 @@ import { useShell } from "../layout/shell-context";
 import { allowedAccounts, useUsableAccounts } from "../projects/ProjectAccounts";
 
 const CUSTOM = "__custom__";
-/** Path globs of an area reviewer (#29), one per line or separated by commas or spaces. */
-const globs = (text: string) => text.split(/[\s,]+/).filter(Boolean);
+/** Path globs of an area reviewer (#29), one per line or separated by spaces. Not by commas: a glob may hold one. */
+const globs = (text: string) => text.split(/\s+/).filter(Boolean);
 
 export function ModelSelect({ provider, value, onChange }: { provider?: ProviderInfo; value: string; onChange: (v: string) => void }) {
   const { t } = useTranslation();

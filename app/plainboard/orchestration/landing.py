@@ -263,7 +263,7 @@ class LandingWatcher:
                     await s.rollback()
                     log.info("Landing for repository %s postponed: %s", repository_id, exc)
             await self._held_long(s, now)
-            await review_flow.missed(s, self._runs)  # an area review that ended without a verdict (#29)
+            await review_flow.missed(s, self._runs, now)  # an area review that ended without a verdict (#29)
             for promotion_id in list(await s.scalars(select(Promotion.id).where(Promotion.status == PromotionStatus.CHECKING))):
                 try:
                     await self._promotion(s, promotion_id, now)
@@ -478,6 +478,13 @@ class LandingWatcher:
                 return "over"
             if state.state == "closed":
                 await self._stuck(s, r, train, members, f"was on a train whose pull request #{train.number} was closed while it waited for its approvers")
+                return "over"
+            if state.head_sha and train.head_sha and state.head_sha != train.head_sha:
+                # Someone pushed to its pull request (GitHub's "Update branch", say): approvals of that commit are not for the
+                # checked one, which is what lands. Assembled and checked again.
+                self._approvals_read.pop(train.id, None)
+                await self._close_pull_request(r, train)
+                await self._abort(s, r, train, members, now)
                 return "over"
         head = state.head_sha or train.head_sha
         waiting, objections, all_reviewed = approval_verdict(required, state.reviews, head)

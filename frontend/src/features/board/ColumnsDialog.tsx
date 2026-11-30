@@ -16,16 +16,19 @@ export function ColumnsDialog({ columns, onClose }: { columns: BoardColumn[]; on
   const qc = useQueryClient();
   const [error, setError] = useState<unknown>(null);
 
+  // True when the call went through; resolves once the columns are fetched again.
   const run = async (call: () => Promise<unknown>) => {
     setError(null);
+    let ok = true;
     try {
       await call();
     } catch (e) {
       setError(e);
-    } finally {
-      qc.invalidateQueries({ queryKey: qk.columns(project.id) });
-      qc.invalidateQueries({ queryKey: qk.tasks(project.id) });
+      ok = false;
     }
+    qc.invalidateQueries({ queryKey: qk.tasks(project.id) });
+    await qc.invalidateQueries({ queryKey: qk.columns(project.id) });
+    return ok;
   };
   const base = `/projects/${project.id}/columns`;
   const move = (status: TaskStatus, list: BoardColumn[], index: number, by: number) => {
@@ -72,12 +75,15 @@ export function ColumnsDialog({ columns, onClose }: { columns: BoardColumn[]; on
   );
 }
 
-function ColumnName({ column, onRename }: { column: BoardColumn; onRename: (name: string) => void }) {
+function ColumnName({ column, onRename }: { column: BoardColumn; onRename: (name: string) => Promise<boolean> }) {
   const { t } = useTranslation();
-  const [name, setName] = useState(column.name);
-  const save = () => {
-    if (name.trim() && name.trim() !== column.name) onRename(name.trim());
-    else setName(column.name);
+  // Only an edit is kept here: untouched, the field follows the column (a rename elsewhere) and saves nothing.
+  const [draft, setDraft] = useState<string | null>(null);
+  const name = draft ?? column.name;
+  const save = async () => {
+    if (draft === null) return;
+    if (draft.trim() && draft.trim() !== column.name && !(await onRename(draft.trim()))) return; // a failed rename keeps the edit
+    setDraft(null);
   };
   return (
     <Input
@@ -85,20 +91,19 @@ function ColumnName({ column, onRename }: { column: BoardColumn; onRename: (name
       aria-label={t("board.columns.name")}
       maxLength={60}
       value={name}
-      onChange={(e) => setName(e.target.value)}
-      onBlur={save}
-      onKeyDown={(e) => e.key === "Enter" && save()}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => void save()}
+      onKeyDown={(e) => e.key === "Enter" && void save()}
     />
   );
 }
 
-function NewColumn({ status, onAdd }: { status: TaskStatus; onAdd: (name: string) => Promise<unknown> }) {
+function NewColumn({ status, onAdd }: { status: TaskStatus; onAdd: (name: string) => Promise<boolean> }) {
   const { t } = useTranslation();
   const [name, setName] = useState("");
   const add = async () => {
     if (!name.trim()) return;
-    await onAdd(name.trim());
-    setName("");
+    if (await onAdd(name.trim())) setName(""); // a failed one stays in the field to correct
   };
   return (
     <div className="mt-1 flex items-center gap-1">

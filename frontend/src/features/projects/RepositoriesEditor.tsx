@@ -317,7 +317,8 @@ export function RepositoriesEditor({
                 <p className="text-fg-3">{t("projects.repoReviewGateHint")}</p>
               </div>
             )}
-            {!editing.land_first && (
+            {/* Filled in, it stays when landing first is chosen: they can't go together, so it is to be emptied there. */}
+            {(!editing.land_first || editing.required_approvers.trim()) && (
               <Field label={t("projects.repoApprovers")} hint={t("projects.repoApproversHint")}>
                 <Input placeholder="coderabbitai[bot], octocat" value={editing.required_approvers} onChange={(e) => setEditing({ ...editing, required_approvers: e.target.value })} className="font-mono" />
               </Field>

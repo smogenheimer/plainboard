@@ -8,7 +8,7 @@ import shlex
 
 from pydantic import BaseModel, Field
 
-from ..models import Assignment, JobStatus, Landing, LandingStatus, Repository, Run, Task, Train, utcnow
+from ..models import Agent, Assignment, JobStatus, Landing, LandingStatus, Repository, Run, Task, Train, utcnow
 from ..orchestration import prompts
 from ..orchestration.runner_client import RunnerError
 from ..services import board as board_service
@@ -166,9 +166,14 @@ async def _hand_over(ctx: ToolContext, args: MergeWhenGreenArgs) -> str:
     quick = await _quick_check(ctx, repo, branch, head) if repo.quick_check_command.strip() and not ctx.agent.is_manager else ""
     releases = bool(before and before.hold) and await _releases(ctx, before)
     was_held = bool(before and landing_service.held(before))
+    from ..orchestration import reviews as review_flow  # it imports the run manager, which loads the tools
+
+    # Its area review is decided before the hand-over: a risky branch is held from the moment it is handed over, never ready without it.
+    picked, round_no = await _area_review(ctx, repo, branch, before, head)
     landing = await landing_service.hand_over(
-        ctx.session, repo, branch, head, agent_id=ctx.agent.id, task_id=task_id, fresh_start=ctx.agent.is_manager, assignment_id=ctx.run.assignment_id, releases=releases
-    )
+        ctx.session, repo, branch, head, agent_id=ctx.agent.id, task_id=task_id, fresh_start=ctx.agent.is_manager, assignment_id=ctx.run.assignment_id, releases=releases,
+        review=review_service.opened(picked, round_no, head) if picked else None,
+    )  # fmt: skip
     # Repairing a failed train with a branch of one's own: that branch carries the train's branches.
     repairing = await ctx.session.get(Assignment, ctx.run.assignment_id) if ctx.run.assignment_id else None
     carried = await landing_service.carry(ctx.session, landing, repairing.train_id) if repairing and repairing.train_id else []
@@ -178,7 +183,7 @@ async def _hand_over(ctx: ToolContext, args: MergeWhenGreenArgs) -> str:
         task_id=task_id, repository=repo.name, branch=branch, head=head, status=str(landing.status), quick_check=quick.strip(), again=before is not None,
         carries=[c.branch for c in carried], land_first=repo.land_first,
     )  # fmt: skip
-    reviewers = await _area_review(ctx, repo, landing, head)
+    reviewers = await review_flow.start(ctx.session, ctx.runs, ctx.project, repo, landing, picked) if picked else []
     ctx.runs.wake_landing(repo.id)  # a train that may leave now does not wait for the next tick
     base = repo.default_branch or "the base branch"
     if reviewers:
@@ -222,36 +227,33 @@ async def _hand_over(ctx: ToolContext, args: MergeWhenGreenArgs) -> str:
     )
 
 
-async def _area_review(ctx: ToolContext, repo: Repository, landing: Landing, head: str) -> list[str]:
-    """Area reviewers (#29, services/reviews.py): a risky branch is held for their review. Returns their names; none:
-    it lands as any other. Not for the manager's hand-overs (what others wrote, from a clone elsewhere)."""
-    from ..orchestration import reviews as review_flow  # it imports the run manager, which loads the tools
-
+async def _area_review(ctx: ToolContext, repo: Repository, branch: str, before: Landing | None, head: str) -> tuple[list[tuple[Agent, list[str], str]], int]:
+    """Area reviewers (#29, services/reviews.py): whom a risky branch waits for, from its state before this hand-over, and
+    the round. Nobody: it lands as any other. Not for the manager's hand-overs (what others wrote, from a clone elsewhere)."""
     if ctx.agent.is_manager or not re.fullmatch(r"[0-9a-f]{7,64}", head):
-        return []
-    second = review_service.again(landing.review)
-    if landing.review is not None and not second:
-        return []  # reviewed already, or let land without it: a repair is not reviewed again unless asked for
-    if not second and landing.status != LandingStatus.WAITING:
-        return []
-    found = await review_service.candidates(ctx.session, repo, landing.agent_id)
+        return [], 0
+    known = before if before is not None and before.status != LandingStatus.MERGED else None  # landed: handed over anew
+    review = known.review if known else None
+    second = review_service.again(review)
+    if second and not (known and landing_service.repaired(known, head)):
+        return [], 0  # the commit its findings are on: it stays held, nothing to review again yet
+    if review is not None and not second:
+        return [], 0  # reviewed already, or let land without it: a repair is not reviewed again unless asked for
+    if not second and known and known.status in (LandingStatus.TRAIN, LandingStatus.BACK):
+        return [], 0  # it stays where it is: on a train, or being repaired
+    found = await review_service.candidates(ctx.session, repo, ctx.agent.id)  # its author, as hand_over records it
     if second:
         wanted = {r.get("id") for r in second}
         found = [a for a in found if a.id in wanted]
-        if not found:
-            return []
         picked = [(a, next((r.get("files", []) for r in second if r.get("id") == a.id), []), "again") for a in found]
-        return await review_flow.start(ctx.session, ctx.runs, ctx.project, repo, landing, picked, int((landing.review or {}).get("round", 1)) + 1)
+        return picked, int((review or {}).get("round", 1)) + 1
     assignment = await ctx.session.get(Assignment, ctx.run.assignment_id) if ctx.run.assignment_id else None
     flagged = bool(assignment and assignment.risky)
     if not found or not review_service.needs_diff(found, flagged):
-        return []
+        return [], 0
     globs = sorted({g for a in found for g in review_service.clean(a.reviews_risky) + (review_service.clean(a.reviews) if flagged else [])})
-    files = await _changed(ctx, repo, landing.branch, head, globs)
-    picked = review_service.chosen(found, files, flagged)
-    if not picked:
-        return []
-    return await review_flow.start(ctx.session, ctx.runs, ctx.project, repo, landing, picked)
+    files = await _changed(ctx, repo, branch, head, globs)
+    return review_service.chosen(found, files, flagged), 1
 
 
 async def _changed(ctx: ToolContext, repo: Repository, branch: str, head: str, globs: list[str]) -> list[str] | None:

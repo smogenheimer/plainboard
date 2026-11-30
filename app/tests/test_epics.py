@@ -194,3 +194,24 @@ def test_the_migrations_add_epics_turn_open_into_todo_and_go_back(tmp_path, monk
     command.upgrade(migrate.alembic_config(), "head")
     engine.dispose()
     config.get_config.cache_clear()
+
+
+def test_a_batch_of_tickets_is_checked_once_per_epic_after_all_are_created(client, project):
+    from plainboard.schemas import TaskCreate
+    from plainboard.services import board
+
+    pid = project["id"]
+    manager = manager_of(client, pid)
+    started = client.post(f"/api/projects/{pid}/epics", json={"title": "Started"}).json()["id"]
+    finished = client.post(f"/api/projects/{pid}/epics", json={"title": "Finished"}).json()["id"]
+
+    async def create(s, items):
+        await board.create_tasks(s, pid, items)
+
+    # A done ticket and then an open one: the epic is not finished.
+    db(lambda s: create(s, [TaskCreate(title="a", status="done", epic_id=started), TaskCreate(title="b", epic_id=started)]))
+    assert told(client, manager["id"]) == []
+    # Two done ones: one notice.
+    db(lambda s: create(s, [TaskCreate(title="c", status="done", epic_id=finished), TaskCreate(title="d", status="done", epic_id=finished)]))
+    (notice,) = told(client, manager["id"])
+    assert "all 2 tickets are done, the last was #4" in notice

@@ -27,7 +27,7 @@ from .util import truncate
 
 WAITING, APPROVED, FINDINGS, SKIPPED = "waiting", "approved", "findings", "skipped"
 CHANGED_MARK = "PLAINBOARD-CHANGED-FILES"
-CHANGED_LIMIT = 100  # matched paths read back from the diff
+CHANGED_LIMIT = 100  # matched paths read back from the diff, per glob: each reviewer's area keeps its own
 _SPECIAL = set(".^$+(){}|\\[]")
 
 
@@ -105,6 +105,12 @@ def chosen(reviewers: list[Agent], files: list[str] | None, flagged: bool) -> li
     return out
 
 
+def opened(picked: list[tuple[Agent, list[str], str]], round_no: int, head: str) -> dict[str, Any]:
+    """The review of a round that starts: who reviews which paths, and the commit they review (findings are on that one)."""
+    why = "paths" if any(w == "paths" for _, _, w in picked) else "flag"
+    return {"state": WAITING, "why": why, "round": round_no, "head": head, "reviewers": [{"id": a.id, "name": a.name, "files": files, "verdict": ""} for a, files, _ in picked]}
+
+
 def diff_script(folder: str, branch: str, head: str, base: str, globs: list[str]) -> str:
     """Lists the paths the branch changes against where it left its base branch that match one of the globs (from the
     member's clone, like the quick check). Exit 97: the commits could not be read."""
@@ -112,7 +118,8 @@ def diff_script(folder: str, branch: str, head: str, base: str, globs: list[str]
 
     q = shlex.quote
     base_ref = f"refs/remotes/origin/{base}" if base else "refs/remotes/origin/HEAD"
-    patterns = " ".join(f"-e {q(glob_regex(g))}" for g in globs)
+    # Limited per glob, not overall: many paths in one area must not hide the one path in another reviewer's.
+    matched = "; ".join(f"printf '%s\\n' \"$files\" | grep -E -e {q(glob_regex(g))} | head -n {CHANGED_LIMIT}" for g in globs)
     return "\n".join(
         [
             f"cd {q(folder)} || exit 97",
@@ -121,7 +128,7 @@ def diff_script(folder: str, branch: str, head: str, base: str, globs: list[str]
             f"from=$(git merge-base {q(base_ref)} {head}) || exit 97",
             f'files=$(git -c core.quotepath=off diff --name-only "$from" {head}) || exit 97',
             f"echo {CHANGED_MARK}",
-            f"printf '%s\\n' \"$files\" | grep -E {patterns} | head -n {CHANGED_LIMIT}",
+            f"{{ {matched}; }} | sort -u",
             "exit 0",
         ]
     )
