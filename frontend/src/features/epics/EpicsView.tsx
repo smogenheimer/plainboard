@@ -243,7 +243,7 @@ function EpicTickets({ epic }: { epic: Epic }) {
           <ul className="border-t border-line">
             {g.tasks.map((task: Task) => (
               <li key={task.id}>
-                <button onClick={() => openTask(task.id)} className="flex w-full items-baseline gap-2 border-b border-line px-1 py-1.5 text-left hover:bg-sunk">
+                <button type="button" onClick={() => openTask(task.id)} aria-haspopup="dialog" className="flex w-full items-baseline gap-2 border-b border-line px-1 py-1.5 text-left hover:bg-sunk">
                   <span className="shrink-0 text-fg-3 tabular-nums">#{task.number}</span>
                   <span className="min-w-0 flex-1 truncate">{task.title}</span>
                   {task.archived_at && <span className="shrink-0 text-fg-3">{t("epics.archived")}</span>}
