@@ -1515,23 +1515,25 @@ class TurnRunner:
             return
         if not self.server.supports_steering or self._steering_closed:
             return
-        pending = notices.drain(run_id)
+        pending = notices.take(run_id)
         if not pending:
             return
         self._steering_in_flight = True
         try:
             res = await self.server.request(
                 "_session/steering",
-                {"sessionId": self.mapper.session_id, "prompt": [{"type": "text", "text": "\n\n".join(pending)}]},
+                {"sessionId": self.mapper.session_id, "prompt": [{"type": "text", "text": "\n\n".join(text for text, _ in pending)}]},
                 timeout=30,
             )
             if isinstance(res, dict) and res.get("outcome") == "promptRequired":
                 self._steering_closed = True
-                for text in pending:
-                    notices.push(run_id, text)
+                for text, key in pending:
+                    notices.push(run_id, text, key=key)
+            else:
+                notices.mark_read(run_id, pending)
         except Exception:
-            for text in pending:
-                notices.push(run_id, text)
+            for text, key in pending:
+                notices.push(run_id, text, key=key)
         finally:
             self._steering_in_flight = False
 
