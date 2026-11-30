@@ -106,8 +106,8 @@ async def create_tasks(session: AsyncSession, project_id: int, items: list[TaskC
         if task.status == TaskStatus.DONE and task.epic_id:
             done_in[task.epic_id] = task
         tasks.append(task)
-    for task in done_in.values():  # once per epic, with the whole batch there: a later open ticket counts
-        await epic_service.ticket_done(session, task)
+    for epic_id in sorted(done_in):  # once per epic, with the whole batch there: a later open ticket counts
+        await epic_service.ticket_done(session, done_in[epic_id])
     await session.commit()
     for task in tasks:
         await publish_task(session, task)
@@ -164,21 +164,27 @@ async def update_tasks(
     found = await _by_number(session, project_id, numbers)
     tasks = [found[n] for n in dict.fromkeys(numbers) if n in found]
     removed = {label.lower() for label in remove_labels or []}
+    done_in: dict[int, Task] = {}  # epic id → a ticket of it this change made done
     for task in tasks:
         fields = data.model_dump(exclude_unset=True)
         if add_labels or remove_labels:
             labels = [label for label in fields.get("labels", task.labels) if label.lower() not in removed]
             have = {label.lower() for label in labels}
             fields["labels"] = labels + [label for label in add_labels or [] if label.lower() not in have]
-        await _apply_update(session, task, fields, agent_id)
+        previous = await _apply_update(session, task, fields, agent_id, check_epic=False)
+        if task.status != previous and task.status == TaskStatus.DONE and task.epic_id:
+            done_in[task.epic_id] = task
         await session.flush()  # the next ticket moved into the same column goes below this one
+    # Epics locked after all tickets are written and in one order (epics.ticket_done): two batches can't wait on each other.
+    for epic_id in sorted(done_in):
+        await epic_service.ticket_done(session, done_in[epic_id])
     await session.commit()
     for task in tasks:
         await publish_task(session, task)
     return tasks, [n for n in dict.fromkeys(numbers) if n not in found]
 
 
-async def _apply_update(session: AsyncSession, task: Task, fields: dict, agent_id: int | None = None) -> str:
+async def _apply_update(session: AsyncSession, task: Task, fields: dict, agent_id: int | None = None, *, check_epic: bool = True) -> str:
     previous = task.status
     if "user_action" in fields:
         await set_action(session, task, fields.pop("user_action") or "", agent_id)
@@ -212,7 +218,7 @@ async def _apply_update(session: AsyncSession, task: Task, fields: dict, agent_i
         task.column_id = None
     if task.status != previous:
         session.add(TaskTransition(project_id=task.project_id, task_number=task.number, from_status=previous, status=task.status))
-        if task.status == TaskStatus.DONE:
+        if task.status == TaskStatus.DONE and check_epic:
             await epic_service.ticket_done(session, task)
     return previous
 

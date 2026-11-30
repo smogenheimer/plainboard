@@ -215,3 +215,20 @@ def test_a_batch_of_tickets_is_checked_once_per_epic_after_all_are_created(clien
     db(lambda s: create(s, [TaskCreate(title="c", status="done", epic_id=finished), TaskCreate(title="d", status="done", epic_id=finished)]))
     (notice,) = told(client, manager["id"])
     assert "all 2 tickets are done, the last was #4" in notice
+
+
+def test_a_bulk_change_checks_each_epic_once_after_all_tickets_are_written(client, project):
+    from plainboard.schemas import TaskUpdate
+    from plainboard.services import board
+
+    pid = project["id"]
+    manager = manager_of(client, pid)
+    epic = client.post(f"/api/projects/{pid}/epics", json={"title": "Both"}).json()["id"]
+    numbers = [client.post(f"/api/projects/{pid}/tasks", json={"title": t, "epic_id": epic}).json()["number"] for t in ("a", "b")]
+
+    async def finish(s):
+        await board.update_tasks(s, pid, numbers, TaskUpdate(status="done"))
+
+    db(finish)
+    (notice,) = told(client, manager["id"])  # one notice for the epic, not one per ticket
+    assert "all 2 tickets are done" in notice
