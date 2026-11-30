@@ -40,7 +40,7 @@ MAX_BACKOFF = 60.0
 REFUSED_BACKOFF = 300.0
 REPLACED_BACKOFF = 600.0
 INSTANCE = uuid.uuid4().hex  # new with every start: PlainBoard tells a restart from a reconnect by it
-FEATURES = ["signins", "notice_keys"]  # what PlainBoard may send here: "signins": kept sign-ins (Credentials.login_files, signins.py); "notice_keys": notices whose reading the turn reports (notices.py)
+FEATURES = ["signins", "notice_keys", "build_min_age"]  # what PlainBoard may send here: "signins": kept sign-ins (Credentials.login_files, signins.py); "notice_keys": notices whose reading the turn reports (notices.py)
 
 
 def enabled() -> bool:

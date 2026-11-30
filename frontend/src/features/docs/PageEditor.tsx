@@ -196,7 +196,7 @@ function Editor({ pid, site, page, canWrite, onBack, onOpenPage }: { pid: number
           </div>
         }
       >
-        <RichPage pid={pid} site={site} page={page} canWrite={canWrite} title={title} setTitle={setTitle} body={body} setBody={setBody} onBack={onBack} notices={notices} saveBar={saveBar} />
+        <RichPage pid={pid} site={site} page={page} canWrite={canWrite} title={title} setTitle={setTitle} body={body} setBody={setBody} onBack={onBack} onOpenPage={onOpenPage} notices={notices} saveBar={saveBar} />
       </Suspense>
     );
   }
@@ -797,8 +797,13 @@ export function TranslationDialog({ pid, site, page, lang, canWrite, onClose }: 
               <Button
                 disabled={asked}
                 onClick={async () => {
-                  await api.post(`${base(pid)}/sites/${site.id}/translate`);
-                  setAsked(true);
+                  setError(null);
+                  try {
+                    await api.post(`${base(pid)}/sites/${site.id}/translate`);
+                    setAsked(true);
+                  } catch (e) {
+                    setError(e);
+                  }
                 }}
               >
                 {t(asked ? "docs.translation.asked" : "docs.translation.now")}
@@ -830,6 +835,7 @@ export function TranslationDialog({ pid, site, page, lang, canWrite, onClose }: 
             {tr.data.translated_at && <span>· {t("docs.translation.by", { who: tr.data.translated_by || "–", when: timeAgo(tr.data.translated_at) })}</span>}
           </p>
           <p className="text-fg-3">{t(`docs.translation.hint.${tr.data.state}`)}</p>
+          <ErrorText error={error} />
           {tr.data.error && <ErrorText error={tr.data.error} />}
           {tr.data.body ? (
             <div className="rounded-sm p-4 ring-1 ring-line ring-inset">

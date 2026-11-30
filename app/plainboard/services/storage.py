@@ -448,6 +448,14 @@ def routine_items(listing: Listing, project_id: int, now: float) -> list[Item]:
     return out
 
 
+def sweep_min_age(candidate: CleanupCandidate, now: float) -> float:
+    """The age requirement under which this output qualifies for the sweep."""
+    idle = BUILD_IDLE.total_seconds()
+    if now - candidate.modified >= idle and os.path.basename(candidate.path) not in INSTALLED:
+        return idle
+    return BUILD_HOT.total_seconds()
+
+
 def sweep_items(listing: Listing, now: float, need: int) -> list[Item]:
     """The build outputs the sweep deletes, of every project and also of members at work: only those no process uses
     right now (the runner looked: none works in it or in the folder it is in, runs a program from it or has a file in it
@@ -459,9 +467,10 @@ def sweep_items(listing: Listing, now: float, need: int) -> list[Item]:
         if c.what != "build" or not c.unused or c.safety not in ("safe", "busy") or c.bytes < SMALL or not c.modified:
             continue
         age = now - c.modified
-        if age >= BUILD_IDLE.total_seconds() and os.path.basename(c.path) not in INSTALLED:
+        min_age = sweep_min_age(c, now)
+        if min_age == BUILD_IDLE.total_seconds():
             old.append(i)
-        elif need and age >= BUILD_HOT.total_seconds():
+        elif need and age >= min_age:
             young.append(i)
     freed = sum(i.candidate.bytes for i in old)
     for i in sorted(young, key=lambda i: -i.candidate.bytes):
@@ -730,7 +739,14 @@ async def delete(
     own = [p for p in wanted if p not in allowed and cleanup_service.project_of(p, root, [project]) is not None]
     refused = [p for p in wanted if p not in allowed and p not in own]
     chosen = [p for p in wanted if p in allowed or p in own]
-    result = await runner.cleanup_delete(DeleteSpec(paths=chosen, folders=found.folders, force=force)) if chosen else CleanupResult()
+    result = CleanupResult()
+    if chosen:
+        busy = await cleanup_service.busy_agents(session)
+        project_slugs = {p.id: p.slug for p in found.projects if not p.workspace_path}
+        owners = {f"{root}/{project_slugs[a.project_id]}/{a.slug}": a.id for a in found.agents if a.project_id in project_slugs}
+        folders = [f.model_copy(update={"busy": owners[f.path] in busy}) if f.path in owners else f for f in found.folders]
+        await session.commit()  # do not hold the transaction while the runner deletes
+        result = await runner.cleanup_delete(DeleteSpec(paths=chosen, folders=folders, force=force))
     volume = cleanup_service.workspace_volume(found.machine, get_config().workspaces_root)
     if result.items:
         await flow_log.record(

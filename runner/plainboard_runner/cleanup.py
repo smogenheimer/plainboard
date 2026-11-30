@@ -1000,6 +1000,15 @@ def delete(spec: DeleteSpec) -> CleanupResult:
         elif spec.unused and (c.what != "build" or not c.unused):
             result.skipped.append(f"{path}: in use" if c.what == "build" else f"{path}: no build output")
         elif spec.unused:
+            if (min_age := spec.min_age_seconds.get(path)) is not None:
+                try:
+                    newest = _newest(Path(path))
+                except OSError:
+                    result.skipped.append(f"{path}: could not check age")
+                    continue
+                if time.time() - newest < min_age:
+                    result.skipped.append(f"{path}: changed too recently")
+                    continue
             _remove([Path(path)], c.what, result)
         elif c.safety != "safe" and not spec.force:
             result.skipped.append(f"{path}: {c.safety}{', ' + c.why if c.why else ''}; force=true deletes it anyway")

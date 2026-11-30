@@ -276,6 +276,7 @@ export function LanguagesSection({ pid, site, page, canWrite }: { pid: number; s
   const { t } = useTranslation();
   const [open, setOpen] = useState<string | null>(null);
   const [asked, setAsked] = useState(false);
+  const [error, setError] = useState<unknown>(null);
   if (page.translations.length === 0) {
     return (
       <div className="flex items-start gap-3 text-fg-2">
@@ -298,13 +299,19 @@ export function LanguagesSection({ pid, site, page, canWrite }: { pid: number; s
           disabled={asked}
           icon={<Languages className="size-4" />}
           onClick={async () => {
-            await api.post(`${base(pid)}/sites/${site.id}/translate`);
-            setAsked(true);
+            setError(null);
+            try {
+              await api.post(`${base(pid)}/sites/${site.id}/translate`);
+              setAsked(true);
+            } catch (e) {
+              setError(e);
+            }
           }}
         >
           {t(asked ? "docs.ed.lang.asked" : "docs.ed.lang.now")}
         </Button>
       )}
+      <ErrorText error={error} />
       {open && <TranslationDialog pid={pid} site={site} page={page} lang={open} canWrite={canWrite} onClose={() => setOpen(null)} />}
     </div>
   );

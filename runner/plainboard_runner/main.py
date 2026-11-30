@@ -264,8 +264,6 @@ async def _execute(spec: RunSpec, queue: asyncio.Queue[str | None]) -> None:
             await queue.put(event.model_dump_json())
             if keys := notices.read(spec.run_id):  # what the agent got after the step this event ended
                 await queue.put(NoticesReadEvent(keys=keys).model_dump_json())
-        if keys := notices.read(spec.run_id):
-            await queue.put(NoticesReadEvent(keys=keys).model_dump_json())
     except asyncio.CancelledError:
         await queue.put(ErrorEvent(message="Run cancelled", cancelled=True).model_dump_json())
         raise
@@ -275,10 +273,14 @@ async def _execute(spec: RunSpec, queue: asyncio.Queue[str | None]) -> None:
         if not isinstance(exc, Exception):
             raise
     finally:
-        if bridge:
-            await bridge.aclose()
-            await _snapshot(spec, bridge.workspace)
-        await queue.put(None)
+        try:
+            if bridge:
+                await bridge.aclose()
+                await _snapshot(spec, bridge.workspace)
+        finally:
+            if keys := notices.read(spec.run_id):
+                await queue.put(NoticesReadEvent(keys=keys).model_dump_json())
+            await queue.put(None)
 
 
 SNAPSHOT_SECONDS = 120

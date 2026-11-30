@@ -166,6 +166,7 @@ function UserMessage({ message, details, manager }: { message: Message; details:
                 manager={manager}
                 head={<Head name={part.author ?? t("chat.you")} at={part.at} avatar={part.author ? <Avatar name={part.author} person={people.get(part.author.toLowerCase())} /> : undefined} />}
                 note={<UserText text={handOver.note} />}
+                attachments={part.files.length > 0 && <MessageFiles files={part.files} />}
               />
             );
           return (

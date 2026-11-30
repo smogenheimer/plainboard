@@ -91,6 +91,10 @@ class Runners:
         """The runner reports when a turn got a notice (``notify_run(key=...)``); the built-in one has the app's version."""
         return runner_id is None or "notice_keys" in ((self.hello.get(runner_id) or {}).get("features") or [])
 
+    def build_min_age(self, runner_id: int | None) -> bool:
+        """The runner checks age requirements from DeleteSpec (older runners ignore the field)."""
+        return runner_id is None or "build_min_age" in ((self.hello.get(runner_id) or {}).get("features") or [])
+
     def where(self, project_id: int | None) -> Where:
         """The project's runner, as far as the choice of a subscription goes."""
         runner_id = self.runner_id(project_id)

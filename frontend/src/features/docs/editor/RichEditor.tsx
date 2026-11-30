@@ -177,7 +177,7 @@ export type RichApi = { editor: Editor | null; pick: (kind: "picture" | "file") 
 
 /** The page as it looks, edited in place; Markdown is what it stores, and blocks nobody touched keep their text.
  * The parent draws the toolbar from `toolbar`. */
-export function RichEditor({ pid, site, value, onChange, placeholder, toolbar }: { pid: number; site: DocSite; value: string; onChange: (v: string) => void; placeholder: string; toolbar?: (api: RichApi) => ReactNode }) {
+export function RichEditor({ pid, site, value, onChange, placeholder, onOpenPage, toolbar }: { pid: number; site: DocSite; value: string; onChange: (v: string) => void; placeholder: string; onOpenPage?: (id: number) => void; toolbar?: (api: RichApi) => ReactNode }) {
   const { t } = useTranslation();
   const look = useLook();
   const last = useRef(value);
@@ -300,6 +300,7 @@ export function RichEditor({ pid, site, value, onChange, placeholder, toolbar }:
             href={link.href}
             text={link.text}
             onClose={() => setLink(null)}
+            onOpenPage={onOpenPage && ((id) => { setLink(null); onOpenPage(id); })}
             onRemove={link.href ? () => (editor?.chain().focus().extendMarkRange("link").unsetLink().run(), setLink(null)) : undefined}
             onPick={(href, text) => {
               setLink(null);

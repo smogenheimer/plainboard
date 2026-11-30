@@ -27,7 +27,7 @@ export function handOverOf(text: string): HandOver | null {
 
 /** Ideas handed to the manager (#205): the person's note first, then each idea in a ruled row with its
  * state now (with the manager, a ticket whose number links it, merged or left out), live from the ideas' events. */
-export function HandOverMessage({ handOver, manager, head, note }: { handOver: HandOver; manager: string; head: ReactNode; note: ReactNode }) {
+export function HandOverMessage({ handOver, manager, head, note, attachments }: { handOver: HandOver; manager: string; head: ReactNode; note: ReactNode; attachments?: ReactNode }) {
   const { t } = useTranslation();
   const { project, openIdea, openTask } = useShell();
   const all = useAllIdeas(project.id).data?.ideas ?? [];
@@ -36,6 +36,7 @@ export function HandOverMessage({ handOver, manager, head, note }: { handOver: H
   return (
     <div data-part="msg" data-role="user" data-handover="" className="border-b border-line bg-sunk px-4 py-2.5">
       {head}
+      {attachments && <div className="mb-2">{attachments}</div>}
       {handOver.note && <div className="mb-2">{note}</div>}
       <div data-part="handover-ideas" className="rounded-sm bg-bg ring-1 ring-line-2 ring-inset">
         <div className="flex items-center gap-2 border-b border-line px-2.5 py-1.5 text-fg-2">

@@ -22,6 +22,7 @@ export type RichPageProps = {
   body: string;
   setBody: (v: string) => void;
   onBack?: () => void;
+  onOpenPage: (id: number) => void;
   /** Released version, outdated mark, saved meanwhile: what the page tells before its text. */
   notices: ReactNode;
   /** The row that saves, at the foot. */
@@ -206,7 +207,7 @@ export function RichPage(p: RichPageProps) {
             </>
           ) : (
             <div className="mt-2">
-              <RichEditor pid={p.pid} site={p.site} value={p.body} onChange={p.setBody} placeholder={t("docs.ed.placeholderA")} toolbar={(api) => api.editor && <ToolbarA api={api} onMarkdown={() => setMd(true)} />} />
+              <RichEditor pid={p.pid} site={p.site} onOpenPage={p.onOpenPage} value={p.body} onChange={p.setBody} placeholder={t("docs.ed.placeholderA")} toolbar={(api) => api.editor && <ToolbarA api={api} onMarkdown={() => setMd(true)} />} />
             </div>
           )}
         </div>

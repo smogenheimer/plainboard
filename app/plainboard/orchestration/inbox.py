@@ -27,7 +27,7 @@ async def consume(session: AsyncSession, agent_id: int, ids: set[int] | None = N
     return [item.text for item in await consume_items(session, agent_id, ids=ids, exclude=exclude)]
 
 
-async def consume_items(session: AsyncSession, agent_id: int, ids: set[int] | None = None, exclude: set[int] | None = None) -> list[InboxItem]:
+async def consume_items(session: AsyncSession, agent_id: int, ids: set[int] | None = None, exclude: set[int] | None = None, *, commit: bool = True) -> list[InboxItem]:
     query = select(InboxItem).where(InboxItem.agent_id == agent_id, InboxItem.consumed_at.is_(None))
     if ids is not None:
         query = query.where(InboxItem.id.in_(ids))
@@ -37,7 +37,8 @@ async def consume_items(session: AsyncSession, agent_id: int, ids: set[int] | No
     now = utcnow()
     for item in items:
         item.consumed_at = now
-    await session.commit()
+    if commit:
+        await session.commit()
     return items
 
 

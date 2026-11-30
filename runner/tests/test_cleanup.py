@@ -163,6 +163,26 @@ def test_caches_lose_what_was_not_used_for_a_month_and_old_job_logs_go(ws, tmp_p
     assert {i.what for i in result.items} == {"cache", "logs"}
 
 
+def test_sweep_rechecks_changes_inside_each_output_before_removing_it(ws, tmp_path):
+    from plainboard_protocol import DeleteSpec
+
+    folder = agent(ws, "idle")
+    repo = clone(tmp_path, folder)
+    target, deps = repo / "target", repo / "node_modules"
+    old = time.time() - 4 * 3600
+    for output in (target, deps):
+        for entry in [output, *output.rglob("*")]:
+            os.utime(entry, (old, old))
+    blob = target / "debug" / "blob"
+    blob.write_bytes(b"rebuilt after listing")
+    result = cleanup.delete(DeleteSpec(
+        paths=[str(target), str(deps)], folders=[CleanupFolder(path=str(folder))], unused=True,
+        min_age_seconds={str(target): 3 * 3600, str(deps): 30 * 60},
+    ))
+    assert blob.exists() and not deps.exists()
+    assert result.skipped == [f"{target}: changed too recently"]
+
+
 def test_candidates_say_how_safe_each_is_and_delete_keeps_to_it(ws, tmp_path, monkeypatch):
     from plainboard_protocol import CandidatesSpec, DeleteSpec
 

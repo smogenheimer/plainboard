@@ -33,7 +33,16 @@ class StopJobArgs(BaseModel):
 TURN_JOB_WAIT_SECONDS = 30 * 60
 
 
-async def _wait(ctx: ToolContext, job, minutes: int) -> str:
+async def _wait(ctx: ToolContext, job, minutes: int, *, started: bool = False) -> str:
+    if (waited := ctx.runs.job_waited(ctx.run.run_id)) >= TURN_JOB_WAIT_SECONDS:
+        # Wait after wait for something that may never come (a deploy of a branch that did not land): end the turn instead.
+        if started:
+            return f"Job #{job.id} started. Log: {job.log_path}. This turn has spent its wait budget. End your turn now."
+        stays = " and your assignment stays open until then" if job.assignment_id else ""
+        return (
+            f"Not waiting: this turn has waited {timing_service.duration(waited)} for jobs already, and while it waits nothing else of yours can start. "
+            f"End your turn now: job #{job.id}'s result reaches you as an update{stays}. If the job waits for something that may not come, stop it (stop_job)."
+        ) + await _news(ctx)
     await ctx.session.commit()  # don't hold a DB transaction while waiting
     try:
         result = await ctx.runs.wait_job(job.id, minutes * 60, ctx.run.run_id)
@@ -73,7 +82,7 @@ async def start_job(ctx: ToolContext, args: StartJobArgs) -> str:
     cost = "" if args.server else await timing_service.job_note(ctx.session, ctx.agent.id, assignment_id, args.command)
     job = await ctx.runs.start_job(ctx.session, ctx.project, ctx.agent, args.command, assignment_id)
     if args.wait_minutes:
-        return await _wait(ctx, job, args.wait_minutes) + (f"\n{cost}" if cost else "")
+        return await _wait(ctx, job, args.wait_minutes, started=True) + (f"\n{cost}" if cost else "")
     if args.server:
         return f"Job #{job.id} started and keeps running until someone stops it (stop_job). Log: {job.log_path}."
     after = "Your assignment stays open until it ends: end your turn and you continue then" if assignment_id else "Its result wakes you after your turn"
@@ -85,13 +94,6 @@ async def wait_job(ctx: ToolContext, args: WaitJobArgs) -> str:
     job = await job_service.get_for_agent(ctx.session, ctx.agent.id, args.id)
     if job.status != JobStatus.RUNNING:
         return f"Job #{job.id} has ended ({job.status}, exit code {job.exit_code}). Log: {job.log_path}"
-    if (waited := ctx.runs.job_waited(ctx.run.run_id)) >= TURN_JOB_WAIT_SECONDS:
-        # Wait after wait for something that may never come (a deploy of a branch that did not land): end the turn instead.
-        stays = " and your assignment stays open until then" if job.assignment_id else ""
-        return (
-            f"Not waiting: this turn has waited {timing_service.duration(waited)} for jobs already, and while it waits nothing else of yours can start. "
-            f"End your turn now: job #{job.id}'s result reaches you as an update{stays}. If the job waits for something that may not come, stop it (stop_job)."
-        ) + await _news(ctx)
     return await _wait(ctx, job, args.minutes)
 
 

@@ -428,6 +428,7 @@ class DeleteSpec(BaseModel):
     folders: list[CleanupFolder] = Field(default_factory=list)
     force: bool = False  # also busy and unsure candidates; never what holds unpushed work
     unused: bool = False  # only build outputs no process uses right now, also of busy agents (the app's build sweep)
+    min_age_seconds: dict[str, float] = Field(default_factory=dict)  # unused build output path -> required time since its newest change
 
 
 class JobPort(BaseModel):

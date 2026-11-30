@@ -417,16 +417,20 @@ class CleanupWatcher:
         hours; with ``f`` (above the target) also younger ones, the biggest first, until ``BUILD_BELOW`` points below the target.
         The runner looks at each again right before. Each manager hears what of his project went, without a turn; the
         storage view keeps the whole. The bytes freed."""
+        if not self._runs.runners.build_min_age(runner_id):
+            return 0
         need = 0
         if f is not None:
             need = max(1, cleanup_service.need(f.total, f.total - f.used, storage.limit(settings, "storage_notify_percent") - storage.BUILD_BELOW))
         try:
             async with self._sm() as s:
                 found = await storage.listing(s, client, runner_id=runner_id)
-            items = storage.sweep_items(found, cleanup_service._unix(now), need)
+            now_unix = cleanup_service._unix(now)
+            items = storage.sweep_items(found, now_unix, need)
             if not items:
                 return 0
-            result = await client.cleanup_delete(DeleteSpec(paths=[i.candidate.path for i in items], folders=found.folders, unused=True))
+            ages = {i.candidate.path: storage.sweep_min_age(i.candidate, now_unix) for i in items}
+            result = await client.cleanup_delete(DeleteSpec(paths=list(ages), folders=found.folders, unused=True, min_age_seconds=ages))
         except RunnerError as exc:
             log.warning("Build outputs not swept on runner %s: %s", runner_id, exc)
             return 0

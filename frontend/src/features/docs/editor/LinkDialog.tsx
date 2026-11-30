@@ -13,6 +13,7 @@ export function LinkDialog({
   text,
   start,
   onPick,
+  onOpenPage,
   onRemove,
   onClose,
 }: {
@@ -22,6 +23,7 @@ export function LinkDialog({
   text?: string;
   start?: "page" | "web";
   onPick: (href: string, text: string) => void;
+  onOpenPage?: (id: number) => void;
   onRemove?: () => void;
   onClose: () => void;
 }) {
@@ -30,6 +32,7 @@ export function LinkDialog({
   const [q, setQ] = useState("");
   const [url, setUrl] = useState(href && !href.startsWith("doc-") ? href : "https://");
   const [label, setLabel] = useState(text ?? "");
+  const linkedPage = href?.match(/^doc-page:(\d+)(#[\w-]+)?$/);
   const found = useFindPages(pid, site.id, q.trim() || " ");
   return (
     <Modal
@@ -42,6 +45,11 @@ export function LinkDialog({
           {onRemove && (
             <Button variant="ghost" onClick={onRemove}>
               {t("docs.ed.link.remove")}
+            </Button>
+          )}
+          {onOpenPage && linkedPage && (
+            <Button variant="ghost" onClick={() => onOpenPage(Number(linkedPage[1]))}>
+              {t("docs.ed.link.follow")}
             </Button>
           )}
           <span className="flex-1" />

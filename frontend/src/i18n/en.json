@@ -2895,6 +2895,7 @@
       "link": {
         "add": "Add a link",
         "change": "Change the link",
+        "follow": "Open linked page",
         "remove": "Remove link",
         "use": "Add link",
         "kind": "Link to",

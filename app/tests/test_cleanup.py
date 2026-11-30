@@ -484,6 +484,29 @@ def test_the_regular_cleanup_keeps_the_disk_small_below_the_target_and_the_manag
     assert len(fake.trims) == 2  # switched off
 
 
+def test_delete_refreshes_busy_state_without_relisting(client, project):
+    pid, slug = project["id"], project["slug"]
+    wait_for(lambda: idle(client, pid))
+    fake = client.app_ref.state.runner
+    path = f"/workspaces/{slug}/manager/repo/target"
+    fake.candidates = [CleanupCandidate(path=path, what="build", safety="safe", bytes=GB)]
+
+    async def delete():
+        async with sessionmaker()() as s:
+            found = await storage.listing(s, fake)
+            folder, = (f for f in found.folders if path.startswith(f.path + "/"))
+            assert not folder.busy
+            manager = next(a for a in found.agents if a.project_id == pid and a.is_manager)
+            s.add(Run(project_id=pid, agent_id=manager.id, trigger=RunTrigger.CHAT, status="running"))
+            await s.commit()
+            project_row = next(p for p in found.projects if p.id == pid)
+            await storage.delete(s, fake, project_row, manager, [path], force=False, found=found)
+            refreshed, = (f for f in fake.deletes[-1].folders if f.path == folder.path)
+            assert refreshed.busy and not folder.busy
+
+    client.portal.call(delete)
+
+
 def test_the_regular_sweep_deletes_build_outputs_nobody_uses_while_their_agents_work_and_above_the_target_the_biggest_first(client, project):
     pid, slug = project["id"], project["slug"]
     wait_for(lambda: idle(client, pid))
