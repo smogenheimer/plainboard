@@ -1734,10 +1734,10 @@ def test_pausing_a_project_does_not_wait_for_the_runner(client, project):
     gate: list[bool] = []
     told = fake.notify_run
 
-    async def slow_notify(run_id: int, text: str, urgent: bool = False) -> bool:
+    async def slow_notify(run_id: int, text: str, urgent: bool = False, key: str = "") -> bool:
         while not gate:
             await asyncio.sleep(0.01)
-        return await told(run_id, text, urgent)
+        return await told(run_id, text, urgent, key)
 
     fake.notify_run = slow_notify
     chat(client, manager["id"], "HOLD\nSAY wrapped up")
@@ -2156,8 +2156,11 @@ def test_the_manager_holds_a_branch_by_hand_and_releases_it(client, project):
 
 def test_a_ticket_shows_the_real_work_of_all_its_turns(client, project):
     from plainboard.models import Assignment, Job, JobStatus, Run, Task, utcnow
+    from plainboard.events import bus
     from plainboard.services import board as board_service
+    from plainboard.services import jobs as job_service
     from plainboard.services import timing
+    from sqlalchemy import select
 
     pid = project["id"]
     dev, other = make_member(client, pid), make_member(client, pid, "Ops")
@@ -2200,9 +2203,21 @@ def test_a_ticket_shows_the_real_work_of_all_its_turns(client, project):
             working.status, working.finished_at = "succeeded", ago(1)
             await s.commit()
             (between,) = await board_service.task_outs(s, [task])
-            return idle_card, busy, waiting, between
+            # The job ends while no turn runs (its wake turn may wait for a slot): the card stops waiting at once.
+            queue = bus.subscribe(pid)
+            try:
+                await job_service.finish(s, await s.scalar(select(Job).where(Job.runner_id == "t195")), JobStatus.SUCCEEDED, 0)
+                cards = []
+                while not queue.empty():
+                    event = queue.get_nowait()
+                    if event["type"] == "task.upserted" and event["data"]["id"] == tid:
+                        cards.append(event["data"])
+            finally:
+                bus.unsubscribe(pid, queue)
+            return idle_card, busy, waiting, between, cards
 
-    idle_card, busy, waiting, between = client.portal.call(scenario)
+    idle_card, busy, waiting, between, cards = client.portal.call(scenario)
+    assert cards and cards[-1]["waiting_job"] is None and cards[-1]["work_seconds"] == 900 + 360
     assert (idle_card.work_seconds, idle_card.working_since, idle_card.waiting_job) == (900, [], None)
     assert busy.work_seconds == 900 and busy.working_since == [ago(7)] and busy.waiting_job is None
     assert (waiting.work_seconds, waiting.working_since, waiting.waiting_job) == (900 + 300, [], "make test")

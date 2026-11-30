@@ -143,31 +143,82 @@ def test_interrupted_manager_turn_is_reported_to_itself(client, project):
     assert "interrupted by a restart" in runner(client).specs[-1].prompt and "Plan the release" in runner(client).specs[-1].prompt
 
 
-def test_updates_of_a_manager_turn_cut_off_by_a_restart_come_again(client, project):
+@pytest.mark.parametrize("restart", [True, False])
+def test_updates_of_an_unfinished_manager_turn_come_again(client, project, restart):
     """#185: a user's decision reached a manager turn that a restart cut off; the next turn only heard
     "processing updates", and the decision was lost."""
     from plainboard.db import sessionmaker
     from plainboard.models import Message, Run
     from plainboard.services import agents as agent_service
+    from plainboard.orchestration import context, inbox, run_manager
 
     pid = project["id"]
     manager = agents_by_slug(client, pid)["manager"]
     decided = 'User decided on ticket #7 ("Which variant?"): a2'
 
-    async def interrupt_and_restart():
+    live = "Live update: the decision has a follow-up"
+
+    async def interrupt():
         async with sessionmaker()() as s:
             run = Run(project_id=pid, agent_id=manager["id"], trigger="wake", input_text="", status="running")
             s.add(run)
             await s.commit()
             conv = await agent_service.conversation_for(s, manager["id"])
-            s.add(Message(conversation_id=conv.id, role="user", kind="text", content="Process the updates above", meta={"inbox": [decided]}, run_id=run.id))
+            message = Message(conversation_id=conv.id, role="user", kind="text", content="Process the updates above", meta={"inbox": [decided]}, run_id=run.id)
+            s.add(message)
             await s.commit()
-        await client.app_ref.state.runs._recover_interrupted()
+            live_id = await inbox.push(s, manager["id"], live)
+            for _ in range(2):  # a repeated acknowledgement must not duplicate recovery
+                await client.app_ref.state.runs._notices_read(s, run.id, manager["id"], [f"inbox:{live_id}"])
+            assert await inbox.pending_count(s, manager["id"]) == 0
+            assert live not in context.render_message(message)
+        runs = client.app_ref.state.runs
+        if restart:
+            await runs._recover_interrupted()
+        else:
+            await runs._finish(run.id, run_manager.Outcome(error="Provider failed"))
 
-    client.portal.call(interrupt_and_restart)
+    client.portal.call(interrupt)
     wait_for(lambda: idle(client, pid))
     prompt = runner(client).specs[-1].prompt
-    assert "interrupted by a restart" in prompt and decided in prompt and "Check whether it is already done" in prompt
+    if restart:
+        assert "interrupted by a restart" in prompt
+    assert decided in prompt and prompt.count(live) == 1 and "Check whether it is already done" in prompt
+
+
+@pytest.mark.parametrize("restart", [True, False])
+def test_a_message_a_job_wait_brought_comes_again_when_the_turn_does_not_finish(client, project, restart):
+    """A teammate's message ended a member's wait for a job and came with the wait's result (#202). The turn then
+    failed: the message was read but lost. It is kept on the turn like a live notice and comes back."""
+    from plainboard.db import sessionmaker
+    from plainboard.models import Message, Run
+    from plainboard.services import agents as agent_service
+    from plainboard.orchestration import inbox, run_manager
+
+    pid = project["id"]
+    dev = make_dev(client, pid)
+    text = "Message from Manager: your branch failed, stop waiting."
+
+    async def wait_then_fail():
+        async with sessionmaker()() as s:
+            run = Run(project_id=pid, agent_id=dev["id"], trigger="chat", input_text="Deploy it", status="running")
+            s.add(run)
+            await s.commit()
+            conv = await agent_service.conversation_for(s, dev["id"])
+            s.add(Message(conversation_id=conv.id, role="user", kind="text", content="Deploy it", run_id=run.id))
+            await s.commit()
+            await inbox.push(s, dev["id"], text)
+            assert await client.app_ref.state.runs.news(s, dev["id"], run.id) == [text]
+            assert await inbox.pending_count(s, dev["id"]) == 0
+        runs = client.app_ref.state.runs
+        if restart:
+            await runs._recover_interrupted()
+        else:
+            await runs._finish(run.id, run_manager.Outcome(error="Provider failed"))
+
+    client.portal.call(wait_then_fail)
+    wait_for(lambda: idle(client, pid))
+    assert any(spec.prompt.count(text) == 1 and "Check whether it is already done" in spec.prompt for spec in runner(client).specs)
 
 
 def test_an_interrupted_chat_turn_of_a_member_is_answered_after_the_restart(client, project):
@@ -457,6 +508,65 @@ def test_messages_reach_a_teammate_with_its_next_turn_and_share_it(client, proje
     prompt = runner(client).specs[-1].prompt
     assert "Message from Manager (Project Manager): first" in prompt and "Message from Manager (Project Manager): second" in prompt
     assert "reaches nobody" in prompt
+
+
+def test_a_message_reaches_a_working_teammate_in_its_turn(client, project):
+    """#204: the running turn gets the message after its current step; no later turn brings it again."""
+    pid = project["id"]
+    dev = make_dev(client, pid)
+    manager = agents_by_slug(client, pid)["manager"]
+    chat(client, dev["id"], "HOLD\nREAD\nSAY done")
+    wait_for(lambda: any(r["status"] == "running" for r in runs_of(client, pid)))
+    chat(client, manager["id"], "TOOL message_agent " + json.dumps({"agent": "dev", "message": "three variants"}))
+    wait_for(lambda: any(r["agent_id"] == manager["id"] and r["status"] == "succeeded" for r in runs_of(client, pid)))
+    fake = runner(client)
+    assert any("Came in during this turn" in text and "Message from Manager (Project Manager): three variants" in text for _, text in fake.notices)
+    fake.released = True
+    wait_for(lambda: idle(client, pid))
+    assert sorted(r["trigger"] for r in runs_of(client, pid)) == ["chat", "chat"]
+
+
+def test_overlapping_notices_skip_reserved_ids_and_failed_delivery_releases_them(client, project, monkeypatch):
+    import asyncio
+
+    from plainboard.db import sessionmaker
+    from plainboard.models import Agent, Run
+    from plainboard.orchestration import inbox
+
+    manager = agents_by_slug(client, project["id"])["manager"]
+    calls = []
+
+    async def overlap():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def notify(_run_id, _text, *, key):
+            calls.append(key)
+            if len(calls) == 1:
+                started.set()
+                await release.wait()
+                return False
+            return True
+
+        monkeypatch.setattr(runner(client), "notify_run", notify)
+        runs = client.app_ref.state.runs
+        async with sessionmaker()() as s, sessionmaker()() as other:
+            agent = await s.get(Agent, manager["id"])
+            s.add(Run(project_id=project["id"], agent_id=agent.id, trigger="chat", status="running"))
+            first_id = await inbox.push(s, agent.id, "First update")
+            second_id = await inbox.push(s, agent.id, "Second update")
+
+            first = asyncio.create_task(runs._tell_running(s, agent, first_id))
+            try:
+                await started.wait()
+                await runs._tell_running(other, agent, first_id)
+            finally:
+                release.set()
+                await first
+            assert calls == [f"inbox:{first_id},{second_id}"]
+            await runs._tell_running(other, agent, first_id)
+            assert calls == [f"inbox:{first_id},{second_id}"] * 2
+
+    client.portal.call(overlap)
 
 
 def test_compression_resets_session_and_carries_memory(client, project):
@@ -1573,6 +1683,56 @@ def test_the_users_message_ends_a_wait_for_a_job(client, project):
     assert "Stopped waiting for job #1: the user wrote to you." in waited["result_text"]
     assert answer["result_text"] == "hello"
     assert agents_by_slug(client, pid)["manager"]["running_jobs"] == 1 and not client.app_ref.state.runs._job_waiters
+
+
+def test_a_teammates_message_ends_a_wait_for_a_job_and_comes_with_its_result(client, project):
+    # #202: a member sat an hour in wait_job for a deploy that never came; the manager's message waited in its inbox.
+    pid = project["id"]
+    dev = make_dev(client, pid)
+    manager = agents_by_slug(client, pid)["manager"]
+    chat(client, dev["id"], f"TOOL start_job {json.dumps({'command': 'wait-for-deploy.sh', 'wait_minutes': 5})}")
+    wait_for(lambda: bool(client.app_ref.state.runs._job_waiters))
+    chat(client, manager["id"], 'TOOL message_agent {"agent": "dev", "message": "Your branch failed, stop waiting."}')
+    wait_for(lambda: idle(client, pid))
+    (waited,) = [r for r in runs_of(client, pid, agent_id=dev["id"]) if r["trigger"] == "chat"]
+    assert "Stopped waiting for job #1: a message from Manager came in." in waited["result_text"]
+    assert "Came in while you waited:\nMessage from Manager" in waited["result_text"] and "stop waiting" in waited["result_text"]
+    # Read in that turn: no later turn brings it again.
+    assert not any("Your branch failed" in s.prompt for s in runner(client).specs[1:] if s.prompt.startswith("Updates"))
+
+
+def test_wait_job_is_bounded_per_turn(client, project, monkeypatch):
+    from plainboard.tools import jobs as job_tools
+
+    pid = project["id"]
+    dev = make_dev(client, pid)
+    chat(client, dev["id"], f"TOOL start_job {json.dumps({'command': 'wait-for-deploy.sh'})}")
+    wait_for(lambda: idle(client, pid))
+    monkeypatch.setattr(job_tools, "TURN_JOB_WAIT_SECONDS", 0)
+    chat(client, dev["id"], 'TOOL wait_job {"id": 1}')
+    wait_for(lambda: idle(client, pid))
+    result = runs_of(client, pid, agent_id=dev["id"])[0]["result_text"]
+    assert result.startswith("Not waiting: this turn has waited") and "End your turn now" in result
+    assert not client.app_ref.state.runs._job_waiters
+
+    chat(client, dev["id"], 'TOOL start_job {"command": "compile.sh", "wait_minutes": 1}')
+    wait_for(lambda: idle(client, pid))
+    result = runs_of(client, pid, agent_id=dev["id"])[0]["result_text"]
+    assert result.startswith("Job #2 started.") and "End your turn now" in result
+    assert not client.app_ref.state.runs._job_waiters
+
+
+def test_a_wait_for_a_job_stops_at_the_turns_budget(client, project, monkeypatch):
+    """A wait asked for near the end of the budget gets only what is left, not its full minutes."""
+    from plainboard.tools import jobs as job_tools
+
+    pid = project["id"]
+    dev = make_dev(client, pid)
+    monkeypatch.setattr(job_tools, "TURN_JOB_WAIT_SECONDS", 1)
+    chat(client, dev["id"], 'TOOL start_job {"command": "wait-for-deploy.sh", "wait_minutes": 10}')
+    wait_for(lambda: idle(client, pid), timeout=20)
+    result = runs_of(client, pid, agent_id=dev["id"])[0]["result_text"]
+    assert "Job #1 is still running after 1 s." in result
 
 
 def test_the_users_message_ends_a_wait_for_an_answer_which_arrives_later(client, project):

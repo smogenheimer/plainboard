@@ -163,6 +163,26 @@ def test_caches_lose_what_was_not_used_for_a_month_and_old_job_logs_go(ws, tmp_p
     assert {i.what for i in result.items} == {"cache", "logs"}
 
 
+def test_sweep_rechecks_changes_inside_each_output_before_removing_it(ws, tmp_path):
+    from plainboard_protocol import DeleteSpec
+
+    folder = agent(ws, "idle")
+    repo = clone(tmp_path, folder)
+    target, deps = repo / "target", repo / "node_modules"
+    old = time.time() - 4 * 3600
+    for output in (target, deps):
+        for entry in [output, *output.rglob("*")]:
+            os.utime(entry, (old, old))
+    blob = target / "debug" / "blob"
+    blob.write_bytes(b"rebuilt after listing")
+    result = cleanup.delete(DeleteSpec(
+        paths=[str(target), str(deps)], folders=[CleanupFolder(path=str(folder))], unused=True,
+        min_age_seconds={str(target): 3 * 3600, str(deps): 30 * 60},
+    ))
+    assert blob.exists() and not deps.exists()
+    assert result.skipped == [f"{target}: changed too recently"]
+
+
 def test_candidates_say_how_safe_each_is_and_delete_keeps_to_it(ws, tmp_path, monkeypatch):
     from plainboard_protocol import CandidatesSpec, DeleteSpec
 
@@ -217,6 +237,22 @@ def test_candidates_say_how_safe_each_is_and_delete_keeps_to_it(ws, tmp_path, mo
     result = cleanup.delete(DeleteSpec(paths=asked, folders=folders, force=True))
     assert not busy_target.exists() and not scratch.exists()
     assert work.exists() and gone.exists() and (home / "tools").exists() and (work / "x" / "src.rs").exists()  # never with unpushed work or tools
+
+
+def test_a_build_output_no_process_uses_goes_also_while_its_agent_works(ws, tmp_path, monkeypatch):
+    from plainboard_protocol import CandidatesSpec, DeleteSpec
+
+    folder = agent(ws, "busy")
+    repo = clone(tmp_path, folder)
+    target, deps = repo / "target", repo / "node_modules"
+    monkeypatch.setattr(cleanup, "_opened", lambda: [str(deps / "left-pad" / "blob")])  # a server has a file of it open
+    folders = [CleanupFolder(path=str(folder), busy=True)]
+    found = {c.path: c for c in cleanup.candidates(CandidatesSpec(folders=folders, home=False), sizes=False)}
+    assert (found[str(target)].safety, found[str(target)].unused, found[str(deps)].unused) == ("busy", True, False)
+
+    result = cleanup.delete(DeleteSpec(paths=[str(target), str(deps), str(repo)], folders=folders, unused=True))
+    assert [i.path for i in result.items] == [str(target)] and deps.exists() and (repo / "src.rs").exists()
+    assert f"{deps}: in use" in result.skipped
 
 
 def test_candidates_say_which_agent_folders_name_them_and_what_they_hold(ws, tmp_path, monkeypatch):
@@ -533,3 +569,30 @@ def test_an_entry_that_cannot_be_read_is_named_not_dropped(tmp_path, monkeypatch
     unknown: list = []
     assert cleanup.repos(tmp_path / "work", unknown=unknown) == [tmp_path / "work" / "other"]
     assert [(path, "Input/output error" in why) for path, why in unknown] == [(child, True)]
+
+
+def test_the_age_gate_does_not_decide_on_half_a_scan(tmp_path, monkeypatch):
+    """A part of a build output that cannot be looked at makes the strict scan fail (the sweep then skips the output);
+    a file deleted meanwhile does not. The lenient scan passes over both."""
+    from plainboard_runner import cleanup as cleanup_mod
+
+    out = tmp_path / "target"
+    (out / "deps").mkdir(parents=True)
+    (out / "deps" / "locked").write_text("x")
+    (out / "deps" / "gone").write_text("x")
+    real = os.lstat
+
+    def lstat(p, *a, **kw):
+        name = os.path.basename(p)
+        if name == "locked":
+            raise PermissionError(13, "Permission denied", p)
+        if name == "gone":
+            raise FileNotFoundError(2, "No such file", p)
+        return real(p, *a, **kw)
+
+    monkeypatch.setattr(cleanup_mod.os, "lstat", lstat)
+    assert cleanup_mod._newest(out) > 0
+    with pytest.raises(PermissionError):
+        cleanup_mod._newest(out, strict=True)
+    (out / "deps" / "locked").unlink()
+    assert cleanup_mod._newest(out, strict=True) > 0

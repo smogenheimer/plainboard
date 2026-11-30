@@ -51,6 +51,26 @@ def test_mock_run_streams_events(workspaces):
     assert (workspaces / "p" / "a").is_dir()
 
 
+def test_failed_stream_reports_read_notices_but_not_pending_ones(workspaces, monkeypatch):
+    from plainboard_runner import main, notices
+
+    provider = main.get_provider("mock")
+
+    async def run(spec, _bridge):
+        notices.mark_read(spec.run_id, [("delivered", "read")])
+        notices.push(spec.run_id, "still waiting", key="pending")
+        if spec.prompt:
+            raise RuntimeError("provider failed after delivery")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(provider, "run", run)
+    monkeypatch.setattr(main, "get_provider", lambda _name: provider)
+    with TestClient(app).stream("POST", "/runs", json=run_spec(workspaces, "Go")) as resp:
+        events = [parse_event(line) for line in resp.iter_lines() if line]
+    assert [event.type for event in events] == ["error", "notices_read"]
+    assert events[-1].keys == ["read"]
+
+
 def test_workspace_outside_root_is_rejected(workspaces):
     spec = run_spec(workspaces, "SAY x")
     spec["workspace"]["path"] = "/etc"

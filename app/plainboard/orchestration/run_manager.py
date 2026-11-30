@@ -48,6 +48,7 @@ from ..models import (
     Decision,
     DocProposal,
     DocSite,
+    InboxItem,
     Job,
     JobStatus,
     Message,
@@ -237,6 +238,7 @@ class RunManager:
         self._busy_agents: set[int] = set()
         self._job_news: set[int] = set()  # agents whose open assignment has a job result they have not read yet
         self._comment_news: dict[int, set[int]] = {}  # agent -> its open assignments with a ticket comment it has not read yet
+        self._told: dict[int, set[int]] = {}  # agent -> inbox items its running turn was sent as a notice and has not got yet
         self._job_waits: dict[int, float] = {}  # run id -> seconds its turn spent waiting for jobs
         self._active_job_waits: dict[int, tuple[int, float]] = {}  # run id -> count and start of its pause
         self._tokens: dict[str, RunContext] = {}
@@ -501,7 +503,9 @@ class RunManager:
             now = utcnow()
             interrupted = list((await s.scalars(select(Run).where(Run.status == RunStatus.RUNNING))).all())
             resumed: set[int] = set()
+            returned = {}
             for run in interrupted:
+                returned[run.id] = await self._give_back_updates(s, run)
                 run.status, run.error, run.finished_at = RunStatus.FAILED, RESTARTED, now
                 if run.assignment_id and (a := await s.get(Assignment, run.assignment_id)):
                     # A restart is not a failure of the work: the assignment stays open and its agent
@@ -517,10 +521,9 @@ class RunManager:
             await s.commit()
             for run in interrupted:
                 try:
-                    given_back = await self._give_back_updates(s, run)
                     await flow_log.record(
                         s, run.project_id, "run.interrupted", agent_id=run.agent_id, run_id=run.id, assignment_id=run.assignment_id, task_id=run.task_id,
-                        trigger=str(run.trigger), resumed=run.id in resumed, updates_given_back=given_back,
+                        trigger=str(run.trigger), resumed=run.id in resumed, updates_given_back=returned[run.id],
                     )  # fmt: skip
                     if run.id in resumed:
                         held = await scratchpad_service.current(s, run.agent_id, run.assignment_id)
@@ -533,20 +536,27 @@ class RunManager:
             await self._adopt_orphans(s)
 
     async def _give_back_updates(self, s: AsyncSession, run: Run, member: bool = False) -> int:
-        """A manager turn that took updates from the inbox but did not finish (a restart, a failure): they go
-        back to its inbox, so that none is lost, a user's decision say (#185). Marked, so it checks what is
-        already done. Returns how many came back the first time (one back a second time wakes nobody).
+        """Return live updates from any unfinished turn and initial updates from a manager turn (#185).
+        Mark them so the agent checks what is already done. Returns how many came back the first time (one back a second time wakes nobody).
 
         ``member``: also for a member's turn. Its updates are otherwise in its session; when that is lost and
         the assignment goes on in a new one, the new one never saw them (a comment on its ticket, say)."""
         agent = await s.get(Agent, run.agent_id)
-        if agent is None or not (agent.is_manager or member):
+        if agent is None or (message := await self._prompt_message(s, run.id)) is None:
             return 0
-        meta = await s.scalar(select(Message.meta).where(Message.run_id == run.id, Message.role == "user", Message.kind == "text").order_by(Message.id).limit(1))
-        updates = [u for u in (meta or {}).get("inbox") or [] if not u.startswith((prompts.RESTART_NOTE, prompts.LOST_NOTE))]
+        meta = message.meta or {}
+        updates = list(meta.get("inbox") or []) if agent.is_manager or member else []
+        # Live notices were delivered mid-turn. Keep them out of the chat prefix (meta["inbox"]).
+        if live := meta.get("live_inbox"):
+            updates.extend(live)
+            message.meta = {k: v for k, v in meta.items() if k != "live_inbox"}
+        updates = [u for u in updates if not u.startswith((prompts.RESTART_NOTE, prompts.LOST_NOTE))]
         for item in updates:
-            await inbox.push(s, agent.id, item if item.startswith(prompts.UNFINISHED) else prompts.UNFINISHED + item)
+            s.add(InboxItem(agent_id=agent.id, text=item if item.startswith(prompts.UNFINISHED) else prompts.UNFINISHED + item))
         return sum(not u.startswith(prompts.UNFINISHED) for u in updates)
+
+    async def _prompt_message(self, s: AsyncSession, run_id: int) -> Message | None:
+        return await s.scalar(select(Message).where(Message.run_id == run_id, Message.role == "user", Message.kind == "text").order_by(Message.id).limit(1))
 
     async def _adopt_orphans(self, s: AsyncSession) -> None:
         """An assignment that waits but has no turn would wait for ever, and block further work on its
@@ -957,9 +967,75 @@ class RunManager:
             raise ServiceError("You cannot message yourself")
         if not target.enabled:
             raise ServiceError(f"Agent '{target.name}' is disabled")
-        await inbox.push(s, target.id, prompts.message_update(caller, text))
+        first = await inbox.push(s, target.id, prompts.message_update(caller, text))
         await self.hold_for_message(s, target, caller.name, text)
         await self.request_wake(s, target.id)
+        if not await self.end_job_wait(s, target, f"a message from {caller.name} came in"):  # else the wait's result brings it
+            await self._tell_running(s, target, first)
+
+    async def _tell_running(self, s: AsyncSession, agent: Agent, first_id: int) -> None:
+        """A working agent gets a message (and what came with it) after its current step instead of after its
+        whole turn (#204). It counts as read only once the runner says the agent got it (``_notices_read``);
+        what the turn does not get (it ends first, a runner without notice keys) its next turn brings as before."""
+        busy_run = await s.scalar(select(Run.id).where(Run.agent_id == agent.id, Run.status == RunStatus.RUNNING).limit(1))
+        if not busy_run or not self.runners.notice_keys(self.runners.runner_id(agent.project_id)):
+            return
+        items = [(i, text) for i, text in await inbox.unread_since(s, agent.id, first_id) if i not in self._told.get(agent.id, ())]
+        if not items:
+            return
+        key = "inbox:" + ",".join(str(i) for i, _ in items)
+        reserved = self._told.setdefault(agent.id, set())
+        ids = {i for i, _ in items}
+        reserved.update(ids)
+        delivered = False
+        try:
+            delivered = await self.runners.of(agent.project_id).notify_run(busy_run, prompts.message_notice([text for _, text in items]), key=key)
+        finally:
+            if not delivered:
+                reserved.difference_update(ids)
+
+    async def _notices_read(self, s: AsyncSession, run_id: int, agent_id: int, keys: list[str]) -> None:
+        """The runner says the turn got these notices: they are read, and kept for recovery."""
+        ids = {int(i) for key in keys if key.startswith("inbox:") for i in key.removeprefix("inbox:").split(",") if i.isdigit()}
+        if not ids:
+            return
+        await self._take_for_turn(s, run_id, agent_id, ids=ids)
+        self._told.get(agent_id, set()).difference_update(ids)
+
+    async def _take_for_turn(self, s: AsyncSession, run_id: int | None, agent_id: int, ids: set[int] | None = None, exclude: set[int] | None = None) -> list[str]:
+        """Inbox updates a running turn takes in mid-turn (a notice, a wait's result): read, and in the same commit kept
+        on the turn's prompt (``live_inbox``), so a turn that does not finish gives them back (``_give_back_updates``)."""
+        message = await self._prompt_message(s, run_id) if run_id is not None else None
+        items = await inbox.consume_items(s, agent_id, ids=ids, exclude=exclude, commit=False)
+        if items and message is not None:
+            meta = message.meta or {}
+            message.meta = {**meta, "live_inbox": [*(meta.get("live_inbox") or []), *(item.text for item in items)]}
+        await s.commit()
+        if items and not await inbox.pending_count(s, agent_id):
+            self._job_news.discard(agent_id)
+            self._comment_news.pop(agent_id, None)
+        return [item.text for item in items]
+
+    async def end_job_wait(self, s: AsyncSession, agent: Agent, reason: str) -> bool:
+        """Something for the agent is in its inbox while its turn sits in a wait for a job: end that wait, so
+        the turn reads it now instead of after the job (#202). The wait's result carries the inbox (``news``)."""
+        busy_run = await s.scalar(select(Run.id).where(Run.agent_id == agent.id, Run.status == RunStatus.RUNNING).limit(1))
+        if busy_run and (ended := self._end_waits(busy_run, reason, asks=False)):
+            await flow_log.record(s, agent.project_id, "wait.ended", agent_id=agent.id, run_id=busy_run, waits=ended, by=reason)
+            return True
+        return False
+
+    async def news(self, s: AsyncSession, agent_id: int, run_id: int | None) -> list[str]:
+        """The agent's inbox, taken by its running turn (a wait for a job ended): its next turn does not bring it again,
+        unless this turn does not finish. Not what was sent to the turn as a notice: that comes after the current step anyway."""
+        return await self._take_for_turn(s, run_id, agent_id, exclude=self._told.get(agent_id))
+
+    def job_waited(self, run_id: int | None) -> float:
+        """Seconds the turn has waited for jobs so far."""
+        if run_id is None:
+            return 0.0
+        active = self._active_job_waits.get(run_id)
+        return self._job_waits.get(run_id, 0.0) + (time.monotonic() - active[1] if active else 0.0)
 
     async def hold_for_message(self, s: AsyncSession, target: Agent, sender: str, text: str) -> list[str]:
         """A member got a message (a teammate's, a question, the user's) while branches it handed over have
@@ -1814,6 +1890,7 @@ class RunManager:
             self._job_waits.pop(run_id, None)
             self._unread.pop(run_id, None)
             self._interrupts.pop(run_id, None)
+            self._told.pop(agent_id, None)  # what it did not get stays in its inbox for the next turn
             self._busy_agents.discard(agent_id)
             self._wake.set()
             try:
@@ -2092,6 +2169,8 @@ class RunManager:
                 elif event.type == "limits" and ctx.account_key:
                     await limits_service.record(s, ctx.account_key, event.windows, complete=event.complete, covers=event.covers)
                     outcome.limited = outcome.limited or any(w.status == "rejected" for w in event.windows)
+                elif event.type == "notices_read":
+                    await self._notices_read(s, ctx.run_id, ctx.agent_id, event.keys)
                 elif event.type == "compaction":
                     marker = self.context.provider_compacted(conv, event.tokens_before)
                     marker.run_id = ctx.run_id
@@ -2187,6 +2266,9 @@ class RunManager:
                         limit_attempt = (tries, retries)
                     else:
                         run.error = f"{LIMIT_RETRIES_EXHAUSTED}: cut off by a usage limit or an overload {tries} times ({truncate(run.error or '', 300)})"
+            # A lost session is continued by _after_run, which wakes the member itself.
+            new_session = run.assignment_id is not None and _session_lost(run.error)
+            given_back = await self._give_back_updates(s, run, member=new_session) if run.status == RunStatus.FAILED else 0
             await s.commit()
             if run.status != RunStatus.SUCCEEDED and conv and not run.retrying_limit:  # a wait is no error: its one notice comes with _limit_wait
                 await self._add_message(
@@ -2199,9 +2281,7 @@ class RunManager:
                     meta={"limit": True} if run.limited else {},
                 )
             bus.publish(run.project_id, "run.upserted", RunOut.model_validate(run))
-            # An assignment whose session is lost goes on in a new one (_after_run), which wakes the agent itself.
-            new_session = run.assignment_id is not None and _session_lost(run.error)
-            if run.status == RunStatus.FAILED and await self._give_back_updates(s, run, member=new_session) and run.error != LOST and not new_session:
+            if given_back and run.error != LOST and not new_session:
                 if project := await s.get(Project, run.project_id):
                     await self._maybe_wake(s, project, run.agent_id)
             try:

@@ -91,6 +91,36 @@ def _cwds(proc: Path = Path("/proc")) -> set[str]:
     return found
 
 
+def _opened(proc: Path = Path("/proc")) -> list[str]:
+    """What the processes here use: their working directories, programs and open files."""
+    found: list[str] = []
+    try:
+        entries = [e for e in proc.iterdir() if e.name.isdigit()]
+    except OSError:
+        return found
+    for entry in entries:
+        links = [entry / "cwd", entry / "exe"]
+        try:
+            links += [entry / "fd" / fd for fd in os.listdir(entry / "fd")]
+        except OSError:
+            pass
+        for link in links:
+            try:
+                target = os.readlink(link)
+            except OSError:
+                continue
+            if target.startswith("/"):
+                found.append(target.removesuffix(" (deleted)"))
+    return found
+
+
+def _unused(path: Path, cwds: set[str], opened: list[str]) -> bool:
+    """No process works in a build output or in the folder it is in (a build there, a server it runs), runs a program
+    from it or has a file in it open (cargo's lock while it builds, a test binary): it may go even while its agent works."""
+    inside, parent = str(path), str(path.parent)
+    return not any(_within(c, parent) for c in cwds) and not any(_within(o, inside) for o in opened)
+
+
 def busy_folders(proc: Path = Path("/proc")) -> set[str]:
     """The agent folders some process works in right now."""
     return {folder for cwd in _cwds(proc) if (folder := folder_of(cwd))}
@@ -321,15 +351,24 @@ def trim_cache(root: Path, older_than: float) -> int:
 TMP_OWN = ("plainboard-", "systemd-private-", "tmux-", "ssh-", "snap-private")  # the runner's own (sign-ins), the system's, live sessions
 
 
-def _newest(path: Path) -> float:
-    """The newest change of the path or of anything in it."""
+def _newest(path: Path, strict: bool = False) -> float:
+    """The newest change of the path or of anything in it. ``strict``: a part that cannot be looked at raises
+    (OSError) instead of being passed over, so an age gate never decides on half a scan. Gone meanwhile counts
+    in neither case: what was deleted is no newer work."""
+
+    def unreadable(exc: OSError) -> None:
+        if strict and not isinstance(exc, FileNotFoundError):
+            raise exc
+
     newest = path.lstat().st_mtime
-    for dirpath, dirnames, files in os.walk(path):
+    for dirpath, dirnames, files in os.walk(path, onerror=unreadable):
         for name in dirnames + files:
             try:
                 newest = max(newest, os.lstat(os.path.join(dirpath, name)).st_mtime)
-            except OSError:
+            except FileNotFoundError:
                 pass
+            except OSError as exc:
+                unreadable(exc)
     return newest
 
 
@@ -822,6 +861,7 @@ def candidates(spec: CandidatesSpec, only: set[str] | None = None, sizes: bool =
     found: list[CleanupCandidate] = []
     cwds = _cwds()
     in_use = {folder_of(c) for c in cwds}
+    opened = _opened()
 
     def wanted(path: Path) -> bool:
         return only is None or any(_within(p, str(path)) or _within(str(path), p) for p in only)
@@ -843,7 +883,7 @@ def candidates(spec: CandidatesSpec, only: set[str] | None = None, sizes: bool =
                     safety, why = _work_state(extra, entry.busy, cwds)
                     found.append(CleanupCandidate(path=str(extra), what="workdir", safety=safety, why=why))  # type: ignore[arg-type]
         for path in build_outputs(folder, "hard"):
-            found.append(CleanupCandidate(path=str(path), what="build", safety="busy" if busy else "safe"))
+            found.append(CleanupCandidate(path=str(path), what="build", safety="busy" if busy else "safe", unused=_unused(path, cwds, opened)))
 
     home = Path.home()
     tools = {str(home / rel): tool for rel, (tool, _) in TOOL_CACHES.items()}
@@ -878,7 +918,11 @@ def candidates(spec: CandidatesSpec, only: set[str] | None = None, sizes: bool =
             busy = any(_within(c, str(unit)) for c in cwds)
             for out in build_outputs(unit, "hard"):
                 if exact(out):
-                    found.append(CleanupCandidate(path=str(out), what="build", safety="busy" if busy else "safe", why="a process works in it" if busy else "", parent=str(path)))
+                    found.append(
+                        CleanupCandidate(
+                            path=str(out), what="build", safety="busy" if busy else "safe", why="a process works in it" if busy else "", parent=str(path), unused=_unused(out, cwds, opened)
+                        )
+                    )
 
     if sizes:
         measured = _measure([Path(c.path) for c in found], _until(deadline))
@@ -952,7 +996,7 @@ def trim(spec: TrimSpec) -> CleanupResult:
 
 def delete(spec: DeleteSpec) -> CleanupResult:
     """Delete chosen candidates: each is looked at again first. Busy and unsure ones only with ``force``,
-    never what holds unpushed work."""
+    never what holds unpushed work. ``unused``: only build outputs no process uses now, whatever their agent does."""
     paths = [os.path.normpath(os.path.expanduser(p)) for p in spec.paths]
     found = {c.path: c for c in candidates(CandidatesSpec(folders=spec.folders), only=set(paths), sizes=False)}
     result = CleanupResult()
@@ -962,6 +1006,19 @@ def delete(spec: DeleteSpec) -> CleanupResult:
             result.skipped.append(f"{path}: gone already" if not os.path.lexists(path) else f"{path}: not a cleanup candidate (list_cleanup shows what can go)")
         elif c.safety == "keep":
             result.skipped.append(f"{path}: kept, {c.why}")
+        elif spec.unused and (c.what != "build" or not c.unused):
+            result.skipped.append(f"{path}: in use" if c.what == "build" else f"{path}: no build output")
+        elif spec.unused:
+            if (min_age := spec.min_age_seconds.get(path)) is not None:
+                try:
+                    newest = _newest(Path(path), strict=True)
+                except OSError:
+                    result.skipped.append(f"{path}: could not check age")
+                    continue
+                if time.time() - newest < min_age:
+                    result.skipped.append(f"{path}: changed too recently")
+                    continue
+            _remove([Path(path)], c.what, result)
         elif c.safety != "safe" and not spec.force:
             result.skipped.append(f"{path}: {c.safety}{', ' + c.why if c.why else ''}; force=true deletes it anyway")
         elif c.what == "workdir":

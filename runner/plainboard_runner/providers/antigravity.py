@@ -1336,6 +1336,15 @@ class EventMapper:
 # ---------------------------------------------------------------------------
 
 
+def _settle_steer(run_id: str, fut: asyncio.Future[Any], pending: list[tuple[str, str]]) -> None:
+    """A steering request ended: its notices count as read, or go back to wait for the next step or turn."""
+    if not fut.cancelled() and fut.exception() is None:
+        notices.mark_read(run_id, pending)
+        return
+    for text, key in pending:
+        notices.push(run_id, text, key=key)
+
+
 class TurnRunner:
     """Runs one PlainBoard turn on an Antigravity ACP session."""
 
@@ -1363,16 +1372,19 @@ class TurnRunner:
             return
         # agy 1.5.0+ supports steering an active turn with a follow-up session/prompt without killing subagents.
         if self.server.version is None or self.server.version >= PROMPT_STEERING_VERSION:
-            pending = notices.drain(run_id)
+            pending = notices.take(run_id)
             try:
                 fut = self.server.start_request(
                     "session/prompt",
-                    {"sessionId": self.mapper.session_id, "prompt": [{"type": "text", "text": "\n\n".join(pending)}]},
+                    {"sessionId": self.mapper.session_id, "prompt": [{"type": "text", "text": "\n\n".join(text for text, _ in pending)}]},
                 )
                 self._steers.append(fut)
             except Exception:
-                for text in pending:
-                    notices.push(run_id, text)
+                for text, key in pending:
+                    notices.push(run_id, text, key=key)
+            else:
+                # The request is written in the background: the agent has the notices only once it is accepted.
+                fut.add_done_callback(lambda f, pending=pending: _settle_steer(run_id, f, pending))
 
     def _resume_prompt(self) -> str:
         self.interrupted = False

@@ -29,6 +29,7 @@ from plainboard_protocol import (
     AssistantTextEvent,
     CheckResult,
     CompactionEvent,
+    NoticesReadEvent,
     CompletionResult,
     CompletionSpec,
     ErrorEvent,
@@ -110,6 +111,7 @@ class FakeRunner:
         self.sign_in_outbox = {}
         self.completions: list[CompletionSpec] = []
         self.notices: list[tuple[int, str]] = []
+        self.notice_keys: list[tuple[int, str]] = []  # notices whose reading a turn reports (READ)
         self.limit_windows: list[LimitWindow] = []
         self.limit_calls: list = []
         self.limit_plans: dict[str, tuple[str, float | None]] = {}  # by token: the plan the provider names
@@ -218,6 +220,10 @@ class FakeRunner:
                     yield LimitsEvent(windows=[LimitWindow(name=name, utilization=1.0, resets_at=int(time.time()) + int(resets_in), status="rejected")])
                     yield ResultEvent(session_id=session_id, is_error=True, error="You've hit your limit")
                     return
+            elif line == "READ":  # the agent got the notices with a key sent to this turn so far
+                keys = [key for run_id, key in self.notice_keys if run_id == int(spec.run_id)]
+                self.notice_keys = [(run_id, key) for run_id, key in self.notice_keys if run_id != int(spec.run_id)]
+                yield NoticesReadEvent(keys=keys)
             elif line.startswith("COMPACT "):
                 yield CompactionEvent(tokens_before=int(line.split()[1]))
             elif line == "BREAK" or (line == "BREAK_ONCE" and spec.run_id not in self.emptied):
@@ -266,8 +272,10 @@ class FakeRunner:
         complete = provider in ("codex", "antigravity") or (provider == "opencode_go" and len(windows) == 3)
         return LimitsEvent(windows=windows, complete=complete, plan=plan, plan_size=size, models=models)
 
-    async def notify_run(self, run_id: int, text: str, urgent: bool = False) -> bool:
+    async def notify_run(self, run_id: int, text: str, urgent: bool = False, key: str = "") -> bool:
         self.notices.append((run_id, text))
+        if key:
+            self.notice_keys.append((run_id, key))
         return True
 
     async def start_job(self, spec: JobSpec) -> JobState:
@@ -591,7 +599,7 @@ class FakeRunner:
             c = found.get(path)
             if c is None:
                 result.skipped.append(f"{path}: gone already")
-            elif c.safety == "keep" or (c.safety != "safe" and not spec.force):
+            elif c.safety == "keep" or (spec.unused and not (c.what == "build" and c.unused)) or (c.safety != "safe" and not spec.force and not spec.unused):
                 result.skipped.append(f"{path}: {c.safety}")
             else:
                 result.items.append(CleanedItem(path=path, what=c.what, bytes=c.bytes))
