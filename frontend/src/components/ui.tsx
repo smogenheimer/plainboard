@@ -107,8 +107,10 @@ export function IconButton({ label, className, ...rest }: ButtonHTMLAttributes<H
 }
 
 // text-base on phones prevents iOS from zooming into focused inputs.
-const fieldBase =
-  "w-full rounded-sm bg-transparent px-2.5 text-fg ring-1 ring-inset ring-line-2 placeholder:text-fg-3 focus:outline-none focus:ring-2 focus:ring-fg disabled:opacity-60";
+/** A field's look without its width, for a control sized by its content (the board's label filter). */
+export const fieldLook =
+  "rounded-sm bg-transparent px-2.5 text-fg ring-1 ring-inset ring-line-2 placeholder:text-fg-3 focus:outline-none focus:ring-2 focus:ring-fg disabled:opacity-60";
+const fieldBase = clsx("w-full", fieldLook);
 
 export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement>>(function Input({ className, ...rest }, ref) {
   return <input ref={ref} data-part="field" className={clsx(fieldBase, "h-8 touch:h-11", className)} {...rest} />;

@@ -30,12 +30,13 @@ export const LabelFilterContext = createContext<((label: string) => void) | null
 const labelHues: Record<string, number> = { red: 25, orange: 50, amber: 80, green: 150, teal: 190, blue: 250, indigo: 275, purple: 305, pink: 350 };
 
 /** A label: its name, led by a small square in its colour if it has one. */
-export function Label({ colors, label, className, tag }: { colors: Record<string, string>; label: string; className?: string; tag?: boolean }) {
+export function Label({ colors, label, className, tag, children }: { colors: Record<string, string>; label: string; className?: string; tag?: boolean; children?: ReactNode }) {
   const hue = labelHues[colors[label]];
   return (
     <span data-part={tag ? "tag" : undefined} data-hue={hue} style={hue === undefined ? undefined : ({ "--h": hue } as CSSProperties)} className={clsx("inline-flex min-w-0 items-center gap-1.5", className)}>
       {hue !== undefined && <span className="sq-hue size-[7px] shrink-0 rounded-[1px]" />}
       <span className="truncate">{label}</span>
+      {children}
     </span>
   );
 }

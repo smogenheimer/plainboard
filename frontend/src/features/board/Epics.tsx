@@ -34,14 +34,17 @@ export function EpicFilter({ value, onChange }: { value: number | null; onChange
   const epics = useEpics(project.id).data ?? [];
   if (!epics.length && value === null) return null;
   return (
-    <Select value={value ?? ""} onChange={(e) => onChange(e.target.value ? Number(e.target.value) : null)} className="w-40 max-sm:w-28" aria-label={t("epics.filter")}>
-      <option value="">{t("epics.all")}</option>
-      {epics.map((e) => (
-        <option key={e.id} value={e.id}>
-          {`${e.ref} ${e.title}`}
-        </option>
-      ))}
-    </Select>
+    // A wrapper sets the width: a width on the Select itself loses against the field's w-full.
+    <div className="w-40 shrink-0 max-sm:w-24">
+      <Select value={value ?? ""} onChange={(e) => onChange(e.target.value ? Number(e.target.value) : null)} aria-label={t("epics.filter")}>
+        <option value="">{t("epics.all")}</option>
+        {epics.map((e) => (
+          <option key={e.id} value={e.id}>
+            {`${e.ref} ${e.title}`}
+          </option>
+        ))}
+      </Select>
+    </div>
   );
 }
 

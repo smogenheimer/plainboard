@@ -185,9 +185,9 @@ export function Board() {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex h-12 shrink-0 items-center gap-2 px-4">
+      <div className="@container flex h-12 shrink-0 items-center gap-2 px-4">
         <h1 className="mr-2 font-extrabold max-sm:hidden">{t("nav.board")}</h1>
-        <div className="relative min-w-0 flex-1 sm:max-w-56">
+        <div className="relative min-w-0 flex-1 max-sm:min-w-11 sm:max-w-56 sm:min-w-32">
           <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-fg-3" />
           <Input type="search" className="pl-8" placeholder={t("board.filter")} aria-label={t("board.filter")} value={filter} onChange={(e) => setFilter(e.target.value)} />
         </div>
@@ -195,12 +195,12 @@ export function Board() {
         <EpicFilter value={epicShown} onChange={setEpicFilter} />
         <div className="hidden flex-1 sm:block" />
         {isOwner && (
-          <Button variant="ghost" className="max-sm:w-11 max-sm:px-0" icon={<Columns3 className="size-4" />} aria-label={t("board.columns.title")} onClick={() => setColumnsOpen(true)}>
-            <span className="label-line max-sm:hidden">{t("board.columns.title")}</span>
+          <Button variant="ghost" className="@max-4xl:aspect-square @max-4xl:px-0" icon={<Columns3 className="size-4" />} aria-label={t("board.columns.title")} onClick={() => setColumnsOpen(true)}>
+            <span className="label-line @max-4xl:hidden">{t("board.columns.title")}</span>
           </Button>
         )}
-        <Button variant="ghost" className="max-sm:w-11 max-sm:px-0" icon={<Archive className="size-4" />} aria-label={t("archive.title")} onClick={() => setArchiveOpen(true)}>
-          <span className="label-line max-sm:hidden">{t("archive.title")}</span>
+        <Button variant="ghost" className="@max-4xl:aspect-square @max-4xl:px-0" icon={<Archive className="size-4" />} aria-label={t("archive.title")} onClick={() => setArchiveOpen(true)}>
+          <span className="label-line @max-4xl:hidden">{t("archive.title")}</span>
         </Button>
         {canWrite && (
           <Button variant="primary" className="max-sm:w-11 max-sm:px-0" icon={<Plus className="size-4" />} aria-label={t("board.addTicket")} onClick={() => (manager ? setRequesting(true) : setAdding("backlog"))}>

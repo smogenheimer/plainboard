@@ -1,9 +1,9 @@
 import clsx from "clsx";
-import { Check, Tag, X } from "lucide-react";
+import { Check, ChevronDown, Tag, X } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Button } from "../../components/ui";
-import { Label } from "./TaskCard";
+import { fieldLook } from "../../components/ui";
+import { Label, TAG } from "./TaskCard";
 
 /** The board's label filter (#38): pick labels from those on the board; a ticket shows if it carries any of them. */
 export function LabelFilter({
@@ -43,35 +43,44 @@ export function LabelFilter({
 
   return (
     <div ref={ref} className="relative shrink-0">
-      <Button
-        variant="ghost"
-        className="max-sm:w-11 max-sm:px-0"
-        icon={<Tag className="size-4" />}
+      {/* Looks like the filter fields beside it (search, epics): a field with a chevron, the count as a tag. */}
+      <button
+        type="button"
+        data-part="field"
+        className={clsx(fieldLook, "flex h-8 cursor-pointer items-center gap-2 touch:h-11", open && "ring-2 ring-fg")}
         aria-label={t("board.labelFilter.title")}
         aria-expanded={open}
         aria-controls={open ? popup : undefined}
         onClick={() => setOpen(!open)}
       >
-        <span className="label-line max-sm:hidden">
-          {t("board.labelFilter.title")}
-          {selected.length > 0 && ` · ${selected.length}`}
-        </span>
-      </Button>
+        <Tag className={clsx("size-4 shrink-0 text-fg-3", selected.length > 0 && "max-sm:hidden")} />
+        <span className="@max-4xl:hidden">{t("board.labelFilter.title")}</span>
+        {selected.length > 0 && (
+          <span data-part="tag" className={clsx(TAG, "text-fg-2 tabular-nums ring-line")}>
+            {selected.length}
+          </span>
+        )}
+        <ChevronDown className={clsx("size-3.5 shrink-0 text-fg-3 transition-transform @max-4xl:hidden", open && "rotate-180")} />
+      </button>
       {open && (
         // A disclosure of checkboxes: Tab moves between them, Space ticks one, Escape closes.
         <div
           id={popup}
           role="group"
+          data-part="menu"
           aria-label={t("board.labelFilter.title")}
-          className="scroll-thin absolute top-full left-0 z-40 mt-1 max-h-80 w-56 overflow-y-auto rounded-sm bg-bg py-1 shadow-lg ring-1 ring-line-2"
+          className="scroll-thin absolute top-full left-0 z-40 mt-1 max-h-72 w-56 overflow-y-auto rounded-sm bg-bg p-1 text-fg shadow-lg ring-1 ring-line-2"
         >
           {labels.length === 0 && (
-            <p className="px-3 py-2 text-fg-3">{t("board.labelFilter.none")}</p>
+            <p className="px-2 py-1.5 text-fg-3">{t("board.labelFilter.none")}</p>
           )}
           {labels.map((label) => (
             <label
               key={label}
-              className="flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left hover:bg-sunk has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-fg has-[:focus-visible]:-outline-offset-2 has-[:focus-visible]:outline-solid"
+              className={clsx(
+                "flex w-full cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-left hover:bg-sunk touch:py-3 has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-fg has-[:focus-visible]:-outline-offset-2 has-[:focus-visible]:outline-solid",
+                selected.includes(label) && "font-semibold",
+              )}
             >
               <input
                 type="checkbox"
@@ -79,13 +88,8 @@ export function LabelFilter({
                 checked={selected.includes(label)}
                 onChange={() => toggle(label)}
               />
-              <Check
-                className={clsx(
-                  "size-4 shrink-0",
-                  !selected.includes(label) && "invisible",
-                )}
-              />
-              <Label colors={colors} label={label} />
+              <Label colors={colors} label={label} className="flex-1" />
+              {selected.includes(label) && <Check className="size-3.5 shrink-0 text-fg" />}
             </label>
           ))}
         </div>
@@ -112,20 +116,16 @@ export function LabelChips({
       className="flex flex-wrap items-center gap-1.5 px-4 pb-2"
     >
       {selected.map((label) => (
-        <span
-          key={label}
-          className="inline-flex h-6 min-w-0 items-center gap-1 rounded-sm pr-0.5 pl-2 ring-1 ring-line"
-        >
-          <Label colors={colors} label={label} />
+        <Label key={label} tag colors={colors} label={label} className={clsx(TAG, "pr-0.5! text-fg-2 ring-line")}>
           <button
             type="button"
-            className="rounded-sm p-0.5 text-fg-3 hover:bg-sunk hover:text-fg"
+            className="-mr-px rounded-sm p-0.5 opacity-70 hover:opacity-100"
             aria-label={t("board.labelFilter.remove", { label })}
             onClick={() => onChange(selected.filter((l) => l !== label))}
           >
-            <X className="size-3.5" />
+            <X className="size-3" />
           </button>
-        </span>
+        </Label>
       ))}
       <button
         type="button"
