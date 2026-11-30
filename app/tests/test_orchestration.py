@@ -459,6 +459,22 @@ def test_messages_reach_a_teammate_with_its_next_turn_and_share_it(client, proje
     assert "reaches nobody" in prompt
 
 
+def test_a_message_reaches_a_working_teammate_in_its_turn(client, project):
+    """#204: the running turn gets the message after its current step; no later turn brings it again."""
+    pid = project["id"]
+    dev = make_dev(client, pid)
+    manager = agents_by_slug(client, pid)["manager"]
+    chat(client, dev["id"], "HOLD\nREAD\nSAY done")
+    wait_for(lambda: any(r["status"] == "running" for r in runs_of(client, pid)))
+    chat(client, manager["id"], "TOOL message_agent " + json.dumps({"agent": "dev", "message": "three variants"}))
+    wait_for(lambda: any(r["agent_id"] == manager["id"] and r["status"] == "succeeded" for r in runs_of(client, pid)))
+    fake = runner(client)
+    assert any("Came in during this turn" in text and "Message from Manager (Project Manager): three variants" in text for _, text in fake.notices)
+    fake.released = True
+    wait_for(lambda: idle(client, pid))
+    assert sorted(r["trigger"] for r in runs_of(client, pid)) == ["chat", "chat"]
+
+
 def test_compression_resets_session_and_carries_memory(client, project):
     pid = project["id"]
     dev = make_dev(client, pid, context_limit_tokens=5000, keep_recent_messages=2, summary_effort="low")
@@ -1573,6 +1589,37 @@ def test_the_users_message_ends_a_wait_for_a_job(client, project):
     assert "Stopped waiting for job #1: the user wrote to you." in waited["result_text"]
     assert answer["result_text"] == "hello"
     assert agents_by_slug(client, pid)["manager"]["running_jobs"] == 1 and not client.app_ref.state.runs._job_waiters
+
+
+def test_a_teammates_message_ends_a_wait_for_a_job_and_comes_with_its_result(client, project):
+    # #202: a member sat an hour in wait_job for a deploy that never came; the manager's message waited in its inbox.
+    pid = project["id"]
+    dev = make_dev(client, pid)
+    manager = agents_by_slug(client, pid)["manager"]
+    chat(client, dev["id"], f"TOOL start_job {json.dumps({'command': 'wait-for-deploy.sh', 'wait_minutes': 5})}")
+    wait_for(lambda: bool(client.app_ref.state.runs._job_waiters))
+    chat(client, manager["id"], 'TOOL message_agent {"agent": "dev", "message": "Your branch failed, stop waiting."}')
+    wait_for(lambda: idle(client, pid))
+    (waited,) = [r for r in runs_of(client, pid, agent_id=dev["id"]) if r["trigger"] == "chat"]
+    assert "Stopped waiting for job #1: a message from Manager came in." in waited["result_text"]
+    assert "Came in while you waited:\nMessage from Manager" in waited["result_text"] and "stop waiting" in waited["result_text"]
+    # Read in that turn: no later turn brings it again.
+    assert not any("Your branch failed" in s.prompt for s in runner(client).specs[1:] if s.prompt.startswith("Updates"))
+
+
+def test_wait_job_is_bounded_per_turn(client, project, monkeypatch):
+    from plainboard.tools import jobs as job_tools
+
+    pid = project["id"]
+    dev = make_dev(client, pid)
+    chat(client, dev["id"], f"TOOL start_job {json.dumps({'command': 'wait-for-deploy.sh'})}")
+    wait_for(lambda: idle(client, pid))
+    monkeypatch.setattr(job_tools, "TURN_JOB_WAIT_SECONDS", 0)
+    chat(client, dev["id"], 'TOOL wait_job {"id": 1}')
+    wait_for(lambda: idle(client, pid))
+    result = runs_of(client, pid, agent_id=dev["id"])[0]["result_text"]
+    assert result.startswith("Not waiting: this turn has waited") and "End your turn now" in result
+    assert not client.app_ref.state.runs._job_waiters
 
 
 def test_the_users_message_ends_a_wait_for_an_answer_which_arrives_later(client, project):

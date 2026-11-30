@@ -390,6 +390,7 @@ class CleanupCandidate(BaseModel):
     entries: dict[str, int] = Field(default_factory=dict)  # home and cache: its biggest top-level entries, bytes
     parent: str = ""  # home: the folder at the top of the home it is in (a folder of several agents' work); build: the home folder it is in
     agents: list[int] = Field(default_factory=list)  # home: the agents (PLAINBOARD_AGENT) whose processes work in it now
+    unused: bool = False  # build: no process works in it or in the folder it is in, runs a program from it or has a file in it open (False: not known)
     measured: float = 0  # unix time its size was measured (sizes are kept for a while)
 
 
@@ -426,6 +427,7 @@ class DeleteSpec(BaseModel):
     paths: list[str]
     folders: list[CleanupFolder] = Field(default_factory=list)
     force: bool = False  # also busy and unsure candidates; never what holds unpushed work
+    unused: bool = False  # only build outputs no process uses right now, also of busy agents (the app's build sweep)
 
 
 class JobPort(BaseModel):
@@ -855,6 +857,13 @@ class ResultEvent(BaseModel):
     context_tokens: int = 0
 
 
+class NoticesReadEvent(BaseModel):
+    """The agent got these notices (their ``key``s from the notify call) in its running turn."""
+
+    type: Literal["notices_read"] = "notices_read"
+    keys: list[str] = Field(default_factory=list)
+
+
 class ErrorEvent(BaseModel):
     type: Literal["error"] = "error"
     message: str
@@ -872,6 +881,7 @@ RunEvent = Annotated[
         LimitsEvent,
         CompactionEvent,
         ResultEvent,
+        NoticesReadEvent,
         ErrorEvent,
     ],
     Field(discriminator="type"),
