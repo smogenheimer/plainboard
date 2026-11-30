@@ -515,3 +515,19 @@ async def test_antigravity_check_uses_plain_prompt_and_short_timeout(monkeypatch
     )
     assert res.ok and res.detail == "gemini-3.8-flash: OK"
     assert seen == [("", "Say OK", "minimal", 45)]
+
+
+async def test_a_steered_notice_counts_as_read_only_once_its_request_is_accepted():
+    """Steering is written in the background (start_request): a notice it carried is read only when the request
+    succeeds; a failed request puts it back with its key, for the next step or turn."""
+    from plainboard_runner.providers.antigravity import _settle_steer
+
+    notices.discard("st1")
+    loop = asyncio.get_running_loop()
+    ok, failed = loop.create_future(), loop.create_future()
+    ok.set_result({})
+    failed.set_exception(ConnectionError("pipe closed"))
+    _settle_steer("st1", failed, [("Also check docs", "k2")])
+    assert notices.read("st1") == [] and notices.take("st1") == [("Also check docs", "k2")]
+    _settle_steer("st1", ok, [("Also check lint", "k1")])
+    assert notices.read("st1") == ["k1"] and not notices.pending("st1")

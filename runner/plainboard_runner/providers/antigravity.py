@@ -1336,6 +1336,15 @@ class EventMapper:
 # ---------------------------------------------------------------------------
 
 
+def _settle_steer(run_id: str, fut: asyncio.Future[Any], pending: list[tuple[str, str]]) -> None:
+    """A steering request ended: its notices count as read, or go back to wait for the next step or turn."""
+    if not fut.cancelled() and fut.exception() is None:
+        notices.mark_read(run_id, pending)
+        return
+    for text, key in pending:
+        notices.push(run_id, text, key=key)
+
+
 class TurnRunner:
     """Runs one PlainBoard turn on an Antigravity ACP session."""
 
@@ -1374,7 +1383,8 @@ class TurnRunner:
                 for text, key in pending:
                     notices.push(run_id, text, key=key)
             else:
-                notices.mark_read(run_id, pending)
+                # The request is written in the background: the agent has the notices only once it is accepted.
+                fut.add_done_callback(lambda f, pending=pending: _settle_steer(run_id, f, pending))
 
     def _resume_prompt(self) -> str:
         self.interrupted = False
