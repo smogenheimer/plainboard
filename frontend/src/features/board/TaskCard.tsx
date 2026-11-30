@@ -9,6 +9,7 @@ import { AgentSquare } from "../../components/ui";
 import { questionKinds, requestLine } from "../../lib/requests";
 import { useDuration, useWorkSeconds } from "../../lib/time";
 import { useShell } from "../layout/shell-context";
+import { EpicTag } from "./Epics";
 
 /** A tag on a ticket row: one outlined mark of fixed height, so tags read as a set. */
 const TAG = "inline-flex h-5 max-w-full items-center gap-1.5 rounded-sm px-1.5 ring-1 ring-inset";
@@ -69,7 +70,7 @@ export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: 
   const started = working.length > 0 || ticking || task.work_seconds > 0 || !!task.landing;
   const preferred = task.preferred_agent_id && !started && !done ? agentById(task.preferred_agent_id) : undefined;
   const hasCounts = task.comment_count > 0 || task.attachment_count > 0 || !!task.customer_title || !!paused || later > 0 || !!preferred;
-  const hasTags = task.priority !== "medium" || task.labels.length > 0;
+  const hasTags = task.priority !== "medium" || task.labels.length > 0 || !!task.epic_id;
 
   return (
     <article
@@ -109,6 +110,7 @@ export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: 
         {(hasTags || hasCounts || timer) && (
           <div className="mt-1.5 flex flex-wrap items-center gap-1">
             {task.priority !== "medium" && <span data-part="tag" data-priority={task.priority} className={clsx(TAG, priorityStyle[task.priority])}>{t(`priority.${task.priority}`)}</span>}
+            {task.epic_id && <EpicTag epicId={task.epic_id} className={clsx(TAG, "text-fg-2 ring-line")} />}
             {task.labels.map((label) =>
               addLabel && !overlay ? (
                 <button

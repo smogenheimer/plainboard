@@ -17,10 +17,10 @@ import { arrayMove, SortableContext, sortableKeyboardCoordinates, verticalListSo
 import { useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
 import { Archive, Check, ChevronDown, Columns3, Plus, Search } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../../api/client";
-import { qk, useColumns, useTasks } from "../../api/queries";
+import { qk, useColumns, useEpics, useTasks } from "../../api/queries";
 import type { BoardColumn, Task, TaskStatus } from "../../api/types";
 import { Button, ChatPanelToggle, IconButton, Input, Spinner } from "../../components/ui";
 import { useAutoGrow, useMediaQuery, useStored } from "../../lib/hooks";
@@ -31,6 +31,7 @@ import { LabelFilterContext, TaskCard } from "./TaskCard";
 import { TicketRequestDialog } from "./TicketRequestDialog";
 import { PreferredMemberSelect } from "./PreferredMember";
 import { LabelChips, LabelFilter } from "./LabelFilter";
+import { BoardEpicContext, EpicFilter, EpicSelect } from "./Epics";
 import { useTicketFilter } from "./ticketFilter";
 
 export const STATUSES: TaskStatus[] = ["backlog", "todo", "in_progress", "review", "done"];
@@ -69,6 +70,10 @@ export function Board() {
   const [filter, setFilter] = useState("");
   // The label filter (#38), kept per project in this browser.
   const [labelFilter, setLabelFilter] = useStored<string[]>(`plainboard.boardLabels.${project.id}`, []);
+  // The epic filter (#47), kept the same way; it combines with the labels and the search.
+  const [epicFilter, setEpicFilter] = useStored<number | null>(`plainboard.boardEpic.${project.id}`, null);
+  const epics = useEpics(project.id);
+  const epicShown = epicFilter !== null && (epics.isLoading || (epics.data ?? []).some((e) => e.id === epicFilter)) ? epicFilter : null;
   const [activeId, setActiveId] = useState<number | null>(null);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [adding, setAdding] = useState<TaskStatus | null>(null);
@@ -81,7 +86,11 @@ export function Board() {
 
   const { matches } = useTicketFilter(project.id, filter, tasks.data);
   const boardLabels = useMemo(() => [...new Set([...(tasks.data ?? []).flatMap((task) => task.labels), ...labelFilter])].sort((a, b) => a.localeCompare(b)), [tasks.data, labelFilter]);
-  const visible = useMemo(() => (labelFilter.length ? matches.filter((task) => task.labels.some((l) => labelFilter.includes(l))) : matches), [matches, labelFilter]);
+  const visible = useMemo(
+    () =>
+      matches.filter((task) => (!labelFilter.length || task.labels.some((l) => labelFilter.includes(l))) && (epicShown === null || task.epic_id === epicShown)),
+    [matches, labelFilter, epicShown],
+  );
   const addLabel = useCallback((label: string) => setLabelFilter((old) => (old.includes(label) ? old : [...old, label])), [setLabelFilter]);
   // A ticket in a column that is gone, or that belongs to another status, shows in the plain part.
   const columnOf = useCallback(
@@ -171,7 +180,7 @@ export function Board() {
   const active = activeId !== null ? tasks.data?.find((x) => x.id === activeId) : undefined;
   const empty = (tasks.data ?? []).length === 0;
   // While filtering, or while dragging, every status stays open: nothing matching may hide.
-  const folded = (status: TaskStatus) => !columnsLayout && !filter.trim() && labelFilter.length === 0 && activeId === null && adding !== status && shut.includes(status);
+  const folded = (status: TaskStatus) => !columnsLayout && !filter.trim() && labelFilter.length === 0 && epicShown === null && activeId === null && adding !== status && shut.includes(status);
   const toggle = (status: TaskStatus) => setShut(shut.includes(status) ? shut.filter((s) => s !== status) : [...shut, status]);
 
   return (
@@ -183,6 +192,7 @@ export function Board() {
           <Input type="search" className="pl-8" placeholder={t("board.filter")} aria-label={t("board.filter")} value={filter} onChange={(e) => setFilter(e.target.value)} />
         </div>
         <LabelFilter labels={boardLabels} colors={project.label_colors} selected={labelFilter} onChange={setLabelFilter} />
+        <EpicFilter value={epicShown} onChange={setEpicFilter} />
         <div className="hidden flex-1 sm:block" />
         {isOwner && (
           <Button variant="ghost" className="max-sm:w-11 max-sm:px-0" icon={<Columns3 className="size-4" />} aria-label={t("board.columns.title")} onClick={() => setColumnsOpen(true)}>
@@ -221,6 +231,7 @@ export function Board() {
         </div>
       )}
       {empty && adding === null && <p className="mx-4 mb-3 max-w-prose text-fg-2">{t("board.hint")}</p>}
+      <BoardEpicContext.Provider value={epicShown}>
       <LabelFilterContext.Provider value={addLabel}>
       <DndContext sensors={sensors} collisionDetection={collision} onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={() => setActiveId(null)}>
         <div data-part="board" className="scroll-thin min-h-0 flex-1 overflow-y-auto border-t border-line md:grid md:auto-cols-[minmax(172px,1fr)] md:grid-flow-col md:grid-rows-[minmax(0,1fr)] md:overflow-x-auto md:overflow-y-hidden md:border-t md:border-line">
@@ -240,6 +251,7 @@ export function Board() {
         <DragOverlay dropAnimation={null}>{active ? <TaskCard task={active} overlay /> : null}</DragOverlay>
       </DndContext>
       </LabelFilterContext.Provider>
+      </BoardEpicContext.Provider>
     </div>
   );
 }
@@ -354,12 +366,13 @@ function NewTicket({ status, onDone }: { status: TaskStatus; onDone: () => void 
   const qc = useQueryClient();
   const [title, setTitle] = useState("");
   const [preferred, setPreferred] = useState<number | null>(null);
+  const [epic, setEpic] = useState<number | null>(useContext(BoardEpicContext));
   const field = useRef<HTMLTextAreaElement>(null);
   useAutoGrow(field, title);
 
   const create = async (open: boolean) => {
     if (!title.trim()) return onDone();
-    const task = await api.post<Task>(`/projects/${project.id}/tasks`, { title: title.trim(), status, preferred_agent_id: preferred });
+    const task = await api.post<Task>(`/projects/${project.id}/tasks`, { title: title.trim(), status, preferred_agent_id: preferred, epic_id: epic });
     qc.invalidateQueries({ queryKey: qk.tasks(project.id) });
     setTitle("");
     if (open) {
@@ -399,6 +412,15 @@ function NewTicket({ status, onDone }: { status: TaskStatus; onDone: () => void 
           value={preferred}
           onChange={(id) => {
             setPreferred(id);
+            field.current?.focus();
+          }}
+          className="w-40"
+        />
+        <span className="text-fg-3">{t("epics.epic")}</span>
+        <EpicSelect
+          value={epic}
+          onChange={(id) => {
+            setEpic(id);
             field.current?.focus();
           }}
           className="w-40"

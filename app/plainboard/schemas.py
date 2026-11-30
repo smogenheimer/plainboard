@@ -786,6 +786,7 @@ class TaskCreate(BaseModel):
     needs_visual_proof: bool = False
     test_steps: str = Field(default="", max_length=TEST_STEPS_MAX)
     preferred_agent_id: int | None = None  # the member it should go to when it starts (#30): a wish for the manager
+    epic_id: int | None = None  # the epic it belongs to (#47)
 
 
 class TaskUpdate(BaseModel):
@@ -804,6 +805,34 @@ class TaskUpdate(BaseModel):
     needs_visual_proof: bool | None = None
     test_steps: str | None = Field(default=None, max_length=TEST_STEPS_MAX)
     preferred_agent_id: int | None = None  # the preferred member (#30); None: none
+    epic_id: int | None = None  # the epic it belongs to (#47); None: none
+
+
+EpicStatus = Literal["open", "done"]
+
+
+class EpicOut(ORM):
+    id: int
+    number: int
+    ref: str = ""  # E<number>
+    title: str
+    description: str
+    status: str
+    done: int = 0  # its tickets in done (archived ones too)
+    total: int = 0  # its tickets on the board and its archived done ones
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
+
+
+class EpicCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    description: str = ""
+
+
+class EpicUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = None
+    status: EpicStatus | None = None
 
 
 class BoardColumnOut(ORM):
@@ -850,6 +879,7 @@ class TaskOut(ORM):
     needs_visual_proof: bool = False  # #34: a "before" and an "after" picture belong to it
     test_steps: str = ""  # #32: markdown list, how to test it
     preferred_agent_id: int | None = None  # the member it should go to when it starts (#30), a wish
+    epic_id: int | None = None  # the epic it belongs to (#47)
     archived_at: UTCDateTime | None = None
     done_at: UTCDateTime | None = None  # when it last moved to done (task_transitions); None outside done
     created_by_agent_id: int | None

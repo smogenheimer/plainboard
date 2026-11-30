@@ -46,6 +46,7 @@ from ..models import (
 )
 from ..schemas import AssignmentOut, AttachmentOut, CommentOut, DecisionOut, PublicBoard, PublicTask, TaskCreate, TaskDetail, TaskOut, TaskUpdate
 from . import customer_texts, flow_log, ticket_state
+from . import epics as epic_service
 from . import mentions as mention_service
 from . import users as user_service
 from .errors import NotFound, ServiceError
@@ -75,6 +76,8 @@ async def create_tasks(session: AsyncSession, project_id: int, items: list[TaskC
     for data in items:
         if data.preferred_agent_id is not None:
             await check_preferred(session, project_id, data.preferred_agent_id)
+        if data.epic_id is not None:
+            await epic_service.check_for(session, project_id, data.epic_id)
         project.task_counter += 1
         task = Task(
             project_id=project_id,
@@ -91,6 +94,7 @@ async def create_tasks(session: AsyncSession, project_id: int, items: list[TaskC
             position=await _next_position(session, project_id, data.status),
             created_by_agent_id=by_agent_id,
             preferred_agent_id=data.preferred_agent_id,
+            epic_id=data.epic_id,
             customer_texts={},
         )
         if data.customer_texts:
@@ -98,6 +102,8 @@ async def create_tasks(session: AsyncSession, project_id: int, items: list[TaskC
         session.add(task)
         session.add(TaskTransition(project_id=project_id, task_number=task.number, from_status=None, status=task.status))
         await session.flush()  # the next ticket's position counts this one
+        if task.status == TaskStatus.DONE:
+            await epic_service.ticket_done(session, task)
         tasks.append(task)
     await session.commit()
     for task in tasks:
@@ -187,6 +193,8 @@ async def _apply_update(session: AsyncSession, task: Task, fields: dict, agent_i
     # change puts it into a column of its new status.
     if fields.get("preferred_agent_id") is not None:
         await check_preferred(session, task.project_id, fields["preferred_agent_id"])
+    if fields.get("epic_id") is not None:
+        await epic_service.check_for(session, task.project_id, fields["epic_id"])
     column_given = "column_id" in fields
     column_id = fields.pop("column_id", None)
     if column_id is not None:
@@ -201,6 +209,8 @@ async def _apply_update(session: AsyncSession, task: Task, fields: dict, agent_i
         task.column_id = None
     if task.status != previous:
         session.add(TaskTransition(project_id=task.project_id, task_number=task.number, from_status=previous, status=task.status))
+        if task.status == TaskStatus.DONE:
+            await epic_service.ticket_done(session, task)
     return previous
 
 
@@ -581,8 +591,11 @@ async def list_tasks(
     label: str | None = None,
     archived: bool = False,
     limit: int | None = None,
+    epic_id: int | None = None,
 ) -> list[Task]:
     q = select(Task).where(Task.project_id == project_id, Task.archived_at.is_not(None) if archived else Task.archived_at.is_(None))
+    if epic_id is not None:
+        q = q.where(Task.epic_id == epic_id)
     if status:
         q = q.where(Task.status == status)
     if priority:
@@ -1169,7 +1182,8 @@ async def ticket_text(session: AsyncSession, task: Task, comment_limit: int = CO
 
         column = (await column_service.names(session, task.project_id)).get(task.column_id, "")
     brief = ticket_brief(
-        task, await list_attachments(session, task.id), comments, names, path or runner_path, decisions, comment_total=total, project=project, column=column
+        task, await list_attachments(session, task.id), comments, names, path or runner_path, decisions, comment_total=total, project=project, column=column,
+        epic=await epic_service.ticket_line(session, task),
     )
     stands = ticket_state.lines(await ticket_state.get(session, task.id))
     work = await work_lines(session, task, names)

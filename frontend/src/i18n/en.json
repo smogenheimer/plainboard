@@ -37,6 +37,7 @@
   "nav": {
     "resizeSidebar": "Drag to resize, double-click to reset",
     "board": "Board",
+    "epics": "Epics",
     "ideas": "Ideas",
     "team": "Team",
     "notes": "Notes",
@@ -101,6 +102,29 @@
     "how_one": "A newer PlainBoard is available ({{count}} commit ahead). On the server: docker compose pull, then docker compose up -d (built from a clone: git pull, then docker compose up -d --build).",
     "how_other": "A newer PlainBoard is available ({{count}} commits ahead). On the server: docker compose pull, then docker compose up -d (built from a clone: git pull, then docker compose up -d --build).",
     "release": "PlainBoard {{version}} is available. On the server: docker compose pull, then docker compose up -d."
+  },
+  "epics": {
+    "epic": "Epic",
+    "none": "No epic",
+    "all": "All epics",
+    "filter": "Filter by epic",
+    "progress": "{{done}} of {{total}} done",
+    "open": "Open",
+    "done": "Done",
+    "new": "New epic",
+    "emptyOpen": "No open epics.",
+    "emptyDone": "No finished epics yet.",
+    "hint": "An epic holds the tickets of a larger goal and shows how far it has come. Create one, then put tickets into it in the ticket view or when you add them.",
+    "back": "Epics",
+    "titlePlaceholder": "Epic title",
+    "descriptionPlaceholder": "The goal, in Markdown",
+    "isOpen": "Open",
+    "isDone": "Done",
+    "markDone": "Mark as done",
+    "reopen": "Open again",
+    "confirmDelete": "Delete this epic? Its tickets stay, without an epic.",
+    "noTickets": "No tickets in this epic yet.",
+    "archived": "archived"
   },
   "taskStatus": {
     "backlog": "Backlog",

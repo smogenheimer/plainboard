@@ -623,8 +623,11 @@ def ticket_brief(
     comment_total: int | None = None,
     project: Project | None = None,
     column: str = "",
+    epic: str = "",
 ) -> str:
     lines = [f"Ticket #{task.number}: {task.title}", f"Status: {task.status}{f' (column: {column})' if column else ''}{' (archived)' if task.archived_at else ''} | Priority: {task.priority}" + (f" | Labels: {', '.join(task.labels)}" if task.labels else "")]
+    if epic:
+        lines.append(epic)
     if task.preferred_agent_id:
         lines.append(f"Preferred member: {names.get(task.preferred_agent_id, '?')} (a wish: the manager gives it to them when it starts, or to someone else if they are busy for long)")
     if task.description:

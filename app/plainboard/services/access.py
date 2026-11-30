@@ -135,6 +135,7 @@ RULES: tuple[Rule, ...] = (
     _project("/agents", write=Need.MEMBER),
     _project("/questions", read=Need.MEMBER, write=Need.MEMBER),  # who may chat with the manager may ask (orchestration/questions.py)
     _project("/tasks", write=Need.MEMBER),
+    _project("/epics", write=Need.MEMBER),  # epics (#47): changed by who changes tickets
     _project("/columns"),  # its own board columns (#26): everyone sees them, its owner changes them; a ticket's column is moved like the ticket
     _project("/notes", write=Need.MEMBER),
     _project("/search"),  # the command palette: its history by meaning, for everyone who reads the project
