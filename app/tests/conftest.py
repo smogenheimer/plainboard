@@ -621,6 +621,40 @@ for _name, _method in list(vars(FakeRunner).items()):
 ADMIN_PASSWORD = "admin-password"
 
 
+def _cached_ssl_context():
+    """Every app a test starts makes HTTP clients, and each loaded the CA certificates again (about 80 ms of
+    CPU, twice per test). The context they get is the same; it is made once per test process."""
+    import httpx._transports.default as transports
+
+    made: dict = {}
+    create = transports.create_ssl_context
+
+    def create_ssl_context(verify=True, cert=None, trust_env=True):  # noqa: ANN001, ANN202
+        if not isinstance(verify, bool) or cert is not None:
+            return create(verify=verify, cert=cert, trust_env=trust_env)
+        key = (verify, trust_env, os.environ.get("SSL_CERT_FILE"), os.environ.get("SSL_CERT_DIR"))
+        if key not in made:
+            made[key] = create(verify=verify, cert=cert, trust_env=trust_env)
+        return made[key]
+
+    transports.create_ssl_context = create_ssl_context
+
+
+_cached_ssl_context()
+
+
+def _cheap_password_hashes():
+    """scrypt's work factor is what makes a password slow to guess, and so slow to hash: about 100 ms of CPU
+    for the admin every test sets up. Tests hash with a small one; the parameters are stored with every hash
+    and read back from it, so everything else about hashing and checking passwords stays as it is."""
+    from plainboard import security
+
+    security.SCRYPT_N = 2**8
+
+
+_cheap_password_hashes()
+
+
 POSTGRES = bool(os.environ.get("PLAINBOARD_DATABASE"))  # the whole suite runs against PostgreSQL
 
 
@@ -704,6 +738,37 @@ def open_transactions() -> list:
     return [(state, query) for state, query, _ in rows if state != "idle"]
 
 
+def _migrated_sqlite(target: Path) -> Path:
+    """The SQLite file of a new installation, migrated once per test run: the workers of pytest -n share it
+    (each migrating for itself took them seconds at once, all at the start). Returns the file to copy;
+    the target, the first test's database, is a copy of it."""
+    from plainboard import migrate
+
+    run = os.environ.get("PYTEST_XDIST_TESTRUNUID")
+    try:
+        import fcntl
+    except ImportError:  # Windows
+        run = None
+    if not run:
+        migrate.upgrade()
+        made = Path(tempfile.mkdtemp(prefix="plainboard-tests-")) / "plainboard.db"
+        shutil.copyfile(target, made)
+        return made
+    shared = Path(tempfile.gettempdir()) / f"plainboard-tests-{run}"
+    shared.mkdir(exist_ok=True)
+    made = shared / "plainboard.db"
+    with open(shared / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not made.exists():
+            migrate.upgrade()
+            shutil.copyfile(target, shared / "partial.db")
+            os.replace(shared / "partial.db", made)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        shutil.copyfile(made, target)
+    return made
+
+
 def new_installation(monkeypatch) -> None:
     """The database of a new installation, for the app the test is about to start. The migrations run
     for the first test only: run for each, they were most of a test's time (1.6 of about 2 seconds).
@@ -729,9 +794,7 @@ def new_installation(monkeypatch) -> None:
         migrate.upgrade()
         _made["postgres"] = True
     elif _made["sqlite"] is None:
-        migrate.upgrade()
-        _made["sqlite"] = Path(tempfile.mkdtemp(prefix="plainboard-tests-")) / "plainboard.db"
-        shutil.copyfile(cfg.data_dir / "plainboard.db", _made["sqlite"])
+        _made["sqlite"] = _migrated_sqlite(cfg.data_dir / "plainboard.db")
     else:
         cfg.data_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(_made["sqlite"], cfg.data_dir / "plainboard.db")
