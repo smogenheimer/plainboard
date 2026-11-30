@@ -3,8 +3,8 @@ import { arrayMove, SortableContext, sortableKeyboardCoordinates, useSortable, v
 import { CSS } from "@dnd-kit/utilities";
 import { useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
-import { Archive, ChevronRight, Flag, GripVertical, Pencil, Plus, Trash2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { Archive, ChevronDown, ChevronRight, Flag, GripVertical, Pencil, Plus, Trash2 } from "lucide-react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../../api/client";
 import { qk, useArchivedEpics, useArchivedTasks, useEpics, useTasks } from "../../api/queries";
@@ -13,12 +13,17 @@ import { Markdown } from "../../components/Markdown";
 import { Button, ChatPanelToggle, EmptyState, ErrorText, IconButton, Input, Modal, Segmented, Select, Spinner, Textarea } from "../../components/ui";
 import { STATUSES } from "../board/Board";
 import { EpicProgress } from "../board/Epics";
-import { priorityStyle } from "../board/TaskCard";
+import { Label, priorityStyle, TAG } from "../board/TaskCard";
 import { useShell } from "../layout/shell-context";
 
 const PRIORITIES: Priority[] = ["low", "medium", "high", "urgent"];
-/** Handle, fold, reference, title, status, priority, progress, tickets; phones keep reference, title and progress. */
-const GRID = "grid grid-cols-[1.25rem_1.25rem_2.5rem_minmax(0,1fr)_7rem] md:grid-cols-[1.25rem_1.25rem_3rem_minmax(0,1fr)_9rem_7rem_11rem_4.5rem] items-center gap-x-2";
+/** Handle, fold, reference, title, status, priority, progress, tickets; phones keep reference, title and progress.
+ * The title takes all the room the compact status, priority and progress leave. */
+const GRID = "grid grid-cols-[1.25rem_1.25rem_2.5rem_minmax(0,1fr)_6.5rem] md:grid-cols-[1.25rem_1.25rem_3rem_minmax(0,1fr)_7.5rem_5.5rem_8rem_3rem] items-center gap-x-2 pl-2 pr-4";
+/** Unfolded content starts under the reference on phones and under the title from md (handle + fold + reference + gaps). */
+const UNDER_TITLE = "pl-16 md:pl-[7.5rem]";
+/** Status marks as on the board: filled = in progress, hollow = review, check = done. */
+const STATUS_MARK: Partial<Record<TaskStatus, string>> = { in_progress: "mk-run", review: "mk-plan", done: "mk-done" };
 
 type Shown = "active" | "archived";
 type Editing = { epic?: Epic } | null;
@@ -94,11 +99,11 @@ export function EpicsView() {
           <div className="p-6"><Spinner /></div>
         ) : epics.length === 0 ? (
           <EmptyState icon={<Flag className="size-10" />} title={t(shown === "active" ? "epics.empty" : "epics.emptyArchived")}>
-            {shown === "active" && t("epics.hint")}
+            {t(shown === "active" ? "epics.hint" : "epics.hintArchived")}
           </EmptyState>
         ) : (
           <div role="table" aria-label={t("nav.epics")} data-part="epics-table" className="min-w-0">
-            <div role="row" className={clsx(GRID, "sticky top-0 z-10 border-b border-line bg-bg px-2 py-1.5 text-fg-3")}>
+            <div role="row" className={clsx(GRID, "sticky top-0 z-10 border-b border-line bg-bg py-1.5 text-fg-3")}>
               <span />
               <span />
               <span role="columnheader">{t("epics.ref")}</span>
@@ -149,22 +154,31 @@ function EpicRow({
   const { t } = useTranslation();
   const { canWrite } = useShell();
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: `e-${epic.id}`, disabled: !sortable });
-  const choices = (
+  const choices = (wrap?: string) => (
     <>
-      <Select value={epic.status} onChange={(e) => onPatch({ status: e.target.value as TaskStatus })} disabled={!canWrite} aria-label={t("ticket.status")}>
-        {STATUSES.map((s) => (
-          <option key={s} value={s}>
-            {t(`taskStatus.${s}`)}
-          </option>
-        ))}
-      </Select>
-      <Select value={epic.priority} onChange={(e) => onPatch({ priority: e.target.value as Priority })} disabled={!canWrite} aria-label={t("ticket.priority")}>
-        {PRIORITIES.map((p) => (
-          <option key={p} value={p}>
-            {t(`priority.${p}`)}
-          </option>
-        ))}
-      </Select>
+      <ChipSelect
+        className={wrap}
+        label={t("ticket.status")}
+        value={epic.status}
+        onChange={(v) => onPatch({ status: v as TaskStatus })}
+        options={STATUSES.map((s) => ({ value: s, label: t(`taskStatus.${s}`) }))}
+        chip={(s) => (
+          <>
+            {STATUS_MARK[s as TaskStatus] && <span className={clsx("mk", STATUS_MARK[s as TaskStatus])} />}
+            <span className="truncate">{t(`taskStatus.${s}`)}</span>
+          </>
+        )}
+        chipClass={() => "text-fg-2 ring-line"}
+      />
+      <ChipSelect
+        className={wrap}
+        label={t("ticket.priority")}
+        value={epic.priority}
+        onChange={(v) => onPatch({ priority: v as Priority })}
+        options={PRIORITIES.map((p) => ({ value: p, label: t(`priority.${p}`) }))}
+        chip={(p) => <span className="truncate">{t(`priority.${p}`)}</span>}
+        chipClass={(p) => priorityStyle[p as Priority]}
+      />
     </>
   );
 
@@ -176,7 +190,7 @@ function EpicRow({
       style={{ transform: CSS.Translate.toString(transform), transition }}
       className={clsx("border-b border-line bg-bg", isDragging && "relative z-20 shadow-lg")}
     >
-      <div role="row" className={clsx(GRID, "px-2 py-1.5", open ? "bg-sunk" : "hover:bg-sunk")}>
+      <div role="row" className={clsx(GRID, "py-1.5", open ? "bg-sunk" : "hover:bg-sunk")}>
         {sortable ? (
           <button type="button" {...attributes} {...listeners} aria-label={t("epics.drag")} className="cursor-grab touch-none text-fg-3 hover:text-fg">
             <GripVertical className="size-4" />
@@ -188,21 +202,21 @@ function EpicRow({
           <ChevronRight className={clsx("size-4 transition-transform", open && "rotate-90")} />
         </button>
         <span role="cell" className="text-fg-3 tabular-nums">{epic.ref}</span>
-        <button role="cell" type="button" onClick={onToggle} className="min-w-0 truncate text-left font-medium">
-          {epic.priority !== "medium" && <span className={clsx("mr-1.5 inline-flex h-5 items-center rounded-sm px-1.5 align-middle text-xs ring-1 ring-inset md:hidden", priorityStyle[epic.priority])}>{t(`priority.${epic.priority}`)}</span>}
+        <button role="cell" type="button" onClick={onToggle} title={epic.title} className="min-w-0 text-left font-medium break-words max-md:line-clamp-2 md:truncate">
           {epic.title}
         </button>
-        <div role="cell" className="contents max-md:hidden">{choices}</div>
-        <div role="cell">
-          <EpicProgress epic={epic} />
+        <div role="cell" className="contents max-md:hidden">{choices()}</div>
+        <div role="cell" className="min-w-0">
+          {epic.total ? <EpicProgress epic={epic} /> : <span className="text-fg-3">{t("epics.noTicketsShort")}</span>}
         </div>
         <span role="cell" className="text-right text-fg-3 tabular-nums max-md:hidden">
-          {epic.done}/{epic.total}
+          {epic.total ? `${epic.done}/${epic.total}` : "–"}
         </span>
       </div>
       {open && (
-        <div className="space-y-3 px-4 pt-2 pb-4 md:pl-[4.5rem]">
-          <div className="grid grid-cols-2 gap-2 md:hidden">{choices}</div>
+        <div className={clsx("space-y-3 pt-2 pr-4 pb-4", UNDER_TITLE)}>
+          <h2 className="font-semibold text-pretty break-words">{epic.title}</h2>
+          <div className="flex flex-wrap gap-2 md:hidden">{choices("w-fit")}</div>
           {epic.description.trim() && <Markdown>{epic.description}</Markdown>}
           {canWrite && (
             <div className="flex flex-wrap gap-2">
@@ -243,9 +257,17 @@ function EpicTickets({ epic }: { epic: Epic }) {
           <ul className="border-t border-line">
             {g.tasks.map((task: Task) => (
               <li key={task.id}>
-                <button type="button" onClick={() => openTask(task.id)} aria-haspopup="dialog" className="flex w-full items-baseline gap-2 border-b border-line px-1 py-1.5 text-left hover:bg-sunk">
+                <button type="button" onClick={() => openTask(task.id)} aria-haspopup="dialog" title={task.title} className="flex w-full items-center gap-2 border-b border-line px-1 py-1.5 text-left hover:bg-sunk">
                   <span className="shrink-0 text-fg-3 tabular-nums">#{task.number}</span>
                   <span className="min-w-0 flex-1 truncate">{task.title}</span>
+                  {(task.priority !== "medium" || task.labels.length > 0) && (
+                    <span className="flex max-w-[45%] shrink-0 items-center gap-1 overflow-hidden">
+                      {task.priority !== "medium" && <span className={clsx(TAG, "shrink-0", priorityStyle[task.priority])}>{t(`priority.${task.priority}`)}</span>}
+                      {task.labels.map((label) => (
+                        <Label key={label} colors={project.label_colors} label={label} className={clsx(TAG, "text-fg-2 ring-line max-md:hidden")} />
+                      ))}
+                    </span>
+                  )}
                   {task.archived_at && <span className="shrink-0 text-fg-3">{t("epics.archived")}</span>}
                 </button>
               </li>
@@ -253,6 +275,50 @@ function EpicTickets({ epic }: { epic: Epic }) {
           </ul>
         </section>
       ))}
+    </div>
+  );
+}
+
+/** A status or priority shown as a small tag like on the board; a click opens its picker. */
+function ChipSelect({
+  label,
+  value,
+  onChange,
+  options,
+  chip,
+  chipClass,
+  className,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  options: { value: string; label: string }[];
+  chip: (value: string) => ReactNode;
+  chipClass: (value: string) => string;
+  className?: string;
+}) {
+  const { canWrite } = useShell();
+  const tag = (
+    <span className={clsx(TAG, "min-w-0", chipClass(value))}>
+      {chip(value)}
+      {canWrite && <ChevronDown className="size-3 shrink-0 text-fg-3" />}
+    </span>
+  );
+  if (!canWrite)
+    return (
+      <div className={clsx("flex min-w-0", className)} aria-label={label}>
+        {tag}
+      </div>
+    );
+  return (
+    <div className={clsx("min-w-0", className)}>
+      <Select value={value} onChange={(e) => onChange(e.target.value)} aria-label={label} trigger={<span className="flex min-w-0">{tag}</span>}>
+        {options.map((o) => (
+          <option key={o.value} value={o.value}>
+            {o.label}
+          </option>
+        ))}
+      </Select>
     </div>
   );
 }

@@ -154,7 +154,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
       <div className="mb-6 empty:hidden">
         <Decisions decisions={data.decisions} attachments={data.attachments} onView={setViewing} />
       </div>
-      <div className="grid gap-6 md:grid-cols-[1fr_220px]" onPaste={canWrite ? onPaste : undefined}>
+      <div className="grid grid-cols-1 gap-6 md:grid-cols-[minmax(0,1fr)_220px]" onPaste={canWrite ? onPaste : undefined}>
         <div className="min-w-0 space-y-6">
           <FlowTicket taskId={taskId} />
           <DescriptionEditor draftKey={`description:${taskId}`} value={data.description} onSave={(description) => patch({ description })} canWrite={canWrite} />
@@ -190,7 +190,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
           <Assignments assignments={data.assignments} canWrite={canWrite} />
           <Comments key={taskId} taskId={taskId} comments={data.comments} total={data.comment_count} canWrite={canWrite} />
         </div>
-        <aside className="order-first space-y-4 md:order-none">
+        <aside className="order-first min-w-0 space-y-4 md:order-none">
           {canWrite && (
             <>
               <Button variant="primary" className="w-full" icon={<Play className="size-3.5" />} onClick={handToManager} disabled={data.manager_active}>
@@ -201,7 +201,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
           )}
           <SideField label={t("ticket.status")}>
             {canWrite ? (
-              <Select value={data.status} onChange={(e) => patch({ status: e.target.value as TaskStatus })}>
+              <Select value={data.status} onChange={(e) => patch({ status: e.target.value as TaskStatus })} aria-label={t("ticket.status")}>
                 {STATUSES.map((s) => (
                   <option key={s} value={s}>
                     {t(`taskStatus.${s}`)}
@@ -214,7 +214,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
           </SideField>
           <SideField label={t("ticket.priority")}>
             {canWrite ? (
-              <Select value={data.priority} onChange={(e) => patch({ priority: e.target.value as Priority })}>
+              <Select value={data.priority} onChange={(e) => patch({ priority: e.target.value as Priority })} aria-label={t("ticket.priority")}>
                 {PRIORITIES.map((p) => (
                   <option key={p} value={p}>
                     {t(`priority.${p}`)}
@@ -229,7 +229,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
             {canWrite ? (
               <EpicSelect value={data.epic_id} onChange={(id) => patch({ epic_id: id })} />
             ) : (
-              <div>{(data.epic_id && epics.data?.find((e) => e.id === data.epic_id)?.title) || t("epics.none")}</div>
+              <div className="break-words">{(data.epic_id && epics.data?.find((e) => e.id === data.epic_id)?.title) || t("epics.none")}</div>
             )}
           </SideField>
           <SideField label={t("ticket.preferred")}>
