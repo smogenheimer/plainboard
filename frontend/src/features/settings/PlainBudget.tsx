@@ -6,7 +6,7 @@ import { limitName } from "../chat/LimitsRing";
 
 type Budgets = Record<string, number> | null | undefined;
 
-// Exact, without the float noise of the multiplication (0.07 * 100): an untouched share is saved as it was.
+// Without the float noise of the multiplication (0.07 * 100); save() keeps an untouched share exactly.
 const toPercent = (share?: number) => (share != null && share > 0 && share < 1 ? String(Number((share * 100).toPrecision(12))) : "");
 
 /** Plain Budget (#24): where a window's line is, the lowest of the budgets given (a subscription's, a project's); null: none. */
@@ -42,15 +42,21 @@ export function BudgetFields({ windows, budgets, onSave }: { windows: LimitWindo
   }, [stored]);
 
   const save = () => {
+    const current = JSON.parse(stored) as Record<string, number>;
     const next: Record<string, number> = {};
     for (const [name, text] of Object.entries(draft)) {
       if (!text.trim()) continue;
+      // An untouched field keeps its share exactly: the percentage shown may be rounded.
+      if (current[name] > 0 && current[name] < 1 && text === toPercent(current[name])) {
+        next[name] = current[name];
+        continue;
+      }
       const value = Number(text);
       if (!Number.isFinite(value) || value <= 0 || value > 100) return setInvalid(true);
       if (value < 100) next[name] = value / 100;
     }
     setInvalid(false);
-    if (JSON.stringify(next) !== JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(stored) as Record<string, number>).filter(([, v]) => v < 1)))) onSave(next);
+    if (JSON.stringify(next) !== JSON.stringify(Object.fromEntries(Object.entries(current).filter(([, v]) => v < 1)))) onSave(next);
   };
 
   if (!known.size) return <p className="text-fg-3">{t("budget.noWindows")}</p>;

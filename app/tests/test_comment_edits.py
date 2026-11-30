@@ -72,3 +72,33 @@ def test_an_owner_edits_system_comments_and_an_author_only_their_own(client, pro
             assert edited.body == "changed" and edited.edited_at is not None and edited.edited_by == "Admin"
 
     client.portal.call(check)
+
+
+def test_an_answer_belongs_to_the_person_who_gave_it_not_to_a_namesake(client, project):
+    """An answered request leaves a comment: it stores its author, so another member of the same name cannot edit it."""
+    from sqlalchemy import select
+
+    from plainboard.db import sessionmaker
+    from plainboard.models import Task
+    from plainboard.schemas import DecisionOption
+    from plainboard.services import decisions as decision_service
+
+    pid = project["id"]
+    mia = new_user(client, "mia")
+    assert client.put(f"/api/projects/{pid}/members/{mia['id']}", json={"role": "member"}).status_code == 200
+    namesake = new_user(client, "mia2", name="Mia")
+    assert client.put(f"/api/projects/{pid}/members/{namesake['id']}", json={"role": "member"}).status_code == 200
+    task_id = client.post(f"/api/projects/{pid}/tasks", json={"title": "x"}).json()["id"]
+
+    async def ask():
+        async with sessionmaker()() as session:
+            task = await session.get(Task, task_id)
+            return (await decision_service.create(session, task, "Which?", options=[DecisionOption(label="A"), DecisionOption(label="B")])).id
+
+    decision_id = client.portal.call(ask)
+    sign_in(client, "mia", "mia-password")
+    assert client.post(f"/api/decisions/{decision_id}/answer", json={"option_index": 0}).status_code == 200
+    (comment,) = [c for c in client.get(f"/api/tasks/{task_id}").json()["comments"] if c["body"].startswith("**Decision:**")]
+    assert comment["author_user_id"] == mia["id"]
+    sign_in(client, "mia2", "mia2-password")
+    assert client.patch(f"/api/tasks/{task_id}/comments/{comment['id']}", json={"body": "x"}).status_code == 403

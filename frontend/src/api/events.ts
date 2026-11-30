@@ -274,6 +274,7 @@ function handle(qc: QueryClient, pid: number, event: ServerEvent) {
       break;
     case "project":
       invalidateSoon(qc, qk.projects);
+      invalidateSoon(qc, qk.agents(pid)); // a limit pause starting, moving or ending changes their limit wait
       break;
     case "pause":
       invalidateSoon(qc, qk.pause);

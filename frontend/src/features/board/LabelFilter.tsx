@@ -1,6 +1,6 @@
 import clsx from "clsx";
 import { Check, Tag, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "../../components/ui";
 import { Label } from "./TaskCard";
@@ -20,6 +20,7 @@ export function LabelFilter({
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const popup = useId();
   useEffect(() => {
     if (!open) return;
     const outside = (e: PointerEvent) =>
@@ -47,8 +48,8 @@ export function LabelFilter({
         className="max-sm:w-11 max-sm:px-0"
         icon={<Tag className="size-4" />}
         aria-label={t("board.labelFilter.title")}
-        aria-haspopup="listbox"
         aria-expanded={open}
+        aria-controls={open ? popup : undefined}
         onClick={() => setOpen(!open)}
       >
         <span className="label-line max-sm:hidden">
@@ -57,9 +58,10 @@ export function LabelFilter({
         </span>
       </Button>
       {open && (
+        // A disclosure of checkboxes: Tab moves between them, Space ticks one, Escape closes.
         <div
-          role="listbox"
-          aria-multiselectable
+          id={popup}
+          role="group"
           aria-label={t("board.labelFilter.title")}
           className="scroll-thin absolute top-full left-0 z-40 mt-1 max-h-80 w-56 overflow-y-auto rounded-sm bg-bg py-1 shadow-lg ring-1 ring-line-2"
         >
@@ -67,14 +69,16 @@ export function LabelFilter({
             <p className="px-3 py-2 text-fg-3">{t("board.labelFilter.none")}</p>
           )}
           {labels.map((label) => (
-            <button
+            <label
               key={label}
-              type="button"
-              role="option"
-              aria-selected={selected.includes(label)}
-              onClick={() => toggle(label)}
-              className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-sunk"
+              className="flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left hover:bg-sunk has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-fg has-[:focus-visible]:-outline-offset-2 has-[:focus-visible]:outline-solid"
             >
+              <input
+                type="checkbox"
+                className="sr-only"
+                checked={selected.includes(label)}
+                onChange={() => toggle(label)}
+              />
               <Check
                 className={clsx(
                   "size-4 shrink-0",
@@ -82,7 +86,7 @@ export function LabelFilter({
                 )}
               />
               <Label colors={colors} label={label} />
-            </button>
+            </label>
           ))}
         </div>
       )}

@@ -963,14 +963,25 @@ def test_update_usage_limits_reports_a_failed_or_frozen_reading(client, monkeypa
     calls = len(fake.limit_calls)
     assert calls and client.post("/api/limits/refresh").status_code == 200 and len(fake.limit_calls) == calls  # once a minute
 
-    runs._limits_asked = 0.0
+    # A background refresh skips the accounts that just reported: it does not count as the person's reading.
+    runs._limits_read = 0.0
+
+    async def background():
+        runs.refresh_limits(force=True)
+
+    client.portal.call(background)
+    wait_for(lambda: runs._limits_task.done())
+    calls = len(fake.limit_calls)
+    assert client.post("/api/limits/refresh").status_code == 200 and len(fake.limit_calls) > calls
+
+    runs._limits_read = 0.0
     fake.limits_fail = True
     failed = client.post("/api/limits/refresh")
     assert failed.status_code == 502 and "Could not read the usage limits now" in failed.text
     assert client.post("/api/limits/refresh").status_code == 502  # again within the minute: the error, not the old values
 
     fake.limits_fail, fake.limits_hang = False, 1.0
-    runs._limits_asked = 0.0
+    runs._limits_read = 0.0
     monkeypatch.setattr(system, "READ_LIMITS_TIMEOUT", 0.2)
     started = time.monotonic()
     assert client.post("/api/limits/refresh").status_code == 502

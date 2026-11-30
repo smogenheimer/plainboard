@@ -253,6 +253,7 @@ class RunManager:
         self._missing: dict[int, float] = {}  # running turn -> since when the runner does not list it
         self._lost: set[int] = set()  # turns being ended because the runner lost them
         self._limits_asked = 0.0
+        self._limits_read = 0.0  # the last full reading (``read_limits_now``): a background one skips fresh accounts
         self._limits_task: asyncio.Task[None] | None = None
         self._limits_failed = ""  # why the last reading a person asked for failed
         self._sign_ins_asked = 0.0
@@ -1196,11 +1197,11 @@ class RunManager:
             await asyncio.wait([self._limits_task], timeout=timeout)
             if not self._limits_task.done():
                 raise RunnerError("The runner did not answer in time")
-        if min_gap and self._limits_asked and time.monotonic() - self._limits_asked < min_gap:
+        if min_gap and self._limits_read and time.monotonic() - self._limits_read < min_gap:
             if strict and self._limits_failed:
                 raise RunnerError(self._limits_failed)
             return
-        self._limits_asked = time.monotonic()
+        self._limits_asked = self._limits_read = time.monotonic()
         task = self._limits_task = asyncio.create_task(self._refresh_limits(force=True, strict=strict), name="limits-read")
         task.add_done_callback(lambda t: t.cancelled() or t.exception())  # one given up on is not "never retrieved"
         try:

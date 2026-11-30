@@ -25,6 +25,7 @@ import {
   useMemo,
   useState,
   type PointerEvent as ReactPointerEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
@@ -526,11 +527,13 @@ function ProjectWorkspace({
     const onUp = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
       document.body.style.cursor = "";
     };
     document.body.style.cursor = "col-resize";
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp); // a cancelled drag (palm rejection) ends without pointerup
   };
 
   const startSideResize = (e: ReactPointerEvent) => {
@@ -540,11 +543,28 @@ function ProjectWorkspace({
     const onUp = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
       document.body.style.cursor = "";
     };
     document.body.style.cursor = "col-resize";
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp); // a cancelled drag (palm rejection) ends without pointerup
+  };
+
+  // The window-splitter keys: arrows move it, Home and End to its bounds, Enter back to the default.
+  const sideKey = (e: ReactKeyboardEvent) => {
+    const now = clampSide(sideWidth);
+    const to =
+      e.key === "ArrowLeft" ? now - 16
+      : e.key === "ArrowRight" ? now + 16
+      : e.key === "Home" ? MIN_SIDE
+      : e.key === "End" ? MAX_SIDE
+      : e.key === "Enter" ? SIDE_WIDTH
+      : null;
+    if (to === null) return;
+    e.preventDefault();
+    setSideWidth(clampSide(to));
   };
 
   const showPanel =
@@ -589,10 +609,15 @@ function ProjectWorkspace({
                 role="separator"
                 aria-orientation="vertical"
                 aria-label={t("nav.resizeSidebar")}
+                aria-valuenow={clampSide(sideWidth)}
+                aria-valuemin={MIN_SIDE}
+                aria-valuemax={MAX_SIDE}
+                tabIndex={0}
                 title={t("nav.resizeSidebar")}
                 onPointerDown={startSideResize}
+                onKeyDown={sideKey}
                 onDoubleClick={() => setSideWidth(SIDE_WIDTH)}
-                className="absolute inset-y-0 -right-1.5 z-20 w-3 cursor-col-resize hover:bg-fg/15"
+                className="absolute inset-y-0 -right-1.5 z-20 w-3 cursor-col-resize hover:bg-fg/15 focus-visible:bg-fg/15"
               />
             )}
             <div

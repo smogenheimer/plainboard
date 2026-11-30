@@ -190,7 +190,7 @@ class TelegramWatcher:
                 shown = await self._shown_files(s, bot, decision)
                 if shown is None:  # sent before we tracked it: shown again, this press confirms it
                     return "Evidence sent again. Press the button again to answer."
-                await decision_service.respond(s, self._runs, decision, option_index=option, text=text, author=author, attachment_ids=shown, shown_only=True)
+                await decision_service.respond(s, self._runs, decision, option_index=option, text=text, author=author, attachment_ids=shown, shown_only=True, user=user)
             except ServiceError as exc:
                 return str(exc)[:190]
         await self._close(s, bot, decision, by_telegram=True)

@@ -102,5 +102,5 @@ async def answer(decision_id: int, body: DecisionAnswer, session: Session, runs:
     user = await _user(session, x_telegram_init_data)
     decision = await decision_service.get(session, decision_id)
     author = await user_service.author(session, user, decision.project_id)
-    await decision_service.respond(session, runs, decision, option_index=body.option_index, text=body.text, author=author, attachment_ids=body.attachment_ids)
+    await decision_service.respond(session, runs, decision, option_index=body.option_index, text=body.text, author=author, attachment_ids=body.attachment_ids, user=user)
     return DecisionOut.model_validate(decision)

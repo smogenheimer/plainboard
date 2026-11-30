@@ -672,6 +672,7 @@ function CommentEditor({ taskId, comment, onSaved, onCancel }: { taskId: number;
   const { t } = useTranslation();
   const [text, setText] = useState(comment.body);
   const [saving, setSaving] = useState(false);
+  const busy = useRef(false); // set at once: a second Ctrl+Enter before the next render sends nothing
   const [error, setError] = useState<string | null>(null);
   const field = useRef<HTMLTextAreaElement>(null);
 
@@ -687,8 +688,9 @@ function CommentEditor({ taskId, comment, onSaved, onCancel }: { taskId: number;
   }, [onCancel]);
 
   const save = async () => {
-    if (!text.trim()) return;
+    if (busy.current || !text.trim()) return;
     if (text === comment.body) return onCancel();
+    busy.current = true;
     setSaving(true);
     setError(null);
     try {
@@ -696,6 +698,7 @@ function CommentEditor({ taskId, comment, onSaved, onCancel }: { taskId: number;
     } catch (err) {
       setError(errorMessage(err));
     } finally {
+      busy.current = false;
       setSaving(false);
     }
   };
@@ -776,7 +779,9 @@ function Comments({ taskId, comments, total, canWrite }: { taskId: number; comme
 
   const saved = (c: Comment) => {
     setSeen((prev) => mergeComments(prev, [c]));
-    setEditing(null);
+    // The ticket's newest comments win over seen ones in shown: they carry the saved text too until the refetch.
+    qc.setQueryData<TaskDetail>(qk.task(taskId), (old) => (old ? { ...old, comments: old.comments.map((o) => (o.id === c.id ? c : o)) } : old));
+    setEditing((open) => (open === c.id ? null : open)); // another comment's editor opened meanwhile stays open
     qc.invalidateQueries({ queryKey: qk.task(taskId) });
   };
 
