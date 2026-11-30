@@ -6,6 +6,7 @@ import {
   BarChart3,
   BookOpen,
   CalendarClock,
+  Flag,
   FolderKanban,
   GitMerge,
   Lightbulb,
@@ -75,10 +76,12 @@ const FlowView = lazy(() => import("../flow/FlowView").then((m) => ({ default: m
 const StatsView = lazy(() => import("../stats/StatsView").then((m) => ({ default: m.StatsView })));
 const IdeasView = lazy(() => import("../ideas/IdeasView").then((m) => ({ default: m.IdeasView })));
 const DocsView = lazy(() => import("../docs/DocsView").then((m) => ({ default: m.DocsView })));
+const EpicsView = lazy(() => import("../epics/EpicsView").then((m) => ({ default: m.EpicsView })));
 const TeamView = lazy(() => import("../team/TeamView").then((m) => ({ default: m.TeamView })));
 
 export type View =
   | "board"
+  | "epics"
   | "ideas"
   | "chat"
   | "team"
@@ -92,6 +95,7 @@ export type View =
 
 const VIEWS: { id: View; icon: (cls: string) => ReactNode }[] = [
   { id: "board", icon: (c) => <FolderKanban className={c} /> },
+  { id: "epics", icon: (c) => <Flag className={c} /> },
   { id: "chat", icon: (c) => <MessageSquare className={c} /> },
   { id: "ideas", icon: (c) => <Lightbulb className={c} /> },
   { id: "flow", icon: (c) => <GitMerge className={c} /> },
@@ -105,7 +109,7 @@ const VIEWS: { id: View; icon: (cls: string) => ReactNode }[] = [
   { id: "project", icon: (c) => <SlidersHorizontal className={c} /> },
 ];
 /** The main navigation: daily work, in the sidebar and as the phone's tabs. */
-const MAIN: View[] = ["board", "chat", "ideas", "flow", "team"];
+const MAIN: View[] = ["board", "epics", "chat", "ideas", "flow", "team"];
 /** On phones the tabs have room for four views and the search: the team moves to the "…" menu. */
 const PHONE_MAIN: View[] = ["board", "chat", "ideas", "flow"];
 /** The rest: in the "…" menu at the project name and in the palette (Ctrl+K). */
@@ -724,6 +728,7 @@ function ProjectWorkspace({
                 }
               >
                 {view === "team" && <TeamView />}
+                {view === "epics" && <EpicsView />}
                 {view === "ideas" && <IdeasView focus={ideaRequest} />}
                 {view === "notes" && <NotesView key={noteRequest.n} initial={noteRequest.id} />}
                 {view === "docs" && <DocsView focus={docRequest} />}

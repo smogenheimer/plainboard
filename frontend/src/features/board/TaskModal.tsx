@@ -3,7 +3,7 @@ import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, CircleDashed, 
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { api, errorMessage } from "../../api/client";
-import { qk, useMe, useTask } from "../../api/queries";
+import { qk, useEpics, useMe, useTask } from "../../api/queries";
 import type { Assignment, Attachment, Comment, Priority, TaskDetail, TaskStatus } from "../../api/types";
 import { AttachmentGrid } from "../../components/AttachmentGrid";
 import { Lightbox } from "../../components/Lightbox";
@@ -23,6 +23,7 @@ import { Decisions, isMedia, reviewAttachmentIds } from "./Decisions";
 import { FlowTicket } from "../flow/Integrations";
 import { Label } from "./TaskCard";
 import { PreferredMemberSelect } from "./PreferredMember";
+import { EpicSelect } from "./Epics";
 import { languageName } from "../projects/CustomerLanguages";
 
 const PRIORITIES: Priority[] = ["low", "medium", "high", "urgent"];
@@ -32,6 +33,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
   const { project, canWrite, agentById } = useShell();
   const qc = useQueryClient();
   const task = useTask(taskId);
+  const epics = useEpics(project.id);
   const [error, setError] = useState<unknown>(null);
   const [viewing, setViewing] = useState<number | null>(null);
 
@@ -218,6 +220,13 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
               </Select>
             ) : (
               <div>{t(`priority.${data.priority}`)}</div>
+            )}
+          </SideField>
+          <SideField label={t("epics.epic")}>
+            {canWrite ? (
+              <EpicSelect value={data.epic_id} onChange={(id) => patch({ epic_id: id })} />
+            ) : (
+              <div>{(data.epic_id && epics.data?.find((e) => e.id === data.epic_id)?.title) || t("epics.none")}</div>
             )}
           </SideField>
           <SideField label={t("ticket.preferred")}>

@@ -235,6 +235,7 @@ class Project(Timestamps, Base):
     system: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     __table_args__ = (Index("uq_projects_system", "system", unique=True, sqlite_where=text("system"), postgresql_where=text("system")),)
     task_counter: Mapped[int] = mapped_column(Integer, default=0)
+    epic_counter: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # the last epic's number (#47)
     label_colors: Mapped[dict[str, str]] = mapped_column(JSON, default=dict)  # label name -> color name
     auto_archive_days: Mapped[int] = mapped_column(Integer, default=14)  # done tickets leave the board after this; 0 = never
     review_days: Mapped[int] = mapped_column(Integer, default=3)  # tickets left in review go to the manager after this; 0 = never
@@ -526,6 +527,22 @@ class Task(Timestamps, Base):
     test_steps: Mapped[str] = mapped_column(Text, default="", server_default="")
     # The member it should go to when it starts (#30): a wish for the manager, never a start by itself.
     preferred_agent_id: Mapped[int | None] = mapped_column(ForeignKey("agents.id", ondelete="SET NULL"))
+    # The epic it belongs to (#47, services/epics.py); None: none. Deleting the epic leaves the ticket without one.
+    epic_id: Mapped[int | None] = mapped_column(ForeignKey("epics.id", ondelete="SET NULL"), index=True)
+
+
+class Epic(Timestamps, Base):
+    """A larger goal that holds tickets (#47), referred to as E<number>. Its progress is its tickets done of all;
+    only the manager or a person moves it to done (services/epics.py)."""
+
+    __tablename__ = "epics"
+    __table_args__ = (UniqueConstraint("project_id", "number"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    number: Mapped[int] = mapped_column(Integer)
+    title: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(10), default="open")  # open, done
 
 
 class BoardColumn(Base):

@@ -34,6 +34,7 @@ import type {
   IdeaVersion,
   Stats,
   BoardColumn,
+  Epic,
   Task,
   TaskDetail,
   TodoPage,
@@ -58,6 +59,7 @@ export const qk = {
   agents: (pid: number) => ["agents", pid] as const,
   tasks: (pid: number) => ["tasks", pid] as const,
   columns: (pid: number) => ["columns", pid] as const,
+  epics: (pid: number) => ["epics", pid] as const,
   task: (id: number) => ["task", id] as const,
   todos: (agentId: number, state: TodoState) => ["todos", agentId, state] as const,
   ownNotes: (agentId: number) => ["ownNotes", agentId] as const,
@@ -136,6 +138,7 @@ export const usePreviews = (pid: number, enabled: boolean) =>
   useQuery({ queryKey: qk.previews(pid), queryFn: () => api.get<Preview[]>(`/projects/${pid}/previews`), enabled, refetchInterval: 10_000 });
 export const useColumns = (pid: number) =>
   useQuery({ queryKey: qk.columns(pid), queryFn: () => api.get<BoardColumn[]>(`/projects/${pid}/columns`) });
+export const useEpics = (pid: number) => useQuery({ queryKey: qk.epics(pid), queryFn: () => api.get<Epic[]>(`/projects/${pid}/epics`) });
 export const useTasks = (pid: number) =>
   useQuery({ queryKey: qk.tasks(pid), queryFn: () => api.get<Task[]>(`/projects/${pid}/tasks`) });
 // Shares the tasks key, so every ticket event refreshes it too.

@@ -202,6 +202,23 @@ export interface Agent {
 }
 
 /** A project's own board column inside one of the five statuses (#26). */
+/** A larger goal that holds tickets (#47). */
+export interface Epic {
+  id: number;
+  number: number;
+  /** E<number> */
+  ref: string;
+  title: string;
+  description: string;
+  status: "open" | "done";
+  /** Its tickets in done, archived ones too. */
+  done: number;
+  /** Its tickets on the board and its archived done ones. */
+  total: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface BoardColumn {
   id: number;
   status: TaskStatus;
@@ -232,6 +249,8 @@ export interface Task {
   test_steps?: string;
   /** The member it should go to when it starts (#30): a wish for the manager. */
   preferred_agent_id?: number | null;
+  /** The epic it belongs to (#47). */
+  epic_id?: number | null;
   archived_at: string | null;
   /** When it last moved to done; null outside done. */
   done_at?: string | null;

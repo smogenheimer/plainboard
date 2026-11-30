@@ -213,10 +213,14 @@ function handle(qc: QueryClient, pid: number, event: ServerEvent) {
     case "decision":
       invalidateSoon(qc, qk.tasks(pid));
       invalidateSoon(qc, ["task"]);
+      if (entity === "task") invalidateSoon(qc, qk.epics(pid)); // their progress
       if (entity === "attachment") invalidateSoon(qc, ["docs", pid, "files"]);
       break;
     case "columns":
       qc.setQueryData(qk.columns(pid), data.columns);
+      break;
+    case "epics":
+      qc.setQueryData(qk.epics(pid), data.epics);
       break;
     case "todo":
       invalidateSoon(qc, ["todos"]);
