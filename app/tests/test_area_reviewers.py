@@ -37,7 +37,7 @@ def hand_over(client, pid: int, send, changed: list[str] | None) -> None:
         wait_for(lambda: len(fake.job_specs) > jobs and client.app_ref.state.runs._job_waiters)
         (job,) = fake.job_specs[jobs:]
         assert job.command.startswith("cd api || exit 97") and review_service.CHANGED_MARK in job.command
-        fake.jobs[job.id] = JobState(running=False, exit_code=0, log_path="/jobs/diff.log", tail="\n".join([review_service.CHANGED_MARK, *changed]))
+        fake.jobs[job.id] = JobState(running=False, exit_code=0, log_path="/jobs/diff.log", tail="\n".join([*(review_service.CHANGED_LINE + f for f in changed), review_service.CHANGED_MARK]))
         job_tick(client)
     wait_for(lambda: idle(client, pid))
     assert len(fake.job_specs) == jobs + (changed is not None)
@@ -72,10 +72,14 @@ def test_paths_are_limited_per_glob_so_that_every_reviewer_keeps_its_evidence():
     from types import SimpleNamespace
 
     script = review_service.diff_script("api", "feat-a", "abc1234def", "main", ["a/**", "z/**"])
-    matched = script.splitlines()[-2]  # what reads the matching paths out of $files
-    files = "\n".join([*(f"a/{i}.py" for i in range(150)), "z/one.py"])
-    out = subprocess.run(["sh", "-c", matched], env={**os.environ, "files": files}, capture_output=True, text=True, check=True).stdout.split()
+    matched = "\n".join(script.splitlines()[-4:])  # what reads the matching paths out of $files, then the closing mark
+    files = "\n".join([*(f"a/long/folder/name/{i}.py" for i in range(150)), "z/one.py"])
+    output = subprocess.run(["sh", "-c", matched], env={**os.environ, "files": files}, capture_output=True, text=True, check=True).stdout
+    out = review_service.read_changed(output)
     assert "z/one.py" in out and len([f for f in out if f.startswith("a/")]) == review_service.CHANGED_LIMIT
+    # The runner hands back only the last 1000 characters of the output (runner jobs.TAIL_CHARS): each glob's first match is in them.
+    tail = review_service.read_changed(output.strip()[-1000:])
+    assert "z/one.py" in tail and "a/long/folder/name/0.py" in tail
     a, z = SimpleNamespace(reviews=[], reviews_risky=["a/**"]), SimpleNamespace(reviews=[], reviews_risky=["z/**"])
     assert [(agent, files) for agent, files, _ in review_service.chosen([a, z], out, False)][1] == (z, ["z/one.py"])
 

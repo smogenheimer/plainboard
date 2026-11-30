@@ -28,6 +28,7 @@ from .util import truncate
 WAITING, APPROVED, FINDINGS, SKIPPED = "waiting", "approved", "findings", "skipped"
 CHANGED_MARK = "PLAINBOARD-CHANGED-FILES"
 CHANGED_LIMIT = 100  # matched paths read back from the diff, per glob: each reviewer's area keeps its own
+CHANGED_LINE = "+ "  # starts a matched path's line in the diff job's output
 _SPECIAL = set(".^$+(){}|\\[]")
 
 
@@ -118,8 +119,13 @@ def diff_script(folder: str, branch: str, head: str, base: str, globs: list[str]
 
     q = shlex.quote
     base_ref = f"refs/remotes/origin/{base}" if base else "refs/remotes/origin/HEAD"
-    # Limited per glob, not overall: many paths in one area must not hide the one path in another reviewer's.
-    matched = "; ".join(f"printf '%s\\n' \"$files\" | grep -E -e {q(glob_regex(g))} | head -n {CHANGED_LIMIT}" for g in globs)
+    # Limited per glob, not overall: many paths in one area must not hide the one path in another reviewer's. And the
+    # runner returns only the end of a job's output (its tail): the first match of each glob comes last, right before
+    # the closing mark, so every reviewer's area keeps its evidence however many paths come before.
+    def matched(limit: int) -> str:
+        found = "; ".join(f"printf '%s\\n' \"$files\" | grep -E -e {q(glob_regex(g))} | head -n {limit}" for g in globs)
+        return f"{{ {found}; }} | sort -u | sed 's/^/{CHANGED_LINE}/'"
+
     return "\n".join(
         [
             f"cd {q(folder)} || exit 97",
@@ -127,17 +133,20 @@ def diff_script(folder: str, branch: str, head: str, base: str, globs: list[str]
             f"git cat-file -e {head}^{{commit}} 2>/dev/null || git fetch -q origin {q(branch)} || exit 97",
             f"from=$(git merge-base {q(base_ref)} {head}) || exit 97",
             f'files=$(git -c core.quotepath=off diff --name-only "$from" {head}) || exit 97',
+            matched(CHANGED_LIMIT),
+            matched(1),
             f"echo {CHANGED_MARK}",
-            f"{{ {matched}; }} | sort -u",
             "exit 0",
         ]
     )
 
 
 def read_changed(text: str | None) -> list[str] | None:
+    """The matched paths from the end of the diff job's output (diff_script); None if it did not get to its end."""
     if not text or CHANGED_MARK not in text:
         return None
-    return [line.strip() for line in text.split(CHANGED_MARK, 1)[1].splitlines() if line.strip()]
+    lines = text.rsplit(CHANGED_MARK, 1)[0].splitlines()
+    return list(dict.fromkeys(path for line in lines if line.startswith(CHANGED_LINE) and (path := line[len(CHANGED_LINE) :].strip())))
 
 
 def pending(review: dict[str, Any] | None) -> list[dict[str, Any]]:
