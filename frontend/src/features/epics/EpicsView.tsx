@@ -19,11 +19,9 @@ import { useShell } from "../layout/shell-context";
 const PRIORITIES: Priority[] = ["low", "medium", "high", "urgent"];
 /** Handle, fold, reference, title, status, priority, progress, tickets; phones keep reference, title and progress.
  * The title takes all the room the compact status, priority and progress leave. */
-const GRID = "grid grid-cols-[1.25rem_1.25rem_2.5rem_minmax(0,1fr)_6.5rem] md:grid-cols-[1.25rem_1.25rem_3rem_minmax(0,1fr)_7.5rem_5.5rem_8rem_3rem] items-center gap-x-2 pl-2 pr-4";
+const GRID = "grid grid-cols-[1.25rem_1.25rem_2.5rem_minmax(0,1fr)_7rem] md:grid-cols-[1.25rem_1.25rem_3rem_minmax(0,1fr)_7.5rem_5.5rem_8rem_3rem] items-center gap-x-2 pl-2 pr-4";
 /** Unfolded content starts under the reference on phones and under the title from md (handle + fold + reference + gaps). */
 const UNDER_TITLE = "pl-16 md:pl-[7.5rem]";
-/** Status marks as on the board: filled = in progress, hollow = review, check = done. */
-const STATUS_MARK: Partial<Record<TaskStatus, string>> = { in_progress: "mk-run", review: "mk-plan", done: "mk-done" };
 
 type Shown = "active" | "archived";
 type Editing = { epic?: Epic } | null;
@@ -164,7 +162,7 @@ function EpicRow({
         options={STATUSES.map((s) => ({ value: s, label: t(`taskStatus.${s}`) }))}
         chip={(s) => (
           <>
-            {STATUS_MARK[s as TaskStatus] && <span className={clsx("mk", STATUS_MARK[s as TaskStatus])} />}
+            <span data-part="status-dot" data-status={s} />
             <span className="truncate">{t(`taskStatus.${s}`)}</span>
           </>
         )}
@@ -178,6 +176,7 @@ function EpicRow({
         options={PRIORITIES.map((p) => ({ value: p, label: t(`priority.${p}`) }))}
         chip={(p) => <span className="truncate">{t(`priority.${p}`)}</span>}
         chipClass={(p) => priorityStyle[p as Priority]}
+        priority
       />
     </>
   );
@@ -262,9 +261,9 @@ function EpicTickets({ epic }: { epic: Epic }) {
                   <span className="min-w-0 flex-1 truncate">{task.title}</span>
                   {(task.priority !== "medium" || task.labels.length > 0) && (
                     <span className="flex max-w-[45%] shrink-0 items-center gap-1 overflow-hidden">
-                      {task.priority !== "medium" && <span className={clsx(TAG, "shrink-0", priorityStyle[task.priority])}>{t(`priority.${task.priority}`)}</span>}
+                      {task.priority !== "medium" && <span data-part="tag" data-priority={task.priority} className={clsx(TAG, "shrink-0", priorityStyle[task.priority])}>{t(`priority.${task.priority}`)}</span>}
                       {task.labels.map((label) => (
-                        <Label key={label} colors={project.label_colors} label={label} className={clsx(TAG, "text-fg-2 ring-line max-md:hidden")} />
+                        <Label key={label} tag colors={project.label_colors} label={label} className={clsx(TAG, "text-fg-2 ring-line max-md:hidden")} />
                       ))}
                     </span>
                   )}
@@ -288,6 +287,7 @@ function ChipSelect({
   chip,
   chipClass,
   className,
+  priority,
 }: {
   label: string;
   value: string;
@@ -296,10 +296,12 @@ function ChipSelect({
   chip: (value: string) => ReactNode;
   chipClass: (value: string) => string;
   className?: string;
+  /** A priority tag: the designs colour it like the board's priority tags. */
+  priority?: boolean;
 }) {
   const { canWrite } = useShell();
   const tag = (
-    <span className={clsx(TAG, "min-w-0", chipClass(value))}>
+    <span data-part="tag" data-priority={priority ? value : undefined} className={clsx(TAG, "min-w-0", chipClass(value))}>
       {chip(value)}
       {canWrite && <ChevronDown className="size-3 shrink-0 text-fg-3" />}
     </span>
