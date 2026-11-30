@@ -128,7 +128,9 @@
     "descriptionPlaceholder": "The goal, in Markdown",
     "confirmDelete": "Delete this epic? Its tickets stay, without an epic.",
     "noTickets": "No tickets in this epic yet.",
-    "archived": "archived"
+    "archived": "archived",
+    "hintArchived": "Archived epics are off the table but keep their tickets. Archive an epic from its unfolded row; restore it here.",
+    "noTicketsShort": "No tickets"
   },
 
   "taskStatus": {

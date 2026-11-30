@@ -12,7 +12,7 @@ import { useShell } from "../layout/shell-context";
 import { EpicTag } from "./Epics";
 
 /** A tag on a ticket row: one outlined mark of fixed height, so tags read as a set. */
-const TAG = "inline-flex h-5 max-w-full items-center gap-1.5 rounded-sm px-1.5 ring-1 ring-inset";
+export const TAG = "inline-flex h-5 max-w-full items-center gap-1.5 rounded-sm px-1.5 ring-1 ring-inset";
 
 /** Priority is rank, so it is told by weight, case and reversal, not by colour. It is always the
  * first tag of a row; medium is not shown. */
