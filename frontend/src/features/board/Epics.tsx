@@ -10,11 +10,11 @@ import { useShell } from "../layout/shell-context";
 /** The epic the board is filtered to: a ticket added there goes into it. */
 export const BoardEpicContext = createContext<number | null>(null);
 
-/** Picks a ticket's epic (#47): the open ones, and the current one even when it is done. */
+/** Picks a ticket's epic (#47): those not done yet, and the current one even when it is done. */
 export function EpicSelect({ value, onChange, className }: { value: number | null | undefined; onChange: (id: number | null) => void; className?: string }) {
   const { t } = useTranslation();
   const { project } = useShell();
-  const epics = (useEpics(project.id).data ?? []).filter((e) => e.status === "open" || e.id === value);
+  const epics = (useEpics(project.id).data ?? []).filter((e) => e.status !== "done" || e.id === value);
   return (
     <Select value={value ?? ""} onChange={(e) => onChange(e.target.value ? Number(e.target.value) : null)} className={className} aria-label={t("epics.epic")}>
       <option value="">{t("epics.none")}</option>
@@ -62,6 +62,7 @@ export function EpicTag({ epicId, className }: { epicId: number; className?: str
 export function EpicProgress({ epic, className }: { epic: Epic; className?: string }) {
   const { t } = useTranslation();
   const share = epic.total ? epic.done / epic.total : 0;
+  const percent = Math.round(share * 100);
   return (
     <div className={clsx("flex items-center gap-2", className)}>
       <div
@@ -72,9 +73,11 @@ export function EpicProgress({ epic, className }: { epic: Epic; className?: stri
         aria-label={t("epics.progress", { done: epic.done, total: epic.total })}
         className="h-1.5 min-w-16 flex-1 overflow-hidden rounded-full bg-sunk ring-1 ring-line ring-inset"
       >
-        <div className="h-full rounded-full bg-fg" style={{ width: `${Math.round(share * 100)}%` }} />
+        <div className="h-full rounded-full bg-fg" style={{ width: `${percent}%` }} />
       </div>
-      <span className="shrink-0 text-fg-3 tabular-nums">{t("epics.progress", { done: epic.done, total: epic.total })}</span>
+      <span className="w-10 shrink-0 text-right font-medium tabular-nums" title={t("epics.progress", { done: epic.done, total: epic.total })}>
+        {percent}%
+      </span>
     </div>
   );
 }

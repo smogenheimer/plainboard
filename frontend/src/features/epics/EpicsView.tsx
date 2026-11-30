@@ -1,184 +1,222 @@
+import { closestCenter, DndContext, KeyboardSensor, MouseSensor, TouchSensor, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
+import { arrayMove, SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
 import { useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
-import { ChevronLeft, Flag, Plus, Trash2 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { Archive, ChevronRight, Flag, GripVertical, Pencil, Plus, Trash2 } from "lucide-react";
+import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../../api/client";
-import { qk, useArchivedTasks, useEpics, useTasks } from "../../api/queries";
-import type { Epic, Task } from "../../api/types";
+import { qk, useArchivedEpics, useArchivedTasks, useEpics, useTasks } from "../../api/queries";
+import type { Epic, Priority, Task, TaskStatus } from "../../api/types";
 import { Markdown } from "../../components/Markdown";
-import { Button, ChatPanelToggle, EmptyState, ErrorText, Input, Segmented, Textarea } from "../../components/ui";
+import { Button, ChatPanelToggle, EmptyState, ErrorText, IconButton, Input, Modal, Segmented, Select, Spinner, Textarea } from "../../components/ui";
 import { STATUSES } from "../board/Board";
 import { EpicProgress } from "../board/Epics";
+import { priorityStyle } from "../board/TaskCard";
 import { useShell } from "../layout/shell-context";
 
-type Shown = "open" | "done";
+const PRIORITIES: Priority[] = ["low", "medium", "high", "urgent"];
+/** Handle, fold, reference, title, status, priority, progress, tickets; phones keep reference, title and progress. */
+const GRID = "grid grid-cols-[1.25rem_1.25rem_2.5rem_minmax(0,1fr)_7rem] md:grid-cols-[1.25rem_1.25rem_3rem_minmax(0,1fr)_9rem_7rem_11rem_4.5rem] items-center gap-x-2";
 
-/** Epics (#47): larger goals that hold tickets, with their progress; each one's page shows its tickets by status. */
+type Shown = "active" | "archived";
+type Editing = { epic?: Epic } | null;
+
+/** Epics (#47): a table of larger goals in their own order, with the statuses and priorities of tickets and their
+ * progress; a row unfolds to show its description and its tickets by status. */
 export function EpicsView() {
   const { t } = useTranslation();
   const { project, canWrite } = useShell();
   const qc = useQueryClient();
-  const epics = useEpics(project.id);
-  const [shown, setShown] = useState<Shown>("open");
-  const [selected, setSelected] = useState<number | "new" | null>(null);
-  // Phones show either the list or one epic.
-  const [detail, setDetail] = useState(false);
-  const open = (id: number | "new") => {
-    setSelected(id);
-    setDetail(true);
-  };
-  const list = (epics.data ?? []).filter((e) => e.status === shown);
-  const current = typeof selected === "number" ? epics.data?.find((e) => e.id === selected) : undefined;
+  const [shown, setShown] = useState<Shown>("active");
+  const active = useEpics(project.id);
+  const archived = useArchivedEpics(project.id, shown === "archived");
+  const epics = (shown === "active" ? active : archived).data;
+  const [open, setOpen] = useState<number[]>([]);
+  const [editing, setEditing] = useState<Editing>(null);
+  const [error, setError] = useState<unknown>(null);
+  const sensors = useSensors(
+    useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 250, tolerance: 8 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
+  const sortable = canWrite && shown === "active";
 
-  useEffect(() => {
-    if (selected === null && list.length) setSelected(list[0].id);
-  }, [list, selected]);
-
-  const saved = (epic: Epic) => {
+  const toggle = (id: number) => setOpen((o) => (o.includes(id) ? o.filter((x) => x !== id) : [...o, id]));
+  const patch = async (epic: Epic, body: Partial<Pick<Epic, "status" | "priority" | "title" | "description">> & { archived?: boolean }) => {
+    setError(null);
+    try {
+      await api.patch<Epic>(`/projects/${project.id}/epics/${epic.id}`, body);
+    } catch (err) {
+      setError(err);
+    }
     qc.invalidateQueries({ queryKey: qk.epics(project.id) });
-    setShown(epic.status);
-    setSelected(epic.id);
+  };
+  const onDragEnd = async (e: DragEndEvent) => {
+    const list = active.data ?? [];
+    const from = list.findIndex((x) => `e-${x.id}` === e.active.id);
+    const to = list.findIndex((x) => `e-${x.id}` === e.over?.id);
+    if (from < 0 || to < 0 || from === to) return;
+    const moved = arrayMove(list, from, to);
+    qc.setQueryData(qk.epics(project.id), moved);
+    try {
+      await api.put(`/projects/${project.id}/epics/order`, { ids: moved.map((x) => x.id) });
+    } catch (err) {
+      setError(err);
+    }
+    qc.invalidateQueries({ queryKey: qk.epics(project.id) });
   };
 
   return (
-    <div className="flex h-full">
-      <aside className={clsx("flex w-full shrink-0 flex-col border-line md:w-80 md:border-r", detail && "max-md:hidden")}>
-        <div className="flex h-12 shrink-0 items-center gap-2 border-b border-line px-2.5">
-          <h1 className="mr-1 font-extrabold">{t("nav.epics")}</h1>
-          <Segmented
-            value={shown}
-            onChange={(v) => {
-              setShown(v);
-              setSelected(null);
-            }}
-            options={[
-              { value: "open", label: t("epics.open") },
-              { value: "done", label: t("epics.done") },
-            ]}
-          />
-          <div className="flex-1" />
-          {canWrite && <Button variant="primary" size="md" icon={<Plus className="size-4" />} onClick={() => open("new")} aria-label={t("epics.new")} />}
-        </div>
-        <ul className="scroll-thin flex-1 overflow-y-auto">
-          {list.map((e) => (
-            <li key={e.id}>
-              <button onClick={() => open(e.id)} className={clsx("w-full border-b border-line px-2.5 py-2 text-left", selected === e.id ? "bg-sunk" : "hover:bg-sunk")}>
-                <div className="flex items-center gap-1.5 font-medium">
-                  <span className="shrink-0 text-fg-3 tabular-nums">{e.ref}</span>
-                  <span className="truncate">{e.title}</span>
-                </div>
-                <EpicProgress epic={e} className="mt-1" />
-              </button>
-            </li>
-          ))}
-          {epics.data && list.length === 0 && <li className="px-2 py-6 text-center text-fg-3">{t(shown === "open" ? "epics.emptyOpen" : "epics.emptyDone")}</li>}
-        </ul>
-      </aside>
-      <section className={clsx("relative min-w-0 flex-1 flex-col", detail ? "flex" : "max-md:hidden md:flex")}>
-        <div className="absolute top-2.5 right-4 z-10 flex items-center">
-          <ChatPanelToggle where="view" />
-        </div>
-        <button onClick={() => setDetail(false)} className="flex items-center gap-1 px-4 pt-3 text-fg-3 md:hidden">
-          <ChevronLeft className="size-4" /> {t("epics.back")}
-        </button>
-        <div className="min-h-0 flex-1">
-          {selected === "new" ? (
-            <EpicPage key="new" onSaved={saved} />
-          ) : current ? (
-            <EpicPage
-              key={current.id}
-              epic={current}
-              onSaved={saved}
-              onDeleted={() => {
-                qc.invalidateQueries({ queryKey: qk.epics(project.id) });
-                setSelected(null);
-                setDetail(false);
-              }}
-            />
-          ) : (
-            <EmptyState icon={<Flag className="size-10" />} title={t("nav.epics")}>
-              {t("epics.hint")}
-            </EmptyState>
-          )}
-        </div>
-      </section>
+    <div className="flex h-full flex-col">
+      <header className="flex h-12 shrink-0 items-center gap-2 border-b border-line px-4">
+        <h1 className="mr-1 font-extrabold">{t("nav.epics")}</h1>
+        <Segmented
+          value={shown}
+          onChange={setShown}
+          options={[
+            { value: "active", label: t("epics.active") },
+            { value: "archived", label: t("epics.archivedTab") },
+          ]}
+        />
+        <div className="flex-1" />
+        {canWrite && (
+          <Button variant="primary" className="max-sm:w-11 max-sm:px-0" icon={<Plus className="size-4" />} aria-label={t("epics.new")} onClick={() => setEditing({})}>
+            <span className="label-line max-sm:hidden">{t("epics.new")}</span>
+          </Button>
+        )}
+        <ChatPanelToggle where="view" divider />
+      </header>
+      <ErrorText error={error} />
+      <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
+        {!epics ? (
+          <div className="p-6"><Spinner /></div>
+        ) : epics.length === 0 ? (
+          <EmptyState icon={<Flag className="size-10" />} title={t(shown === "active" ? "epics.empty" : "epics.emptyArchived")}>
+            {shown === "active" && t("epics.hint")}
+          </EmptyState>
+        ) : (
+          <div role="table" aria-label={t("nav.epics")} data-part="epics-table" className="min-w-0">
+            <div role="row" className={clsx(GRID, "sticky top-0 z-10 border-b border-line bg-bg px-2 py-1.5 text-fg-3")}>
+              <span />
+              <span />
+              <span role="columnheader">{t("epics.ref")}</span>
+              <span role="columnheader">{t("epics.title")}</span>
+              <span role="columnheader" className="max-md:hidden">{t("ticket.status")}</span>
+              <span role="columnheader" className="max-md:hidden">{t("ticket.priority")}</span>
+              <span role="columnheader">{t("epics.progressHead")}</span>
+              <span role="columnheader" className="text-right max-md:hidden">{t("epics.tickets")}</span>
+            </div>
+            <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
+              <SortableContext items={epics.map((x) => `e-${x.id}`)} strategy={verticalListSortingStrategy} disabled={!sortable}>
+                {epics.map((epic) => (
+                  <EpicRow
+                    key={epic.id}
+                    epic={epic}
+                    open={open.includes(epic.id)}
+                    sortable={sortable}
+                    onToggle={() => toggle(epic.id)}
+                    onPatch={(body) => patch(epic, body)}
+                    onEdit={() => setEditing({ epic })}
+                  />
+                ))}
+              </SortableContext>
+            </DndContext>
+          </div>
+        )}
+      </div>
+      {editing && <EpicDialog epic={editing.epic} onClose={() => setEditing(null)} />}
     </div>
   );
 }
 
-function EpicPage({ epic, onSaved, onDeleted }: { epic?: Epic; onSaved: (e: Epic) => void; onDeleted?: () => void }) {
+function EpicRow({
+  epic,
+  open,
+  sortable,
+  onToggle,
+  onPatch,
+  onEdit,
+}: {
+  epic: Epic;
+  open: boolean;
+  sortable: boolean;
+  onToggle: () => void;
+  onPatch: (body: { status?: TaskStatus; priority?: Priority; archived?: boolean }) => void;
+  onEdit: () => void;
+}) {
   const { t } = useTranslation();
-  const { project, canWrite } = useShell();
-  const [editing, setEditing] = useState(!epic);
-  const [title, setTitle] = useState(epic?.title ?? "");
-  const [description, setDescription] = useState(epic?.description ?? "");
-  const [error, setError] = useState<unknown>(null);
-
-  const run = async (call: () => Promise<Epic>) => {
-    setError(null);
-    try {
-      const saved = await call();
-      setEditing(false);
-      onSaved(saved);
-    } catch (err) {
-      setError(err);
-    }
-  };
-  const save = () =>
-    run(() =>
-      epic ? api.patch<Epic>(`/projects/${project.id}/epics/${epic.id}`, { title, description }) : api.post<Epic>(`/projects/${project.id}/epics`, { title, description }),
-    );
-  const setStatus = (status: Epic["status"]) => epic && run(() => api.patch<Epic>(`/projects/${project.id}/epics/${epic.id}`, { status }));
-  const remove = async () => {
-    if (!epic || !confirm(t("epics.confirmDelete"))) return;
-    await api.del(`/projects/${project.id}/epics/${epic.id}`);
-    onDeleted?.();
-  };
+  const { canWrite } = useShell();
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: `e-${epic.id}`, disabled: !sortable });
+  const choices = (
+    <>
+      <Select value={epic.status} onChange={(e) => onPatch({ status: e.target.value as TaskStatus })} disabled={!canWrite} aria-label={t("ticket.status")}>
+        {STATUSES.map((s) => (
+          <option key={s} value={s}>
+            {t(`taskStatus.${s}`)}
+          </option>
+        ))}
+      </Select>
+      <Select value={epic.priority} onChange={(e) => onPatch({ priority: e.target.value as Priority })} disabled={!canWrite} aria-label={t("ticket.priority")}>
+        {PRIORITIES.map((p) => (
+          <option key={p} value={p}>
+            {t(`priority.${p}`)}
+          </option>
+        ))}
+      </Select>
+    </>
+  );
 
   return (
-    <div className="scroll-thin h-full overflow-y-auto">
-      <div className="max-w-3xl space-y-4 px-4 pb-6">
-        <div className="flex min-h-12 items-center gap-3 border-b border-line md:pr-10">
-          {editing ? (
-            <Input autoFocus value={title} placeholder={t("epics.titlePlaceholder")} onChange={(e) => setTitle(e.target.value)} className="h-10 font-semibold" />
-          ) : (
-            <h1 className="min-w-0 flex-1 font-extrabold break-words">
-              <span className="mr-2 text-fg-3">{epic?.ref}</span>
-              {epic?.title}
-            </h1>
-          )}
-        </div>
-        {epic && <EpicProgress epic={epic} />}
-        <div className="flex flex-wrap items-center gap-2">
-          {epic && !editing && <span className="text-fg-3">{t(epic.status === "open" ? "epics.isOpen" : "epics.isDone")}</span>}
-          <div className="flex-1" />
-          {editing ? (
-            <>
-              {epic && <Button onClick={() => setEditing(false)}>{t("common.cancel")}</Button>}
-              <Button variant="primary" onClick={save} disabled={!title.trim()}>
-                {t("common.save")}
-              </Button>
-            </>
-          ) : (
-            canWrite &&
-            epic && (
-              <>
-                <Button onClick={() => setStatus(epic.status === "open" ? "done" : "open")}>{t(epic.status === "open" ? "epics.markDone" : "epics.reopen")}</Button>
-                <Button onClick={() => setEditing(true)}>{t("common.edit")}</Button>
-                <Button variant="danger" icon={<Trash2 className="size-3.5" />} onClick={remove} aria-label={t("common.delete")} />
-              </>
-            )
-          )}
-        </div>
-        <ErrorText error={error} />
-        {editing ? (
-          <Textarea value={description} onChange={(e) => setDescription(e.target.value)} placeholder={t("epics.descriptionPlaceholder")} rows={10} />
+    <div
+      ref={setNodeRef}
+      role="rowgroup"
+      data-part="epic"
+      style={{ transform: CSS.Translate.toString(transform), transition }}
+      className={clsx("border-b border-line bg-bg", isDragging && "relative z-20 shadow-lg")}
+    >
+      <div role="row" className={clsx(GRID, "px-2 py-1.5", open ? "bg-sunk" : "hover:bg-sunk")}>
+        {sortable ? (
+          <button type="button" {...attributes} {...listeners} aria-label={t("epics.drag")} className="cursor-grab touch-none text-fg-3 hover:text-fg">
+            <GripVertical className="size-4" />
+          </button>
         ) : (
-          epic?.description.trim() && <Markdown>{epic.description}</Markdown>
+          <span />
         )}
-        {epic && <EpicTickets epic={epic} />}
+        <button type="button" onClick={onToggle} aria-expanded={open} aria-label={t(open ? "epics.fold" : "epics.unfold")} className="text-fg-3 hover:text-fg">
+          <ChevronRight className={clsx("size-4 transition-transform", open && "rotate-90")} />
+        </button>
+        <span role="cell" className="text-fg-3 tabular-nums">{epic.ref}</span>
+        <button role="cell" type="button" onClick={onToggle} className="min-w-0 truncate text-left font-medium">
+          {epic.priority !== "medium" && <span className={clsx("mr-1.5 inline-flex h-5 items-center rounded-sm px-1.5 align-middle text-xs ring-1 ring-inset md:hidden", priorityStyle[epic.priority])}>{t(`priority.${epic.priority}`)}</span>}
+          {epic.title}
+        </button>
+        <div role="cell" className="contents max-md:hidden">{choices}</div>
+        <div role="cell">
+          <EpicProgress epic={epic} />
+        </div>
+        <span role="cell" className="text-right text-fg-3 tabular-nums max-md:hidden">
+          {epic.done}/{epic.total}
+        </span>
       </div>
+      {open && (
+        <div className="space-y-3 px-4 pt-2 pb-4 md:pl-[4.5rem]">
+          <div className="grid grid-cols-2 gap-2 md:hidden">{choices}</div>
+          {epic.description.trim() && <Markdown>{epic.description}</Markdown>}
+          {canWrite && (
+            <div className="flex flex-wrap gap-2">
+              <Button icon={<Pencil className="size-3.5" />} onClick={onEdit}>
+                {t("common.edit")}
+              </Button>
+              <Button icon={<Archive className="size-3.5" />} onClick={() => onPatch({ archived: !epic.archived_at })}>
+                {t(epic.archived_at ? "epics.restore" : "epics.archive")}
+              </Button>
+            </div>
+          )}
+          <EpicTickets epic={epic} />
+        </div>
+      )}
     </div>
   );
 }
@@ -196,7 +234,7 @@ function EpicTickets({ epic }: { epic: Epic }) {
 
   if (!groups.length) return <p className="text-fg-3">{t("epics.noTickets")}</p>;
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
       {groups.map((g) => (
         <section key={g.status} data-part="epic-status">
           <h2 className="mb-1 font-semibold">
@@ -216,5 +254,59 @@ function EpicTickets({ epic }: { epic: Epic }) {
         </section>
       ))}
     </div>
+  );
+}
+
+/** A new epic, or an epic's title and description; deleting it leaves its tickets without one. */
+function EpicDialog({ epic, onClose }: { epic?: Epic; onClose: () => void }) {
+  const { t } = useTranslation();
+  const { project } = useShell();
+  const qc = useQueryClient();
+  const [title, setTitle] = useState(epic?.title ?? "");
+  const [description, setDescription] = useState(epic?.description ?? "");
+  const [error, setError] = useState<unknown>(null);
+  const done = () => {
+    qc.invalidateQueries({ queryKey: qk.epics(project.id) });
+    onClose();
+  };
+  const save = async () => {
+    setError(null);
+    try {
+      const body = { title, description };
+      if (epic) await api.patch<Epic>(`/projects/${project.id}/epics/${epic.id}`, body);
+      else await api.post<Epic>(`/projects/${project.id}/epics`, body);
+      done();
+    } catch (err) {
+      setError(err);
+    }
+  };
+  const remove = async () => {
+    if (!epic || !confirm(t("epics.confirmDelete"))) return;
+    await api.del(`/projects/${project.id}/epics/${epic.id}`);
+    done();
+  };
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title={epic ? `${epic.ref} ${epic.title}` : t("epics.new")}
+      footer={
+        <>
+          {epic && <IconButton label={t("common.delete")} onClick={remove}><Trash2 className="size-4" /></IconButton>}
+          <div className="flex-1" />
+          <Button onClick={onClose}>{t("common.cancel")}</Button>
+          <Button variant="primary" onClick={save} disabled={!title.trim()}>
+            {t("common.save")}
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <Input autoFocus value={title} placeholder={t("epics.titlePlaceholder")} onChange={(e) => setTitle(e.target.value)} className="font-semibold" />
+        <Textarea value={description} onChange={(e) => setDescription(e.target.value)} placeholder={t("epics.descriptionPlaceholder")} rows={10} />
+        <ErrorText error={error} />
+      </div>
+    </Modal>
   );
 }

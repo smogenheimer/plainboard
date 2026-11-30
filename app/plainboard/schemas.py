@@ -808,9 +808,6 @@ class TaskUpdate(BaseModel):
     epic_id: int | None = None  # the epic it belongs to (#47); None: none
 
 
-EpicStatus = Literal["open", "done"]
-
-
 class EpicOut(ORM):
     id: int
     number: int
@@ -818,6 +815,9 @@ class EpicOut(ORM):
     title: str
     description: str
     status: str
+    priority: str
+    position: float
+    archived_at: UTCDateTime | None = None
     done: int = 0  # its tickets in done (archived ones too)
     total: int = 0  # its tickets on the board and its archived done ones
     created_at: UTCDateTime
@@ -827,12 +827,20 @@ class EpicOut(ORM):
 class EpicCreate(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     description: str = ""
+    status: Status = "backlog"
+    priority: Priority = "medium"
 
 
 class EpicUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = None
-    status: EpicStatus | None = None
+    status: Status | None = None
+    priority: Priority | None = None
+    archived: bool | None = None
+
+
+class EpicOrder(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=500)  # top first; the others follow in their order
 
 
 class BoardColumnOut(ORM):

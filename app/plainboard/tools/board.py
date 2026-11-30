@@ -92,18 +92,6 @@ class UpdateTaskArgs(BaseModel):
     epic: str | None = Field(default=None, description=EPIC + "; empty = none")
 
 
-class CreateEpicArgs(BaseModel):
-    title: str = Field(min_length=1, max_length=200)
-    description: str = Field(default="", description="Markdown: the goal")
-
-
-class UpdateEpicArgs(BaseModel):
-    epic: str = Field(description=EPIC)
-    title: str | None = Field(default=None, min_length=1, max_length=200)
-    description: str | None = None
-    status: Literal["open", "done"] | None = None
-
-
 class SetTestStepsArgs(BaseModel):
     number: int
     test_steps: str = Field(max_length=TEST_STEPS_MAX, description=TEST_STEPS)
@@ -430,16 +418,3 @@ async def propose_board_columns(ctx: ToolContext, args: ProposeColumnsArgs) -> s
     )
     return f"Proposal {decision.id} is waiting for the user on ticket #{task.number}; their answer arrives as an update."
 
-
-@tool("create_epic", "Create an epic: a larger goal that holds tickets (put them in with epic on create_tasks/update_task).", CreateEpicArgs, roles=(MANAGER,))
-async def create_epic(ctx: ToolContext, args: CreateEpicArgs) -> str:
-    epic = await epic_service.create(ctx.session, ctx.project.id, args.title, args.description)
-    return f"Created epic {epic_service.ref(epic)}."
-
-
-@tool("update_epic", "Change an epic's title, description or status (done when its goal is reached).", UpdateEpicArgs, roles=(MANAGER,))
-async def update_epic(ctx: ToolContext, args: UpdateEpicArgs) -> str:
-    epic = await epic_service.get(ctx.session, ctx.project.id, await epic_service.resolve(ctx.session, ctx.project.id, args.epic))
-    epic = await epic_service.update(ctx.session, epic, **args.model_dump(exclude_unset=True, exclude={"epic"}))
-    done, total = (await epic_service.progress(ctx.session, ctx.project.id)).get(epic.id, (0, 0))
-    return f"Updated: {epic_service.line(epic, done, total)}"

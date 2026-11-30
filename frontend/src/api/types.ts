@@ -210,7 +210,12 @@ export interface Epic {
   ref: string;
   title: string;
   description: string;
-  status: "open" | "done";
+  /** The statuses of tickets. */
+  status: TaskStatus;
+  priority: Priority;
+  /** Its place in the epics table. */
+  position: number;
+  archived_at: string | null;
   /** Its tickets in done, archived ones too. */
   done: number;
   /** Its tickets on the board and its archived done ones. */
