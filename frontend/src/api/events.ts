@@ -220,7 +220,7 @@ function handle(qc: QueryClient, pid: number, event: ServerEvent) {
       qc.setQueryData(qk.columns(pid), data.columns);
       break;
     case "epics":
-      qc.setQueryData(qk.epics(pid), data.epics);
+      invalidateSoon(qc, qk.epics(pid));
       break;
     case "todo":
       invalidateSoon(qc, ["todos"]);

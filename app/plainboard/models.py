@@ -532,8 +532,8 @@ class Task(Timestamps, Base):
 
 
 class Epic(Timestamps, Base):
-    """A larger goal that holds tickets (#47), referred to as E<number>. Its progress is its tickets done of all;
-    only the manager or a person moves it to done (services/epics.py)."""
+    """A larger goal that holds tickets (#47), referred to as E<number>, with the statuses and priorities of tickets and
+    its own order. Its progress is its tickets done of all; only the manager or a person moves it (services/epics.py)."""
 
     __tablename__ = "epics"
     __table_args__ = (UniqueConstraint("project_id", "number"),)
@@ -542,7 +542,10 @@ class Epic(Timestamps, Base):
     number: Mapped[int] = mapped_column(Integer)
     title: Mapped[str] = mapped_column(String(200))
     description: Mapped[str] = mapped_column(Text, default="")
-    status: Mapped[str] = mapped_column(String(10), default="open")  # open, done
+    status: Mapped[str] = mapped_column(String(20), default=TaskStatus.BACKLOG)
+    priority: Mapped[str] = mapped_column(String(10), default="medium")
+    position: Mapped[float] = mapped_column(Float, default=0.0)  # the order of the epics table
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class BoardColumn(Base):

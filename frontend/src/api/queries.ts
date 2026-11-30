@@ -139,6 +139,9 @@ export const usePreviews = (pid: number, enabled: boolean) =>
 export const useColumns = (pid: number) =>
   useQuery({ queryKey: qk.columns(pid), queryFn: () => api.get<BoardColumn[]>(`/projects/${pid}/columns`) });
 export const useEpics = (pid: number) => useQuery({ queryKey: qk.epics(pid), queryFn: () => api.get<Epic[]>(`/projects/${pid}/epics`) });
+// Shares the epics key, so every epic event refreshes it too.
+export const useArchivedEpics = (pid: number, enabled = true) =>
+  useQuery({ queryKey: [...qk.epics(pid), "archived"], queryFn: () => api.get<Epic[]>(`/projects/${pid}/epics?archived=true`), enabled });
 export const useTasks = (pid: number) =>
   useQuery({ queryKey: qk.tasks(pid), queryFn: () => api.get<Task[]>(`/projects/${pid}/tasks`) });
 // Shares the tasks key, so every ticket event refreshes it too.
