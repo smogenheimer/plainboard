@@ -351,15 +351,24 @@ def trim_cache(root: Path, older_than: float) -> int:
 TMP_OWN = ("plainboard-", "systemd-private-", "tmux-", "ssh-", "snap-private")  # the runner's own (sign-ins), the system's, live sessions
 
 
-def _newest(path: Path) -> float:
-    """The newest change of the path or of anything in it."""
+def _newest(path: Path, strict: bool = False) -> float:
+    """The newest change of the path or of anything in it. ``strict``: a part that cannot be looked at raises
+    (OSError) instead of being passed over, so an age gate never decides on half a scan. Gone meanwhile counts
+    in neither case: what was deleted is no newer work."""
+
+    def unreadable(exc: OSError) -> None:
+        if strict and not isinstance(exc, FileNotFoundError):
+            raise exc
+
     newest = path.lstat().st_mtime
-    for dirpath, dirnames, files in os.walk(path):
+    for dirpath, dirnames, files in os.walk(path, onerror=unreadable):
         for name in dirnames + files:
             try:
                 newest = max(newest, os.lstat(os.path.join(dirpath, name)).st_mtime)
-            except OSError:
+            except FileNotFoundError:
                 pass
+            except OSError as exc:
+                unreadable(exc)
     return newest
 
 
@@ -1002,7 +1011,7 @@ def delete(spec: DeleteSpec) -> CleanupResult:
         elif spec.unused:
             if (min_age := spec.min_age_seconds.get(path)) is not None:
                 try:
-                    newest = _newest(Path(path))
+                    newest = _newest(Path(path), strict=True)
                 except OSError:
                     result.skipped.append(f"{path}: could not check age")
                     continue

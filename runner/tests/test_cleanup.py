@@ -569,3 +569,30 @@ def test_an_entry_that_cannot_be_read_is_named_not_dropped(tmp_path, monkeypatch
     unknown: list = []
     assert cleanup.repos(tmp_path / "work", unknown=unknown) == [tmp_path / "work" / "other"]
     assert [(path, "Input/output error" in why) for path, why in unknown] == [(child, True)]
+
+
+def test_the_age_gate_does_not_decide_on_half_a_scan(tmp_path, monkeypatch):
+    """A part of a build output that cannot be looked at makes the strict scan fail (the sweep then skips the output);
+    a file deleted meanwhile does not. The lenient scan passes over both."""
+    from plainboard_runner import cleanup as cleanup_mod
+
+    out = tmp_path / "target"
+    (out / "deps").mkdir(parents=True)
+    (out / "deps" / "locked").write_text("x")
+    (out / "deps" / "gone").write_text("x")
+    real = os.lstat
+
+    def lstat(p, *a, **kw):
+        name = os.path.basename(p)
+        if name == "locked":
+            raise PermissionError(13, "Permission denied", p)
+        if name == "gone":
+            raise FileNotFoundError(2, "No such file", p)
+        return real(p, *a, **kw)
+
+    monkeypatch.setattr(cleanup_mod.os, "lstat", lstat)
+    assert cleanup_mod._newest(out) > 0
+    with pytest.raises(PermissionError):
+        cleanup_mod._newest(out, strict=True)
+    (out / "deps" / "locked").unlink()
+    assert cleanup_mod._newest(out, strict=True) > 0

@@ -995,19 +995,26 @@ class RunManager:
                 reserved.difference_update(ids)
 
     async def _notices_read(self, s: AsyncSession, run_id: int, agent_id: int, keys: list[str]) -> None:
-        """Keep what the turn read for recovery, atomically with marking the inbox rows read."""
+        """The runner says the turn got these notices: they are read, and kept for recovery."""
         ids = {int(i) for key in keys if key.startswith("inbox:") for i in key.removeprefix("inbox:").split(",") if i.isdigit()}
-        if not ids or (message := await self._prompt_message(s, run_id)) is None:
+        if not ids:
             return
-        items = await inbox.consume_items(s, agent_id, ids=ids, commit=False)
-        if items:
+        await self._take_for_turn(s, run_id, agent_id, ids=ids)
+        self._told.get(agent_id, set()).difference_update(ids)
+
+    async def _take_for_turn(self, s: AsyncSession, run_id: int | None, agent_id: int, ids: set[int] | None = None, exclude: set[int] | None = None) -> list[str]:
+        """Inbox updates a running turn takes in mid-turn (a notice, a wait's result): read, and in the same commit kept
+        on the turn's prompt (``live_inbox``), so a turn that does not finish gives them back (``_give_back_updates``)."""
+        message = await self._prompt_message(s, run_id) if run_id is not None else None
+        items = await inbox.consume_items(s, agent_id, ids=ids, exclude=exclude, commit=False)
+        if items and message is not None:
             meta = message.meta or {}
             message.meta = {**meta, "live_inbox": [*(meta.get("live_inbox") or []), *(item.text for item in items)]}
         await s.commit()
-        self._told.get(agent_id, set()).difference_update(ids)
         if items and not await inbox.pending_count(s, agent_id):
             self._job_news.discard(agent_id)
             self._comment_news.pop(agent_id, None)
+        return [item.text for item in items]
 
     async def end_job_wait(self, s: AsyncSession, agent: Agent, reason: str) -> bool:
         """Something for the agent is in its inbox while its turn sits in a wait for a job: end that wait, so
@@ -1018,14 +1025,10 @@ class RunManager:
             return True
         return False
 
-    async def news(self, s: AsyncSession, agent_id: int) -> list[str]:
-        """The agent's inbox, taken by its running turn (a wait for a job ended): its next turn does not bring it again.
-        Not what was sent to the turn as a notice: that comes after the current step anyway."""
-        updates = await inbox.consume(s, agent_id, exclude=self._told.get(agent_id))
-        if updates and not await inbox.pending_count(s, agent_id):
-            self._job_news.discard(agent_id)
-            self._comment_news.pop(agent_id, None)
-        return updates
+    async def news(self, s: AsyncSession, agent_id: int, run_id: int | None) -> list[str]:
+        """The agent's inbox, taken by its running turn (a wait for a job ended): its next turn does not bring it again,
+        unless this turn does not finish. Not what was sent to the turn as a notice: that comes after the current step anyway."""
+        return await self._take_for_turn(s, run_id, agent_id, exclude=self._told.get(agent_id))
 
     def job_waited(self, run_id: int | None) -> float:
         """Seconds the turn has waited for jobs so far."""

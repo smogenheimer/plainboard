@@ -43,9 +43,10 @@ async def _wait(ctx: ToolContext, job, minutes: int, *, started: bool = False) -
             f"Not waiting: this turn has waited {timing_service.duration(waited)} for jobs already, and while it waits nothing else of yours can start. "
             f"End your turn now: job #{job.id}'s result reaches you as an update{stays}. If the job waits for something that may not come, stop it (stop_job)."
         ) + await _news(ctx)
+    seconds = min(minutes * 60, TURN_JOB_WAIT_SECONDS - waited)  # never past the turn's budget
     await ctx.session.commit()  # don't hold a DB transaction while waiting
     try:
-        result = await ctx.runs.wait_job(job.id, minutes * 60, ctx.run.run_id)
+        result = await ctx.runs.wait_job(job.id, seconds, ctx.run.run_id)
     except WaitEnded as exc:
         return f"Stopped waiting for job #{job.id}: {exc}. The job keeps running and its result reaches you as an update." + await _news(ctx)
     if result:
@@ -53,12 +54,12 @@ async def _wait(ctx: ToolContext, job, minutes: int, *, started: bool = False) -
     await ctx.session.refresh(job)
     if job.status != JobStatus.RUNNING:
         return f"Job #{job.id} has ended ({job.status}, exit code {job.exit_code}). Log: {job.log_path}"
-    return f"Job #{job.id} is still running after {minutes} min. Log: {job.log_path}. Go on with what does not depend on it, or end your turn: you continue when it ends." + await _news(ctx)
+    return f"Job #{job.id} is still running after {timing_service.duration(seconds)}. Log: {job.log_path}. Go on with what does not depend on it, or end your turn: you continue when it ends." + await _news(ctx)
 
 
 async def _news(ctx: ToolContext) -> str:
     """What came in for the agent while it waited: it may change what the wait is for."""
-    updates = await ctx.runs.news(ctx.session, ctx.agent.id)
+    updates = await ctx.runs.news(ctx.session, ctx.agent.id, ctx.run.run_id)
     return "\n\nCame in while you waited:\n" + "\n\n".join(updates) if updates else ""
 
 

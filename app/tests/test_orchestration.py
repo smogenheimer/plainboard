@@ -186,6 +186,41 @@ def test_updates_of_an_unfinished_manager_turn_come_again(client, project, resta
     assert decided in prompt and prompt.count(live) == 1 and "Check whether it is already done" in prompt
 
 
+@pytest.mark.parametrize("restart", [True, False])
+def test_a_message_a_job_wait_brought_comes_again_when_the_turn_does_not_finish(client, project, restart):
+    """A teammate's message ended a member's wait for a job and came with the wait's result (#202). The turn then
+    failed: the message was read but lost. It is kept on the turn like a live notice and comes back."""
+    from plainboard.db import sessionmaker
+    from plainboard.models import Message, Run
+    from plainboard.services import agents as agent_service
+    from plainboard.orchestration import inbox, run_manager
+
+    pid = project["id"]
+    dev = make_dev(client, pid)
+    text = "Message from Manager: your branch failed, stop waiting."
+
+    async def wait_then_fail():
+        async with sessionmaker()() as s:
+            run = Run(project_id=pid, agent_id=dev["id"], trigger="chat", input_text="Deploy it", status="running")
+            s.add(run)
+            await s.commit()
+            conv = await agent_service.conversation_for(s, dev["id"])
+            s.add(Message(conversation_id=conv.id, role="user", kind="text", content="Deploy it", run_id=run.id))
+            await s.commit()
+            await inbox.push(s, dev["id"], text)
+            assert await client.app_ref.state.runs.news(s, dev["id"], run.id) == [text]
+            assert await inbox.pending_count(s, dev["id"]) == 0
+        runs = client.app_ref.state.runs
+        if restart:
+            await runs._recover_interrupted()
+        else:
+            await runs._finish(run.id, run_manager.Outcome(error="Provider failed"))
+
+    client.portal.call(wait_then_fail)
+    wait_for(lambda: idle(client, pid))
+    assert any(spec.prompt.count(text) == 1 and "Check whether it is already done" in spec.prompt for spec in runner(client).specs)
+
+
 def test_an_interrupted_chat_turn_of_a_member_is_answered_after_the_restart(client, project):
     from plainboard.db import sessionmaker
     from plainboard.models import Run
@@ -1685,6 +1720,19 @@ def test_wait_job_is_bounded_per_turn(client, project, monkeypatch):
     result = runs_of(client, pid, agent_id=dev["id"])[0]["result_text"]
     assert result.startswith("Job #2 started.") and "End your turn now" in result
     assert not client.app_ref.state.runs._job_waiters
+
+
+def test_a_wait_for_a_job_stops_at_the_turns_budget(client, project, monkeypatch):
+    """A wait asked for near the end of the budget gets only what is left, not its full minutes."""
+    from plainboard.tools import jobs as job_tools
+
+    pid = project["id"]
+    dev = make_dev(client, pid)
+    monkeypatch.setattr(job_tools, "TURN_JOB_WAIT_SECONDS", 1)
+    chat(client, dev["id"], 'TOOL start_job {"command": "wait-for-deploy.sh", "wait_minutes": 10}')
+    wait_for(lambda: idle(client, pid), timeout=20)
+    result = runs_of(client, pid, agent_id=dev["id"])[0]["result_text"]
+    assert "Job #1 is still running after 1 s." in result
 
 
 def test_the_users_message_ends_a_wait_for_an_answer_which_arrives_later(client, project):
