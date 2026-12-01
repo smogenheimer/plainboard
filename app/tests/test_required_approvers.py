@@ -265,20 +265,39 @@ def test_a_train_whose_push_is_refused_closes_its_pull_request(client, project):
     assert number in fake.closed  # the train is over: its pull request does not stay open on GitHub
 
 
-def test_a_command_checked_train_gets_a_draft_pull_request_marked_ready_only_right_before_its_push(client, project):
+def test_a_command_checked_train_gets_a_draft_pull_request_marked_ready_once_its_check_passed(client, project):
     pid = project["id"]
     fake = team_with_branches(client, pid, ["feat-a"], url=GITHUB)
     with_token(client, pid)
     assert require(client, pid, ["octocat"]).status_code == 200
     land_tick(client)
     (spec,) = fake.train_specs
-    assert spec.draft  # nobody merges it on GitHub before its check and its approvers passed
+    assert spec.draft  # nobody merges it on GitHub before its check passed
     number = fake.train_results[-1].number
     finish_check(client, fake)
+    # Ready for its approvers once the check passed (a bot reviews only ready pull requests); still not landed without them.
+    assert fake.readied == [(number, 0)] and fake.land_specs == []
+    land_tick(client)
+    assert fake.readied == [(number, 0)]  # once
     review(fake, number, "octocat", "APPROVED")
     land_tick(client)
     wait_for(lambda: idle(client, pid_of(client)))
-    assert fake.readied == [(number, 0)] and len(fake.land_specs) == 1  # ready, then pushed
+    assert len(fake.land_specs) == 1
+
+
+def test_a_pull_request_merged_by_hand_while_its_check_ran_counts_as_landed_not_as_failed(client, project):
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a"], url=GITHUB)
+    with_token(client, pid)
+    assert require(client, pid, ["octocat"]).status_code == 200
+    land_tick(client)
+    number = fake.train_results[-1].number
+    key = ("acme/api", number)
+    fake.pulls[key] = fake.pulls[key].model_copy(update={"state": "merged"})
+    finish_check(client, fake, every=True)  # the check fails after the merge
+    wait_for(lambda: "Landed on main in api" in last_update(fake))
+    assert "merged on GitHub by hand, before its check passed" in last_update(fake) and fake.land_specs == []
+    assert number not in fake.closed and not any(a["title"].startswith("Make") for a in assignments(client, pid))
 
 
 def test_a_github_checked_train_gets_no_draft(client, project):

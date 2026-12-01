@@ -354,6 +354,8 @@ class LandingWatcher:
             return await self._watch_pull_request(s, r, train, members, now)
         state = (await self._runs.runners.of(r.repo.project_id).job_status([train.job_id or ""])).get(train.job_id or "")
         if state is None:  # the runner restarted and the check with it: again, with the next train
+            if await self._merged_by_hand(s, r, train, members, now):
+                return True
             await self._close_pull_request(r, train)
             await self._abort(s, r, train, members, now)
             return True
@@ -361,7 +363,13 @@ class LandingWatcher:
             return False
         if train.finished_at is None:  # a train that waits for its review is looked at again (#31)
             self._finished(train, now)
+            if state.exit_code == 0 and train.mode == landing_service.COMMAND and train.number and r.slug:
+                # Its draft pull request (TrainSpec.draft) is ready once the check passed: approvers that review only
+                # ready pull requests (bots, by default) see it now, and the approval gate still decides the landing.
+                await self._runs.runners.of(r.repo.project_id).ready_pull_request(r.credentials, r.slug, train.number)
         if state.exit_code != 0:
+            if await self._merged_by_hand(s, r, train, members, now):
+                return True
             await self._close_pull_request(r, train)
             evidence = f"Check command: {r.repo.check_command.strip()}\nIt ended with exit code {state.exit_code}. Last output:\n{r.redact(state.tail)}\nFull log: {state.log_path}"  # type: ignore[operator]
             await self._failed(s, r, train, members, f"the check command ended with exit code {state.exit_code}", evidence, ["check command"])
@@ -376,8 +384,6 @@ class LandingWatcher:
                 await self._close_pull_request(r, train)
             return review == "over"
         spec = TrainLandSpec(credentials=r.credentials, key=r.key, remote=r.remote, base=train.base, head_sha=train.head_sha, delete_branches={m.branch: m.head_sha for m in members})
-        if train.number and r.slug:  # its draft pull request (TrainSpec.draft): ready now, so the push marks it merged
-            await self._runs.runners.of(r.repo.project_id).ready_pull_request(r.credentials, r.slug, train.number)
         landed = await self._runs.runners.of(r.repo.project_id).land_train(spec)
         if landed.ok:
             await self._landed(s, r, train, members, now)
@@ -490,9 +496,7 @@ class LandingWatcher:
             self._approvals_read[train.id] = now
             state = await runner.pull_request(r.credentials, r.slug, train.number, reviews=True)
             if state.state == "merged":  # merged by hand on GitHub, before its approvers approved
-                await flow_log.record(s, r.project.id, "train.merged_by_hand", train_id=train.id, waits=list(train.approval_waits or required), url=train.url)
-                note = f" Pull request #{train.number} was merged on GitHub by hand, without the approval of {', '.join(train.approval_waits or required)}."
-                await self._landed(s, r, train, members, now, note=note)
+                await self._by_hand(s, r, train, members, now, f"without the approval of {', '.join(train.approval_waits or required)}")
                 return "over"
             if state.state == "closed":
                 await self._stuck(s, r, train, members, f"was on a train whose pull request #{train.number} was closed while it waited for its approvers")
@@ -682,6 +686,21 @@ class LandingWatcher:
                 landing_service.release(member)
         await s.commit()
         await flow_log.record(s, r.project.id, "train.aborted", train_id=train.id, branches=[m.branch for m in members])
+
+    async def _merged_by_hand(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing], now: datetime) -> bool:
+        """A command-checked train's pull request (#28) merged on GitHub by hand while its check ran: it landed, whatever
+        the check says now. Read only where the train would otherwise end without landing."""
+        if train.mode != landing_service.COMMAND or not train.number or not r.slug:
+            return False
+        state = await self._runs.runners.of(r.repo.project_id).pull_request(r.credentials, r.slug, train.number)
+        if state.state != "merged":
+            return False
+        await self._by_hand(s, r, train, members, now, "before its check passed")
+        return True
+
+    async def _by_hand(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing], now: datetime, how: str) -> None:
+        await flow_log.record(s, r.project.id, "train.merged_by_hand", train_id=train.id, how=how, url=train.url)
+        await self._landed(s, r, train, members, now, note=f" Pull request #{train.number} was merged on GitHub by hand, {how}.")
 
     async def _landed(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing], now: datetime, note: str = "") -> None:
         if train.finished_at is None:
