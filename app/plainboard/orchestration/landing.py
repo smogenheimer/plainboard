@@ -376,6 +376,8 @@ class LandingWatcher:
                 await self._close_pull_request(r, train)
             return review == "over"
         spec = TrainLandSpec(credentials=r.credentials, key=r.key, remote=r.remote, base=train.base, head_sha=train.head_sha, delete_branches={m.branch: m.head_sha for m in members})
+        if train.number and r.slug:  # its draft pull request (TrainSpec.draft): ready now, so the push marks it merged
+            await self._runs.runners.of(r.repo.project_id).ready_pull_request(r.credentials, r.slug, train.number)
         landed = await self._runs.runners.of(r.repo.project_id).land_train(spec)
         if landed.ok:
             await self._landed(s, r, train, members, now)
@@ -473,6 +475,10 @@ class LandingWatcher:
                 await s.commit()
                 await flow_log.record(s, r.project.id, "train.approval_skipped", train_id=train.id, by=train.approval_skipped_by)
             return "land"
+        if r.slug and not train.number and train.mode == landing_service.COMMAND:
+            # Approvers required since this train was assembled without a pull request: assembled again, with one.
+            await self._abort(s, r, train, members, now)
+            return "over"
         if not r.slug or not train.number:
             await self._stuck(s, r, train, members, "could not wait for its required approvers: it has no pull request on GitHub (is the repository still reached with the GitHub token?)")
             return "over"
@@ -483,8 +489,10 @@ class LandingWatcher:
                 return "wait"
             self._approvals_read[train.id] = now
             state = await runner.pull_request(r.credentials, r.slug, train.number, reviews=True)
-            if state.state == "merged":  # merged by hand
-                await self._landed(s, r, train, members, now)
+            if state.state == "merged":  # merged by hand on GitHub, before its approvers approved
+                await flow_log.record(s, r.project.id, "train.merged_by_hand", train_id=train.id, waits=list(train.approval_waits or required), url=train.url)
+                note = f" Pull request #{train.number} was merged on GitHub by hand, without the approval of {', '.join(train.approval_waits or required)}."
+                await self._landed(s, r, train, members, now, note=note)
                 return "over"
             if state.state == "closed":
                 await self._stuck(s, r, train, members, f"was on a train whose pull request #{train.number} was closed while it waited for its approvers")
@@ -675,7 +683,7 @@ class LandingWatcher:
         await s.commit()
         await flow_log.record(s, r.project.id, "train.aborted", train_id=train.id, branches=[m.branch for m in members])
 
-    async def _landed(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing], now: datetime) -> None:
+    async def _landed(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing], now: datetime, note: str = "") -> None:
         if train.finished_at is None:
             self._finished(train, now)
         train.status = TrainStatus.LANDED
@@ -691,7 +699,7 @@ class LandingWatcher:
             if ticket := await self._ticket(s, member):
                 await board_service.add_comment(s, ticket, f"Branch {member.branch} is on {train.base} ({one_run}).", author_kind="system")
         listing = "; ".join([await self._label(s, m) for m in members])
-        await self._tell_manager(s, r, f"Landed on {train.base} in {r.repo.name}: {listing}. It took {one_run}. Move the tickets this finishes to done.")
+        await self._tell_manager(s, r, f"Landed on {train.base} in {r.repo.name}: {listing}. It took {one_run}.{note} Move the tickets this finishes to done.")
 
     async def _stuck(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing], what: str) -> None:
         train.status = TrainStatus.FAILED
@@ -874,6 +882,7 @@ class LandingWatcher:
             github=r.slug if r.mode == landing_service.GITHUB or (r.slug and r.repo.required_approvers and not r.repo.land_first) else None,
             title="Land " + truncate(", ".join(p.branch for p in pick), 200),
             body=body,
+            draft=r.mode == landing_service.COMMAND,  # nobody merges it on GitHub before its check and approvals passed
         )
         # The train is stored once it exists, not before. A row written first and committed after would keep
         # the database's one writer for as long as git takes, and every write of everyone waits for
@@ -890,7 +899,11 @@ class LandingWatcher:
             if on_train:
                 job_id = secrets.token_hex(8) if r.mode == landing_service.COMMAND else None
                 if job_id:
-                    await self._runs.runners.of(r.repo.project_id).check_train(TrainCheckSpec(credentials=r.credentials, key=r.key, id=job_id, command=r.repo.check_command.strip()))
+                    try:
+                        await self._runs.runners.of(r.repo.project_id).check_train(TrainCheckSpec(credentials=r.credentials, key=r.key, id=job_id, command=r.repo.check_command.strip()))
+                    except RunnerError:
+                        await self._dropped(r, result)  # no train: its pull request does not stay open; assembled again with the next look
+                        raise
                 train = Train(
                     project_id=r.project.id, repository_id=r.repo.id, mode=r.mode, group_no=group, status=TrainStatus.CHECKING, created_at=now, branch=spec.branch,
                     base=result.base, head_sha=result.head_sha, size=len(on_train), number=result.number, url=result.url, job_id=job_id,

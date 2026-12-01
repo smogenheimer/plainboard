@@ -691,6 +691,11 @@ async def github_close(ref: PullRequestRef) -> dict[str, bool]:
     return {"closed": await github.close(ref.credentials, ref.repo, ref.number)}
 
 
+@app.post("/github/pull-request/ready")
+async def github_ready(ref: PullRequestRef) -> dict[str, bool]:
+    return {"ready": await github.ready(ref.credentials, ref.repo, ref.number)}
+
+
 @app.post("/trains", response_model=TrainResult)
 async def assemble_train(spec: TrainSpec) -> TrainResult:
     """Merge finished branches into one, so one check run covers all of them. With ``github`` the
@@ -699,7 +704,7 @@ async def assemble_train(spec: TrainSpec) -> TrainResult:
         result = await trains.assemble(spec)
         if spec.github and result.merged:
             title = spec.title or f"Land {len(result.merged)} branches"
-            result.number, result.url = await github.open_pull_request(spec.credentials, spec.github, result.base, spec.branch, title, spec.body)
+            result.number, result.url = await github.open_pull_request(spec.credentials, spec.github, result.base, spec.branch, title, spec.body, draft=spec.draft)
         return result
     except (WorkspaceError, ValueError, OSError) as exc:
         raise HTTPException(502, str(exc)[:600]) from exc

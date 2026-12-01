@@ -92,13 +92,20 @@ async def review_comments(credentials: Credentials, repo: str, number: int) -> l
     return [PullRequestComment.model_validate_json(line) for line in out.splitlines() if line.strip()]
 
 
-async def open_pull_request(credentials: Credentials, repo: str, base: str, head: str, title: str, body: str) -> tuple[int, str]:
-    """The open pull request of a branch, created if there is none: its number and URL."""
+async def open_pull_request(credentials: Credentials, repo: str, base: str, head: str, title: str, body: str, draft: bool = False) -> tuple[int, str]:
+    """The open pull request of a branch, created if there is none: its number and URL. ``draft``: as a draft where
+    the repository has drafts (not every plan of a private repository does), else as a normal one."""
     env = git_env(credentials)
     found = json.loads(await run_cmd(["gh", "pr", "list", "--repo", repo, "--head", head, "--state", "open", "--json", "number,url"], cwd=None, env=env, timeout=60) or "[]")
     if found:
         return found[0]["number"], found[0]["url"]
-    out = await run_cmd(["gh", "pr", "create", "--repo", repo, "--base", base, "--head", head, "--title", title, "--body", body], cwd=None, env=env, timeout=120)
+    create = ["gh", "pr", "create", "--repo", repo, "--base", base, "--head", head, "--title", title, "--body", body]
+    try:
+        out = await run_cmd([*create, "--draft"] if draft else create, cwd=None, env=env, timeout=120)
+    except WorkspaceError as exc:
+        if not draft or "draft pull requests are not supported" not in str(exc).lower():
+            raise
+        out = await run_cmd(create, cwd=None, env=env, timeout=120)
     created = PULL_URL.search(out)
     if not created:
         raise WorkspaceError(f"Could not open the pull request: {out[-300:]}")
@@ -317,6 +324,15 @@ async def _ask(client: httpx.AsyncClient, credentials: Credentials, url: str, pa
     if resp.status_code == 404:
         return None
     raise WorkspaceError(f"GitHub answered {resp.status_code} for {repository}")
+
+
+async def ready(credentials: Credentials, repo: str, number: int) -> bool:
+    """Mark a draft pull request ready for review: a train's, right before PlainBoard pushes its checked commit."""
+    try:
+        await run_cmd(["gh", "pr", "ready", str(number), "--repo", repo], cwd=None, env=git_env(credentials), timeout=60)
+        return True
+    except WorkspaceError:
+        return False
 
 
 async def close(credentials: Credentials, repo: str, number: int) -> bool:

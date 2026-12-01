@@ -547,6 +547,14 @@ class RunnerClient:
         except httpx.HTTPError:
             pass  # tidying up only
 
+    async def ready_pull_request(self, credentials: Credentials, repo: str, number: int) -> None:
+        """Mark a draft pull request ready (TrainSpec.draft), right before its train is pushed. A runner from before
+        drafts opened none and answers 404: nothing to do either way."""
+        try:
+            await self._client.post("/github/pull-request/ready", json={"credentials": credentials.model_dump(mode="json"), "repo": repo, "number": number}, timeout=90)
+        except httpx.HTTPError:
+            pass  # the push lands the train all the same
+
     async def assemble_train(self, spec: TrainSpec) -> TrainResult:
         """Merge finished branches into one train (one check run for all of them)."""
         return TrainResult.model_validate((await self._github("/trains", spec.model_dump(mode="json"), 900)).json())

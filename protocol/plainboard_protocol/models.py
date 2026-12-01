@@ -651,6 +651,9 @@ class TrainSpec(BaseModel):
     github: str | None = Field(default=None, pattern=r"^[\w.-]+/[\w.-]+$")
     title: str = ""
     body: str = ""
+    # Open the pull request as a draft, which nobody can merge on GitHub: a train checked by its command whose pull
+    # request is there only for its required approvers (#28). It lands by PlainBoard's push, after its check and approvals.
+    draft: bool = False
 
 
 class ChangedFile(BaseModel):

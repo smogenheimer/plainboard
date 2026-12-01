@@ -158,6 +158,8 @@ class FakeRunner:
         self.pull_comments: dict[int, list] = {}  # pull request number -> its inline review comments (#28)
         self.merged: list[tuple[str, int, dict]] = []
         self.closed: list[int] = []
+        self.readied: list[tuple[int, int]] = []  # (draft pull request marked ready, how many trains were pushed by then)
+        self.check_error = ""  # the runner refuses to start a train's check command
         self.merge_error = ""
         self.pull_error = ""  # the git host does not let the pull requests be read
         self.hold_reads: asyncio.Event | None = None  # a train's state is answered only once this is set ...
@@ -376,6 +378,8 @@ class FakeRunner:
         return len(run_ids)
 
     async def check_train(self, spec) -> JobState:
+        if self.check_error:
+            raise RunnerError(self.check_error)
         self.check_specs.append(spec)
         self.jobs[spec.id] = JobState(running=True, log_path=f"/jobs/{spec.id}.log")
         return self.jobs[spec.id]
@@ -420,6 +424,9 @@ class FakeRunner:
 
     async def close_pull_request(self, credentials, repo: str, number: int) -> None:
         self.closed.append(number)
+
+    async def ready_pull_request(self, credentials, repo: str, number: int) -> None:
+        self.readied.append((number, len(self.land_specs)))
 
     async def upstream(self, credentials, repository: str, branch: str, commit: str, version: str = ""):
         self.upstream_calls.append((repository, branch, commit))

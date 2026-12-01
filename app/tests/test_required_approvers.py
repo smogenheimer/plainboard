@@ -263,3 +263,70 @@ def test_a_train_whose_push_is_refused_closes_its_pull_request(client, project):
     fake.land_error = "protected branch hook declined"
     land_tick(client)
     assert number in fake.closed  # the train is over: its pull request does not stay open on GitHub
+
+
+def test_a_command_checked_train_gets_a_draft_pull_request_marked_ready_only_right_before_its_push(client, project):
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a"], url=GITHUB)
+    with_token(client, pid)
+    assert require(client, pid, ["octocat"]).status_code == 200
+    land_tick(client)
+    (spec,) = fake.train_specs
+    assert spec.draft  # nobody merges it on GitHub before its check and its approvers passed
+    number = fake.train_results[-1].number
+    finish_check(client, fake)
+    review(fake, number, "octocat", "APPROVED")
+    land_tick(client)
+    wait_for(lambda: idle(client, pid_of(client)))
+    assert fake.readied == [(number, 0)] and len(fake.land_specs) == 1  # ready, then pushed
+
+
+def test_a_github_checked_train_gets_no_draft(client, project):
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a"], url=GITHUB, check_command="")
+    with_token(client, pid)
+    assert require(client, pid, ["octocat"]).status_code == 200
+    land_tick(client)
+    assert not fake.train_specs[-1].draft  # GitHub merges it through its pull request
+
+
+def test_a_pull_request_merged_by_hand_before_its_approval_tells_the_manager(client, project):
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a"], url=GITHUB)
+    with_token(client, pid)
+    assert require(client, pid, ["octocat"]).status_code == 200
+    land_tick(client)
+    number = fake.train_results[-1].number
+    finish_check(client, fake)
+    key = ("acme/api", number)
+    fake.pulls[key] = fake.pulls[key].model_copy(update={"state": "merged"})
+    land_tick(client)
+    wait_for(lambda: idle(client, pid_of(client)) and "Landed on main in api" in last_update(fake))
+    assert "merged on GitHub by hand, without the approval of octocat" in last_update(fake) and fake.land_specs == []
+
+
+def test_a_check_that_cannot_be_started_closes_the_assemblys_pull_request(client, project):
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a"], url=GITHUB)
+    with_token(client, pid)
+    assert require(client, pid, ["octocat"]).status_code == 200
+    fake.check_error = "runner busy"
+    land_tick(client)
+    number = fake.train_results[-1].number
+    assert number in fake.closed and not client.get(f"/api/projects/{pid}/flow").json()["trains"]
+    fake.check_error = ""
+    land_tick(client)
+    assert len(fake.train_specs) == 2 and len(fake.check_specs) == 1 and fake.train_results[-1].number not in fake.closed
+
+
+def test_approvers_required_while_a_train_without_a_pull_request_is_checked_assemble_it_again(client, project):
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a"], url=GITHUB)
+    with_token(client, pid)
+    land_tick(client)
+    assert fake.train_specs[-1].github is None
+    assert require(client, pid, ["octocat"]).status_code == 200
+    finish_check(client, fake)
+    assert fake.land_specs == [] and "Not landed" not in last_update(fake)  # not stuck
+    land_tick(client)
+    assert len(fake.train_specs) == 2 and fake.train_specs[-1].github == "acme/api" and fake.train_specs[-1].members == ["feat-a"]

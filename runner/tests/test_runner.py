@@ -904,6 +904,30 @@ async def test_a_pull_request_whose_statuses_cannot_be_read_is_not_green(monkeyp
     assert [(c.name, c.state) for c in await github.commit_checks(Credentials(github_token="t"), "acme/api", "abc")] == [("ci", "pass")]
 
 
+async def test_a_draft_pull_request_falls_back_to_a_normal_one_where_drafts_are_not_supported(monkeypatch):
+    from plainboard_runner import github
+
+    created = []
+
+    async def fake_run(args, cwd, env, timeout=600):
+        if args[2] == "list":
+            return "[]"
+        created.append("--draft" in args)
+        if "--draft" in args and not supported:
+            raise WorkspaceError("gh pr failed: pull request create failed: GraphQL: Draft pull requests are not supported in this repository. (createPullRequest)")
+        return "https://github.com/acme/api/pull/7"
+
+    monkeypatch.setattr(github, "run_cmd", fake_run)
+    supported = True
+    assert await github.open_pull_request(Credentials(github_token="t"), "acme/api", "main", "train", "T", "B", draft=True) == (7, "https://github.com/acme/api/pull/7")
+    assert created == [True]
+    supported = False
+    assert (await github.open_pull_request(Credentials(github_token="t"), "acme/api", "main", "train", "T", "B", draft=True))[0] == 7
+    assert created[1:] == [True, False]
+    await github.open_pull_request(Credentials(github_token="t"), "acme/api", "main", "train", "T", "B")
+    assert created[3:] == [False]  # not asked for: no draft
+
+
 async def test_merge_tries_the_methods_a_repository_allows(monkeypatch):
     from plainboard_runner import github
 
