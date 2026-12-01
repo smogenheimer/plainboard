@@ -501,6 +501,8 @@ class LandingWatcher:
             if state.state == "closed":
                 await self._stuck(s, r, train, members, f"was on a train whose pull request #{train.number} was closed while it waited for its approvers")
                 return "over"
+            if state.draft:  # marking it ready after the check did not get through: again, with each look (TrainSpec.draft)
+                await runner.ready_pull_request(r.credentials, r.slug, train.number)
             if state.head_sha and train.head_sha and state.head_sha != train.head_sha:
                 # Someone pushed to its pull request (GitHub's "Update branch", say): approvals of that commit are not for the
                 # checked one, which is what lands. Assembled and checked again.
@@ -707,7 +709,11 @@ class LandingWatcher:
             self._finished(train, now)
         train.status = TrainStatus.LANDED
         for member in members:
-            member.status, member.merged_at, member.group_no = LandingStatus.MERGED, now, None
+            if member.hold == landing_service.NEXT:  # a newer commit was handed over while it was on the train: that one lands next
+                member.status, member.train_id = LandingStatus.WAITING, None
+                landing_service.release(member)
+            else:
+                member.status, member.merged_at, member.group_no = LandingStatus.MERGED, now, None
         r.repo.tidied_at = None  # what landed alongside may have left branches behind: looked at with the next tidy tick
         await s.commit()
         self._looked.pop(r.repo.id, None)  # the base branch moved: its checks are looked at right away (_guard)

@@ -14,7 +14,7 @@ from plainboard_protocol import CheckResult, Credentials, JobTiming, PullRequest
 
 from .workspace import WorkspaceError, git_env, run_cmd
 
-BASIC_FIELDS = "state,mergeable,headRefOid,headRefName,url,title"
+BASIC_FIELDS = "state,mergeable,headRefOid,headRefName,url,title,isDraft"
 FIELDS = BASIC_FIELDS + ",statusCheckRollup"
 PASSED = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 MERGE_METHODS = ("merge", "rebase", "squash")  # tried in this order: a repository may allow only some
@@ -55,6 +55,7 @@ def parse_state(data: dict[str, Any]) -> PullRequestState:
         branch=data.get("headRefName") or "",
         url=data.get("url") or "",
         title=data.get("title") or "",
+        draft=bool(data.get("isDraft")),
         checks=list(checks.values()),
         reviews=[
             PullRequestReview(login=(r.get("author") or {}).get("login") or "", state=(r.get("state") or "").upper(), commit=(r.get("commit") or {}).get("oid") or "", body=r.get("body") or "")

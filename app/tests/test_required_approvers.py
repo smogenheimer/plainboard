@@ -349,3 +349,51 @@ def test_approvers_required_while_a_train_without_a_pull_request_is_checked_asse
     assert fake.land_specs == [] and "Not landed" not in last_update(fake)  # not stuck
     land_tick(client)
     assert len(fake.train_specs) == 2 and fake.train_specs[-1].github == "acme/api" and fake.train_specs[-1].members == ["feat-a"]
+
+
+def test_a_draft_that_could_not_be_marked_ready_is_marked_ready_with_the_next_look(client, project):
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a"], url=GITHUB)
+    with_token(client, pid)
+    assert require(client, pid, ["octocat"]).status_code == 200
+    land_tick(client)
+    number = fake.train_results[-1].number
+    fake.ready_fails = 1
+    finish_check(client, fake)  # the call right after the check gets lost; the approval look sees the draft and asks again
+    assert not fake.pulls[("acme/api", number)].draft and len(fake.readied) == 2
+    land_tick(client)
+    assert len(fake.readied) == 2  # ready: not asked again
+
+
+def test_a_branch_handed_over_again_while_its_train_ran_is_not_marked_merged_with_that_train(client, project):
+    from sqlalchemy import select, update
+
+    from plainboard.models import Landing, LandingStatus
+    from plainboard.services import landings as landing_service
+    from test_mcp_server import db
+
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a"], url=GITHUB)
+    with_token(client, pid)
+    assert require(client, pid, ["octocat"]).status_code == 200
+    land_tick(client)
+    number = fake.train_results[-1].number
+
+    async def newer(s):  # what a hand-over of a newer commit does while the branch is on a train
+        await s.execute(update(Landing).where(Landing.branch == "feat-a").values(head_sha="sha-newer", hold=landing_service.NEXT))
+        await s.commit()
+
+    db(newer)
+    fake.branches["feat-a"] = "sha-newer"
+    first = train_of(client, pid)["id"]
+    key = ("acme/api", number)
+    fake.pulls[key] = fake.pulls[key].model_copy(update={"state": "merged"})  # merged by hand
+    finish_check(client, fake, every=True)
+    wait_for(lambda: "Landed on main in api" in last_update(fake))
+
+    async def row(s):
+        return (await s.execute(select(Landing.status, Landing.head_sha, Landing.train_id))).one()
+
+    status, head, train_id = db(row)
+    assert status != LandingStatus.MERGED and head == "sha-newer" and train_id != first  # the newer commit goes on the next train
+

@@ -158,6 +158,7 @@ class FakeRunner:
         self.pull_comments: dict[int, list] = {}  # pull request number -> its inline review comments (#28)
         self.merged: list[tuple[str, int, dict]] = []
         self.closed: list[int] = []
+        self.ready_fails = 0  # how many calls to mark a pull request ready get lost
         self.readied: list[tuple[int, int]] = []  # (draft pull request marked ready, how many trains were pushed by then)
         self.check_error = ""  # the runner refuses to start a train's check command
         self.merge_error = ""
@@ -360,7 +361,7 @@ class FakeRunner:
         if spec.github and result.merged:
             result.number, result.url = 100 + len(self.train_specs), f"https://github.com/{spec.github}/pull/{100 + len(self.train_specs)}"
             self.pulls[(spec.github, result.number)] = PullRequestState(
-                state="open", mergeable="yes", head_sha=result.head_sha, url=result.url, checks=[PullRequestCheck(name="ci / test", state="pending", link="https://ci/run/1")]
+                state="open", mergeable="yes", head_sha=result.head_sha, url=result.url, draft=spec.draft, checks=[PullRequestCheck(name="ci / test", state="pending", link="https://ci/run/1")]
             )
         self.train_results.append(result)
         return result
@@ -427,6 +428,11 @@ class FakeRunner:
 
     async def ready_pull_request(self, credentials, repo: str, number: int) -> None:
         self.readied.append((number, len(self.land_specs)))
+        if self.ready_fails:
+            self.ready_fails -= 1  # lost on the way, like the real call that swallows a transport error
+            return
+        if (key := (repo, number)) in self.pulls:
+            self.pulls[key] = self.pulls[key].model_copy(update={"draft": False})
 
     async def upstream(self, credentials, repository: str, branch: str, commit: str, version: str = ""):
         self.upstream_calls.append((repository, branch, commit))

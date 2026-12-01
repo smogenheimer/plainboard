@@ -482,6 +482,7 @@ class PullRequestState(BaseModel):
     branch: str = ""  # the branch the pull request comes from
     url: str = ""
     title: str = ""
+    draft: bool = False  # still a draft (TrainSpec.draft)
     checks: list[PullRequestCheck] = Field(default_factory=list)
     reviews: list[PullRequestReview] = Field(default_factory=list)  # only when asked for (PullRequestRef.reviews), oldest first
 
