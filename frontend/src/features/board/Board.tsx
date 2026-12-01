@@ -186,15 +186,16 @@ export function Board() {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="@container flex h-12 shrink-0 items-center gap-2 px-4">
+      {/* On a phone the search has the first row to itself, the filters and buttons the second: in one row the search was squeezed to a sliver. */}
+      <div className="@container flex shrink-0 items-center gap-2 px-4 max-sm:flex-wrap max-sm:py-2 sm:h-12">
         <h1 className="mr-2 font-extrabold max-sm:hidden">{t("nav.board")}</h1>
-        <div className="relative min-w-0 flex-1 max-sm:min-w-11 sm:max-w-56 sm:min-w-32">
+        <div className="relative min-w-0 flex-1 max-sm:basis-full sm:max-w-56 sm:min-w-32">
           <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-fg-3" />
           <Input type="search" className="pl-8" placeholder={t("board.filter")} aria-label={t("board.filter")} value={filter} onChange={(e) => setFilter(e.target.value)} />
         </div>
         <LabelFilter labels={boardLabels} colors={project.label_colors} selected={labelFilter} onChange={setLabelFilter} />
         <EpicFilter value={epicShown} onChange={setEpicFilter} />
-        <div className="hidden flex-1 sm:block" />
+        <div className="ml-auto flex shrink-0 items-center gap-2">
         {isOwner && (
           <Button variant="ghost" className="@max-4xl:aspect-square @max-4xl:px-0" icon={<Columns3 className="size-4" />} aria-label={t("board.columns.title")} onClick={() => setColumnsOpen(true)}>
             <span className="label-line @max-4xl:hidden">{t("board.columns.title")}</span>
@@ -209,6 +210,7 @@ export function Board() {
           </Button>
         )}
         <ChatPanelToggle where="view" divider />
+        </div>
       </div>
       <LabelChips colors={project.label_colors} selected={labelFilter} onChange={setLabelFilter} />
       {archiveOpen && <ArchiveDialog onClose={() => setArchiveOpen(false)} />}

@@ -79,18 +79,31 @@ export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, cl
 }
 
 /** Keeps an open popover half a rem inside the screen: give it the returned ref and style. If it sticks
- * out left or right (on a phone its anchor may sit anywhere in the bar), it moves sideways by that much. */
+ * out left or right (on a phone its anchor may sit anywhere in the bar), it moves sideways by that much.
+ * If it is taller than the room above or below its anchor (or than the box that cuts it off), it gets
+ * that height and scrolls inside. */
 export function useInView<T extends HTMLElement>(open: boolean) {
   const ref = useRef<T>(null);
-  const [shift, setShift] = useState(0);
+  const [fit, setFit] = useState<{ shift: number; height?: number }>({ shift: 0 });
   useLayoutEffect(() => {
-    if (!open || !ref.current) return setShift(0);
-    const r = ref.current.getBoundingClientRect();
+    if (!open || !ref.current) return setFit({ shift: 0 });
+    const el = ref.current;
+    const r = el.getBoundingClientRect();
     // Not innerWidth: on a phone it grows with the very popover that sticks out.
     const [edge, width] = [8, document.documentElement.clientWidth];
-    setShift(r.right > width - edge ? Math.max(edge - r.left, width - edge - r.right) : r.left < edge ? edge - r.left : 0);
+    const shift = r.right > width - edge ? Math.max(edge - r.left, width - edge - r.right) : r.left < edge ? edge - r.left : 0;
+    let [top, bottom] = [0, document.documentElement.clientHeight];
+    for (let box = el.parentElement; box && box !== document.body; box = box.parentElement) {
+      if (getComputedStyle(box).overflowY === "visible") continue;
+      const b = box.getBoundingClientRect();
+      [top, bottom] = [Math.max(top, b.top), Math.min(bottom, b.bottom)];
+      break;
+    }
+    const room = r.top < top + edge ? r.bottom - top - edge : r.bottom > bottom - edge ? bottom - edge - r.top : 0;
+    setFit({ shift, height: room > 0 ? room : undefined });
   }, [open]);
-  const style: CSSProperties | undefined = shift ? { transform: `translateX(${shift}px)` } : undefined;
+  const style: CSSProperties | undefined =
+    fit.shift || fit.height ? { ...(fit.shift ? { transform: `translateX(${fit.shift}px)` } : {}), ...(fit.height ? { maxHeight: fit.height, overflowY: "auto" } : {}) } : undefined;
   return [ref, style] as const;
 }
 

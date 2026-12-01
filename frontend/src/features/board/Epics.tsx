@@ -43,7 +43,7 @@ export function EpicFilter({ value, onChange }: { value: number | null; onChange
   if (!epics.length && value === null) return null;
   return (
     // A wrapper sets the width: a width on the Select itself loses against the field's w-full.
-    <div className="w-40 shrink-0 max-sm:w-24">
+    <div className="w-40 shrink-0 max-sm:w-auto max-sm:max-w-40 max-sm:min-w-0 max-sm:flex-1">
       <Select value={value ?? ""} onChange={(e) => onChange(e.target.value ? Number(e.target.value) : null)} aria-label={t("epics.filter")}>
         <option value="">{t("epics.all")}</option>
         {epics.map((e) => (

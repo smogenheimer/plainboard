@@ -203,13 +203,13 @@ function EpicRow({
     >
       <div role="row" className={clsx(GRID, "py-1.5", open ? "bg-sunk" : "hover:bg-sunk")}>
         {sortable ? (
-          <button type="button" {...attributes} {...listeners} aria-label={t("epics.drag")} className="cursor-grab touch-none text-fg-3 hover:text-fg">
+          <button type="button" {...attributes} {...listeners} aria-label={t("epics.drag")} className="flex cursor-grab touch-none items-center justify-center self-stretch text-fg-3 hover:text-fg touch:-mx-1 touch:px-1">
             <GripVertical className="size-4" />
           </button>
         ) : (
           <span />
         )}
-        <button type="button" onClick={onToggle} aria-expanded={open} aria-label={t(open ? "epics.fold" : "epics.unfold")} className="text-fg-3 hover:text-fg">
+        <button type="button" onClick={onToggle} aria-expanded={open} aria-label={t(open ? "epics.fold" : "epics.unfold")} className="flex items-center justify-center self-stretch text-fg-3 hover:text-fg touch:-mx-1 touch:px-1">
           <ChevronRight className={clsx("size-4 transition-transform", open && "rotate-90")} />
         </button>
         <span role="cell" className="text-fg-3 tabular-nums">{epic.ref}</span>
