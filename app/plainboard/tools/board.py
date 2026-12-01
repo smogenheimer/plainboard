@@ -306,8 +306,10 @@ async def update_tasks(ctx: ToolContext, args: UpdateTasksArgs) -> str:
     return text + (f" Not found: {', '.join(f'#{n}' for n in missing)}." if missing else "")
 
 
-@tool("sort_tickets", "Set the order of tickets within a board column.", SortTicketsArgs, roles=(MANAGER,))
+@tool("sort_tickets", "Set the order of tickets within a board column (not Done: it sorts by finish date).", SortTicketsArgs, roles=(MANAGER,))
 async def sort_tickets(ctx: ToolContext, args: SortTicketsArgs) -> str:
+    if args.status == "done":
+        raise ToolError("Done sorts itself by finish date, newest first.")
     await board_service.sort_column(ctx.session, ctx.project.id, args.status, args.numbers)
     return f"Sorted {args.status}."
 

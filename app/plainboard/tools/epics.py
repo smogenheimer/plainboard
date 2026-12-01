@@ -1,4 +1,4 @@
-"""Epic tools (#47), shaped like the ticket tools. Only the manager changes epics; members see a ticket's epic in get_task."""
+"""Epic tools (#47), shaped like the ticket tools. Only the manager changes epics; members see a ticket's epic in get_task and read it with get_epic."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 
 from ..schemas import EpicCreate, Priority, Status
 from ..services import epics as epic_service
-from .registry import MANAGER, ToolContext, ToolError, tool
+from .registry import ALL, MANAGER, ToolContext, ToolError, tool
 
 EPIC = "Epic by reference (E1) or title"
 
@@ -77,7 +77,7 @@ async def list_epics(ctx: ToolContext, args: ListEpicsArgs) -> str:
     return text + (f"\n(showing {args.offset + 1}-{args.offset + len(page)} of {len(epics)})" if len(page) < len(epics) else "")
 
 
-@tool("get_epic", "An epic with its description and its tickets.", EpicRef, roles=(MANAGER,))
+@tool("get_epic", "An epic (a larger goal) with its description and its tickets.", EpicRef, roles=ALL)
 async def get_epic(ctx: ToolContext, args: EpicRef) -> str:
     return await epic_service.text(ctx.session, await epic_service.find(ctx.session, ctx.project.id, args.epic))
 

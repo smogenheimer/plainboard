@@ -145,7 +145,7 @@ async def list_models(ctx: ToolContext, _args) -> str:
     return "\n".join(lines) or "No provider."
 
 
-@tool("list_agents", "List the team: slug, role, model, status and area.")
+@tool("list_agents", "List the team: slug, role, model, status, area and area reviewers.")
 async def list_agents(ctx: ToolContext, _args) -> str:
     agents = await agent_service.list_for_project(ctx.session, ctx.project.id, doc_agents=False)
     outs = await agent_service.to_out(ctx.session, agents)
@@ -154,6 +154,7 @@ async def list_agents(ctx: ToolContext, _args) -> str:
     return "\n".join(
         f"{a.slug} | {a.name} | {a.role} | {a.model} | {a.status}{'' if a.enabled else ' (disabled)'} | {truncate(a.description, 120)}"
         + (f" | repos: {names[a.id] or 'none'}" if repos and not a.is_manager else "")
+        + (f" | reviews: {', '.join(a.reviews)}" + (f" (risky: {', '.join(a.reviews_risky)})" if a.reviews_risky else "") if a.reviews or a.reviews_risky else "")
         for a in outs
     )
 

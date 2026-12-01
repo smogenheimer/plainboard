@@ -27,7 +27,7 @@ READS = frozenset(
     {
         "get_board_summary", "list_tasks", "get_task", "get_comments", "list_assignments", "list_runs", "list_jobs", "read_chat",
         "list_agents", "get_agent", "list_notes", "get_note", "list_todos", "list_schedules", "get_project", "list_repositories",
-        "search_history", "flow_check", "time_report", "list_ideas", "get_idea", "get_system_status",
+        "search_history", "flow_check", "time_report", "list_ideas", "get_idea", "get_system_status", "list_epics", "get_epic",
     }
 )  # fmt: skip
 ROLES = (SUPERVISOR,)

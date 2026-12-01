@@ -81,7 +81,8 @@ async def list_repositories(ctx: ToolContext, _args) -> str:
         verdict = f" | checks: {truncate(repo.checks_verdict, 80)}" if repo.checks_verdict else ""
         release = f" | promoted to {repo.release_branch} on request" if repo.release_branch else ""
         approvers = f" | waits for approval from {', '.join(repo.required_approvers)}" if repo.required_approvers else ""
-        lines.append(f"{repo.name}{branch}: {repo.url}{about} | agents: {', '.join(who) or 'none'}{quick}{landing}{approvers}{release}{verdict}")
+        gate = " | a green train waits for the user's review (review gate; the user's to approve or switch)" if repo.review_gate and not repo.land_first else ""
+        lines.append(f"{repo.name}{branch}: {repo.url}{about} | agents: {', '.join(who) or 'none'}{quick}{landing}{approvers}{gate}{release}{verdict}")
     return "\n".join(lines)
 
 
