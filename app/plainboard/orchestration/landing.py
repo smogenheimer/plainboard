@@ -875,6 +875,7 @@ class LandingWatcher:
         # The train is stored once it exists, not before. A row written first and committed after would keep
         # the database's one writer for as long as git takes, and every write of everyone waits for
         # that: seen as a click in a ticket that took nine seconds, and turns that started late.
+        picked = {p.branch: p.head_sha for p in pick}
         await s.commit()
         result = await self._pinned(r, spec, await self._runs.runners.of(r.repo.project_id).assemble_train(spec))
         by_branch = {p.branch: p for p in pick}
@@ -889,11 +890,10 @@ class LandingWatcher:
                 base=result.base, head_sha=result.head_sha, size=len(on_train), number=result.number, url=result.url, job_id=job_id,
             )  # fmt: skip
             s.add(train)
-            await s.flush()
-            for landing in on_train:
-                landing.status, landing.train_id, landing.head_sha = LandingStatus.TRAIN, train.id, result.merged[landing.branch]
-                landing.conflict_at, landing.conflict_files = None, []
             train.summary = {b: summary.model_dump() for b, summary in result.summaries.items() if b in by_branch}
+            await s.commit()
+            for landing in on_train:
+                await self._claim(s, landing, picked[landing.branch], status=LandingStatus.TRAIN, train_id=train.id, head_sha=result.merged[landing.branch])
         await s.commit()
         if train is not None:
             await self._again(s, r, train, now)
@@ -904,6 +904,20 @@ class LandingWatcher:
         )  # fmt: skip
 
         await self._left_out(s, r, result, by_branch, tickets, now, busy)
+
+    @staticmethod
+    async def _claim(s: AsyncSession, landing: Landing, picked: str, **fields) -> bool:
+        """Puts a branch on the train that took it, under the lock a hand-over takes (landings.hand_over). One handed
+        over again while the train was assembled keeps its newer commit and waits for the next train."""
+        async with review_service.lock(landing.id):
+            await s.refresh(landing)
+            if landing.head_sha != picked or landing.status not in (LandingStatus.WAITING, LandingStatus.BACK):
+                return False
+            for key, value in fields.items():
+                setattr(landing, key, value)
+            landing.conflict_at, landing.conflict_files = None, []
+            await s.commit()
+            return True
 
     async def _pinned(self, r: Repo, spec: TrainSpec, result: TrainResult) -> TrainResult:
         """The assembly, if every branch on it is at the commit it is pinned to (#29, reviews.pins). A runner from
@@ -1049,6 +1063,7 @@ class LandingWatcher:
             reviewed=await review_service.pins(s, r.repo, pick),
             busy_files=list(busy.files),
         )
+        picked = {p.branch: p.head_sha for p in pick}
         await s.commit()  # nothing of the database is held while the runner merges and pushes (see _depart)
         result = await self._pinned(r, spec, await self._runs.runners.of(r.repo.project_id).assemble_train(spec))
         by_branch = {p.branch: p for p in pick}
@@ -1080,10 +1095,10 @@ class LandingWatcher:
             elif r.mode is None:
                 train.status, train.finished_at = TrainStatus.LANDED, now  # nothing checks this repository
             s.add(train)
-            await s.flush()
+            await s.commit()
             for landing in landed:
-                landing.status, landing.train_id, landing.head_sha, landing.merged_at, landing.group_no = LandingStatus.MERGED, train.id, result.merged[landing.branch], now, None
-                landing.conflict_at, landing.conflict_files = None, []
+                fields = {"status": LandingStatus.MERGED, "train_id": train.id, "head_sha": result.merged[landing.branch], "merged_at": now, "group_no": None}
+                await self._claim(s, landing, picked[landing.branch], **fields)
             r.repo.tidied_at = None  # the branch tidy looks again (orchestration/tidy.py)
             await s.commit()
             timing_service.forget_cache()

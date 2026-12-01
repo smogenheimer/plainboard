@@ -2224,3 +2224,42 @@ def test_a_ticket_shows_the_real_work_of_all_its_turns(client, project):
     assert busy.work_seconds == 900 and busy.working_since == [ago(7)] and busy.waiting_job is None
     assert (waiting.work_seconds, waiting.working_since, waiting.waiting_job) == (900 + 300, [], "make test")
     assert (between.work_seconds, between.working_since, between.waiting_job) == (900 + 360, [], "make test")
+
+
+@pytest.mark.parametrize("land_first", [False, True])
+def test_a_branch_handed_over_again_while_its_train_is_assembled_keeps_its_newer_commit(client, project, land_first):
+    from sqlalchemy import select, update
+
+    from plainboard.models import Landing
+    from test_mcp_server import db
+
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a", "feat-b"], land_first=land_first, check_command="" if land_first else "./ci.sh")
+    assemble = fake.assemble_train
+
+    async def handed_over_meanwhile(spec):
+        result = await assemble(spec)
+
+        async def newer(s):
+            await s.execute(update(Landing).where(Landing.branch == "feat-a").values(head_sha="sha-newer", status="waiting"))
+            await s.commit()
+
+        await newer_session(newer)
+        return result
+
+    async def newer_session(fn):
+        from plainboard.db import sessionmaker
+
+        async with sessionmaker()() as s:
+            await fn(s)
+
+    fake.assemble_train = handed_over_meanwhile
+    land_tick(client)
+    wait_for(lambda: idle(client, pid))
+
+    async def rows(s):
+        return {b: (st, h) for b, st, h in (await s.execute(select(Landing.branch, Landing.status, Landing.head_sha))).all()}
+
+    states = db(rows)
+    assert states["feat-a"] == ("waiting", "sha-newer")  # the newer commit waits for the next train
+    assert states["feat-b"][0] == ("merged" if land_first else "train")  # the rest of the train goes on
