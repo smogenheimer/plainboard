@@ -44,6 +44,7 @@ import asyncio
 import logging
 import re
 import secrets
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -881,20 +882,24 @@ class LandingWatcher:
         by_branch = {p.branch: p for p in pick}
         on_train = [by_branch[b] for b in result.merged if b in by_branch]
         train = None
-        if on_train:
-            job_id = secrets.token_hex(8) if r.mode == landing_service.COMMAND else None
-            if job_id:
-                await self._runs.runners.of(r.repo.project_id).check_train(TrainCheckSpec(credentials=r.credentials, key=r.key, id=job_id, command=r.repo.check_command.strip()))
-            train = Train(
-                project_id=r.project.id, repository_id=r.repo.id, mode=r.mode, group_no=group, status=TrainStatus.CHECKING, created_at=now, branch=spec.branch,
-                base=result.base, head_sha=result.head_sha, size=len(on_train), number=result.number, url=result.url, job_id=job_id,
-            )  # fmt: skip
-            s.add(train)
-            train.summary = {b: summary.model_dump() for b, summary in result.summaries.items() if b in by_branch}
+        async with AsyncExitStack() as held:
+            if on_train and await self._handed_over_again(s, held, on_train, picked):
+                result, on_train = await self._dropped(r, result), []  # all of it again with the next look, the newer commit too
+            if on_train:
+                job_id = secrets.token_hex(8) if r.mode == landing_service.COMMAND else None
+                if job_id:
+                    await self._runs.runners.of(r.repo.project_id).check_train(TrainCheckSpec(credentials=r.credentials, key=r.key, id=job_id, command=r.repo.check_command.strip()))
+                train = Train(
+                    project_id=r.project.id, repository_id=r.repo.id, mode=r.mode, group_no=group, status=TrainStatus.CHECKING, created_at=now, branch=spec.branch,
+                    base=result.base, head_sha=result.head_sha, size=len(on_train), number=result.number, url=result.url, job_id=job_id,
+                )  # fmt: skip
+                s.add(train)
+                await s.flush()
+                for landing in on_train:
+                    landing.status, landing.train_id, landing.head_sha = LandingStatus.TRAIN, train.id, result.merged[landing.branch]
+                    landing.conflict_at, landing.conflict_files = None, []
+                train.summary = {b: summary.model_dump() for b, summary in result.summaries.items() if b in by_branch}
             await s.commit()
-            for landing in on_train:
-                await self._claim(s, landing, picked[landing.branch], status=LandingStatus.TRAIN, train_id=train.id, head_sha=result.merged[landing.branch])
-        await s.commit()
         if train is not None:
             await self._again(s, r, train, now)
         await flow_log.record(
@@ -906,18 +911,22 @@ class LandingWatcher:
         await self._left_out(s, r, result, by_branch, tickets, now, busy)
 
     @staticmethod
-    async def _claim(s: AsyncSession, landing: Landing, picked: str, **fields) -> bool:
-        """Puts a branch on the train that took it, under the lock a hand-over takes (landings.hand_over). One handed
-        over again while the train was assembled keeps its newer commit and waits for the next train."""
-        async with review_service.lock(landing.id):
+    async def _handed_over_again(s: AsyncSession, held: AsyncExitStack, landings: list[Landing], picked: dict[str, str]) -> bool:
+        """Takes the lock a hand-over takes (landings.hand_over) for each branch of an assembly, until ``held`` ends,
+        and says whether one was handed over again while it was assembled: then its older commit is in the assembly."""
+        for landing in sorted(landings, key=lambda landing: landing.id):
+            await held.enter_async_context(review_service.lock(landing.id))
+        again = False
+        for landing in landings:
             await s.refresh(landing)
-            if landing.head_sha != picked or landing.status not in (LandingStatus.WAITING, LandingStatus.BACK):
-                return False
-            for key, value in fields.items():
-                setattr(landing, key, value)
-            landing.conflict_at, landing.conflict_files = None, []
-            await s.commit()
-            return True
+            again |= landing.head_sha != picked[landing.branch] or landing.status not in (LandingStatus.WAITING, LandingStatus.BACK)
+        return again
+
+    async def _dropped(self, r: Repo, result: TrainResult) -> TrainResult:
+        """An assembly nothing of which goes on: its pull request is closed, its branches wait for the next one."""
+        if result.number and r.slug:
+            await self._runs.runners.of(r.repo.project_id).close_pull_request(r.credentials, r.slug, result.number)
+        return result.model_copy(update={"merged": {}, "summaries": {}, "number": None, "url": ""})
 
     async def _pinned(self, r: Repo, spec: TrainSpec, result: TrainResult) -> TrainResult:
         """The assembly, if every branch on it is at the commit it is pinned to (#29, reviews.pins). A runner from
@@ -926,9 +935,7 @@ class LandingWatcher:
         moved = {b: head for b, head in result.merged.items() if b in spec.reviewed and head != spec.reviewed[b]}
         if not moved:
             return result
-        if result.number and r.slug:
-            await self._runs.runners.of(r.repo.project_id).close_pull_request(r.credentials, r.slug, result.number)
-        return result.model_copy(update={"merged": {}, "summaries": {}, "number": None, "url": "", "moved": {**result.moved, **moved}})
+        return (await self._dropped(r, result)).model_copy(update={"moved": {**result.moved, **moved}})
 
     async def _lingers(self, s: AsyncSession, r: Repo, pick: list[Landing], now: datetime, *, full: bool) -> bool:
         """Whether the next train still waits for further branches (``linger``). Not when it is full, nor
@@ -1068,10 +1075,30 @@ class LandingWatcher:
         result = await self._pinned(r, spec, await self._runs.runners.of(r.repo.project_id).assemble_train(spec))
         by_branch = {p.branch: p for p in pick}
         landed = [by_branch[b] for b in result.merged if b in by_branch]
-        pushed = None
-        if landed:
-            heads = {m.branch: result.merged[m.branch] for m in landed}
-            pushed = await self._runs.runners.of(r.repo.project_id).land_train(TrainLandSpec(credentials=r.credentials, key=r.key, remote=r.remote, base=result.base, head_sha=result.head_sha, delete_branches=heads))
+        pushed, train = None, None
+        async with AsyncExitStack() as held:  # until each branch is recorded as merged, or not
+            if landed and await self._handed_over_again(s, held, landed, picked):
+                result, landed = await self._dropped(r, result), []  # all of it again with the next look, the newer commit too
+            if landed:
+                heads = {m.branch: result.merged[m.branch] for m in landed}
+                pushed = await self._runs.runners.of(r.repo.project_id).land_train(TrainLandSpec(credentials=r.credentials, key=r.key, remote=r.remote, base=result.base, head_sha=result.head_sha, delete_branches=heads))
+            if pushed is not None and pushed.ok:
+                train = Train(
+                    project_id=r.project.id, repository_id=r.repo.id, mode=r.mode or landing_service.UNCHECKED, direct=True, status=TrainStatus.CHECKING, created_at=now,
+                    branch=spec.branch, base=result.base, head_sha=result.head_sha, size=len(landed),
+                )  # fmt: skip
+                if r.mode == landing_service.COMMAND:
+                    train.job_id = secrets.token_hex(8)
+                    await self._runs.runners.of(r.repo.project_id).check_train(TrainCheckSpec(credentials=r.credentials, key=r.key, id=train.job_id, command=r.repo.check_command.strip()))
+                elif r.mode is None:
+                    train.status, train.finished_at = TrainStatus.LANDED, now  # nothing checks this repository
+                s.add(train)
+                await s.flush()
+                for landing in landed:
+                    landing.status, landing.train_id, landing.head_sha, landing.merged_at, landing.group_no = LandingStatus.MERGED, train.id, result.merged[landing.branch], now, None
+                    landing.conflict_at, landing.conflict_files = None, []
+                r.repo.tidied_at = None  # the branch tidy looks again (orchestration/tidy.py)
+                await s.commit()
         if pushed is None or not pushed.ok:
             if pushed is not None and base_moved(pushed.detail):
                 return  # someone else pushed to the base branch meanwhile: merged again with the next look
@@ -1085,22 +1112,6 @@ class LandingWatcher:
                     s, r, f"Not landed in {r.repo.name}: {listing} could not be pushed to {result.base}: {truncate(pushed.detail, 300)} Fix the cause, then hand them over again with merge_when_green."
                 )
         else:
-            train = Train(
-                project_id=r.project.id, repository_id=r.repo.id, mode=r.mode or landing_service.UNCHECKED, direct=True, status=TrainStatus.CHECKING, created_at=now,
-                branch=spec.branch, base=result.base, head_sha=result.head_sha, size=len(landed),
-            )  # fmt: skip
-            if r.mode == landing_service.COMMAND:
-                train.job_id = secrets.token_hex(8)
-                await self._runs.runners.of(r.repo.project_id).check_train(TrainCheckSpec(credentials=r.credentials, key=r.key, id=train.job_id, command=r.repo.check_command.strip()))
-            elif r.mode is None:
-                train.status, train.finished_at = TrainStatus.LANDED, now  # nothing checks this repository
-            s.add(train)
-            await s.commit()
-            for landing in landed:
-                fields = {"status": LandingStatus.MERGED, "train_id": train.id, "head_sha": result.merged[landing.branch], "merged_at": now, "group_no": None}
-                await self._claim(s, landing, picked[landing.branch], **fields)
-            r.repo.tidied_at = None  # the branch tidy looks again (orchestration/tidy.py)
-            await s.commit()
             timing_service.forget_cache()
             await self._again(s, r, train, now)
             await flow_log.record(

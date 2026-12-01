@@ -2228,9 +2228,11 @@ def test_a_ticket_shows_the_real_work_of_all_its_turns(client, project):
 
 @pytest.mark.parametrize("land_first", [False, True])
 def test_a_branch_handed_over_again_while_its_train_is_assembled_keeps_its_newer_commit(client, project, land_first):
+    """Its older commit is in that assembly: nothing of it goes on, and the next one takes the newer commit along."""
     from sqlalchemy import select, update
 
-    from plainboard.models import Landing
+    from plainboard.db import sessionmaker
+    from plainboard.models import Landing, LandingStatus
     from test_mcp_server import db
 
     pid = project["id"]
@@ -2239,27 +2241,26 @@ def test_a_branch_handed_over_again_while_its_train_is_assembled_keeps_its_newer
 
     async def handed_over_meanwhile(spec):
         result = await assemble(spec)
-
-        async def newer(s):
-            await s.execute(update(Landing).where(Landing.branch == "feat-a").values(head_sha="sha-newer", status="waiting"))
+        fake.branches["feat-a"] = "sha-newer"
+        async with sessionmaker()() as s:
+            await s.execute(update(Landing).where(Landing.branch == "feat-a").values(head_sha="sha-newer", status=LandingStatus.WAITING))
             await s.commit()
-
-        await newer_session(newer)
         return result
 
-    async def newer_session(fn):
-        from plainboard.db import sessionmaker
-
-        async with sessionmaker()() as s:
-            await fn(s)
+    async def rows(s):
+        return {b: (st, h, t) for b, st, h, t in (await s.execute(select(Landing.branch, Landing.status, Landing.head_sha, Landing.train_id))).all()}
 
     fake.assemble_train = handed_over_meanwhile
     land_tick(client)
     wait_for(lambda: idle(client, pid))
-
-    async def rows(s):
-        return {b: (st, h) for b, st, h in (await s.execute(select(Landing.branch, Landing.status, Landing.head_sha))).all()}
-
     states = db(rows)
-    assert states["feat-a"] == ("waiting", "sha-newer")  # the newer commit waits for the next train
-    assert states["feat-b"][0] == ("merged" if land_first else "train")  # the rest of the train goes on
+    assert states["feat-a"] == ("open", "sha-newer", None) and states["feat-b"] == ("open", "sha-feat-b", None)
+    assert fake.land_specs == []  # nothing was pushed
+
+    fake.assemble_train = assemble
+    land_tick(client)
+    wait_for(lambda: idle(client, pid))
+    states = db(rows)
+    on = "merged" if land_first else "train"
+    assert states["feat-a"][:2] == (on, "sha-newer") and states["feat-b"][:2] == (on, "sha-feat-b")
+    assert states["feat-a"][2] == states["feat-b"][2] is not None  # one train, and it holds both of them
