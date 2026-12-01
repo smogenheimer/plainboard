@@ -25,7 +25,7 @@ class UpdateProjectArgs(BaseModel):
     continue_with_backlog: bool | None = Field(default=None, description="When nothing in To do can start, go on with the Backlog")
 
 
-@tool("get_project", "Project settings (name, description, workspace, repositories, setup script, Plain Budget).", roles=(MANAGER,))
+@tool("get_project", "Project settings (name, description, workspace, repositories, setup script) and Plain Budget with the usage now.", roles=(MANAGER,))
 async def get_project(ctx: ToolContext, _args) -> str:
     p = ctx.project
     workspace = f"shared folder '{p.workspace_path}'" if p.workspace_path else "one directory per agent"
@@ -37,6 +37,7 @@ async def get_project(ctx: ToolContext, _args) -> str:
     return (
         f"Name: {p.name}\nLanguage: {p.language or 'each person their own'}\nRepositories: {repos}\nWorkspace: {workspace}\nParallel agents: {parallel}\nShared previews: {shared}\n"
         f"Plain Budget (share of each usage window agents may use; the owner sets it): {await account_service.budget_summary(ctx.session, p)}\n"
+        f"Usage now: {await account_service.usage_summary(ctx.session, p)}\n"
         f"Auto-wake manager: {p.auto_wake_manager}\nBacklog when To do cannot start: {'worked on' if p.continue_with_backlog else 'left until the user moves it'}\nDescription:\n{p.description or '-'}\nSetup script:\n{p.setup_script or '-'}"
     )
 

@@ -132,6 +132,27 @@ async def budget_summary(session: AsyncSession, project: Project) -> str:
     return "; ".join(shown) or "none"
 
 
+async def usage_summary(session: AsyncSession, project: Project) -> str:
+    """How full the windows of the subscriptions the project may use are now, with their Plain Budget (#24), one
+    line for the manager's planning (get_project); "no readings" without any."""
+    from .timing import duration
+
+    allowed = await permissions.account_ids(session, project)
+    found, now = await limits_service.windows(session), time.time()
+    shown = []
+    for account in await list_accounts(session):
+        if not account.enabled or not has_plan(account) or (allowed is not None and account.id not in allowed) or not found.get(account.key):
+            continue
+        budget = budgets(account, project)
+        parts = [
+            f"{w.name}{f' ({w.model})' if w.model else ''} " + ("used up" if w.status == "rejected" else f"{round(w.utilization * 100)}%")
+            + (f" of budget {round(budget[w.name] * 100)}%" if w.name in budget else "") + (f", resets in {duration(w.resets_at - now)}" if w.resets_at else "")
+            for w in found[account.key]
+        ]
+        shown.append(f"{account.label}: {'; '.join(parts)}")
+    return " | ".join(shown) or "no readings"
+
+
 async def _seen(session: AsyncSession, agent: Agent | None, accounts: list[Account], found: dict[str, list[LimitWindow]] | None = None) -> dict[str, list[LimitWindow]]:
     """The windows of ``accounts`` as the agent's turns see them: under its project's budgets. The supervisor is
     not bound by a budget: it keeps answering on the reserve above the real limit (#27)."""
