@@ -58,6 +58,15 @@ def _status(status: str) -> str:
     return status
 
 
+def numbered(name: str, taken: set[str]) -> str:
+    """``name``, or with a number if its key is taken ("Testing 2"); adds the key it gets to ``taken``."""
+    new, n = name, 2
+    while name_key(new) in taken:
+        new, n = f"{name[: NAME_MAX - len(str(n)) - 1]} {n}", n + 1
+    taken.add(name_key(new))
+    return new
+
+
 async def _check_free(session: AsyncSession, project_id: int, name: str, except_id: int | None = None) -> None:
     for column in await list_columns(session, project_id):
         if column.id != except_id and column.name_key == name_key(name):

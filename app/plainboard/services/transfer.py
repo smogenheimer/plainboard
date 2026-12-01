@@ -34,8 +34,9 @@ from sqlalchemy import DateTime, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import get_config
-from ..models import AssignmentStatus, Base, Project, Schedule, utcnow
+from ..models import AssignmentStatus, Base, Project, Schedule, name_key, utcnow
 from ..security import decrypt, encrypt
+from . import columns as column_service
 from . import docs as docs_service
 from . import projects as project_service
 from . import schedules as schedule_service
@@ -273,6 +274,7 @@ async def import_project(session: AsyncSession, source: IO[bytes], *, passphrase
     missing: list[str] = [] if unsealed or not document.get("sealed") else ["everything with a credential: no passphrase was given for this file"]
     missing += [str(item) for item in document.get("left_out") or []]
     later: list[tuple[Table, int, dict[str, Any]]] = []
+    column_keys: dict[int, set[str]] = {}  # project -> its board columns' name keys
     actions: list[dict[str, Any]] = []  # a file from before #17: a ticket's user action becomes an open request of kind action
     uploads = get_config().uploads_dir
     now = utcnow()
@@ -299,6 +301,9 @@ async def import_project(session: AsyncSession, source: IO[bytes], *, passphrase
                         values[column.name] = datetime.fromisoformat(values[column.name])
                 if spec.name == "projects":
                     values["slug"] = await project_service.unique_slug(session, str(values.get("name") or "project"))
+                elif spec.name == "board_columns":  # by the name, not the file: older ones have no key (columns.name_key)
+                    values["name"] = column_service.numbered(str(values.get("name") or "Column"), column_keys.setdefault(values.get("project_id"), set()))
+                    values["name_key"] = name_key(values["name"])
                 elif spec.name == "assignments" and values.get("status") in (AssignmentStatus.QUEUED, AssignmentStatus.RUNNING):
                     values.update(status=AssignmentStatus.CANCELLED, finished_at=now, result=values.get("result") or MOVED)
                 elif spec.name == "attachments" and values.get("purged_at"):

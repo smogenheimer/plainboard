@@ -113,3 +113,28 @@ def test_only_an_owner_takes_a_project_along(client):
 
     assert rule_for("/api/projects/{project_id}/export").read == Need.OWNER and rule_for("/api/projects/{project_id}/export").write in (None, Need.OWNER)
     assert rule_for("/api/projects/import").write == Need.CREATOR
+
+
+def test_board_columns_of_an_older_file_get_their_name_keys_and_a_number_where_two_are_the_same(client, project):
+    """A file from before fork_0022 has no name_key; names alike by casefold come in numbered (as the migration did)."""
+    pid = project["id"]
+    assert client.post(f"/api/projects/{pid}/columns", json={"status": "todo", "name": "Ärger"}).status_code == 201
+    data = export(client, pid)
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        files = {name: archive.read(name) for name in archive.namelist()}
+    document = json.loads(files["project.json"])
+    (row,) = document["tables"]["board_columns"]
+    del row["name_key"]
+    document["tables"]["board_columns"].append({**row, "id": row["id"] + 1000, "status": "done", "name": "ärger"})
+    files["project.json"] = json.dumps(document).encode()
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+
+    resp = bring_in(client, out.getvalue())
+    assert resp.status_code == 201, resp.text
+    new = resp.json()["project"]["id"]
+    assert [c["name"] for c in client.get(f"/api/projects/{new}/columns").json()] == ["Ärger", "ärger 2"]
+    # The key is there: the same name again is refused.
+    assert client.post(f"/api/projects/{new}/columns", json={"status": "todo", "name": "ÄRGER"}).status_code == 409
