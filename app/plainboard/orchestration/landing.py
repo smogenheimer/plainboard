@@ -380,6 +380,7 @@ class LandingWatcher:
         if landed.ok:
             await self._landed(s, r, train, members, now)
         elif base_moved(landed.detail):
+            await self._close_pull_request(r, train)  # its approvals belong to this train, not the next one
             await self._abort(s, r, train, members, now)  # assembled and checked again on the new base
         else:
             await self._stuck(s, r, train, members, f"passed the check but could not be pushed to {train.base}: {truncate(landed.detail, 300)}")
@@ -913,13 +914,13 @@ class LandingWatcher:
     @staticmethod
     async def _handed_over_again(s: AsyncSession, held: AsyncExitStack, landings: list[Landing], picked: dict[str, str]) -> bool:
         """Takes the lock a hand-over takes (landings.hand_over) for each branch of an assembly, until ``held`` ends,
-        and says whether one was handed over again while it was assembled: then its older commit is in the assembly."""
+        and says whether one was handed over again or held while it was assembled: then the assembly must not go on."""
         for landing in sorted(landings, key=lambda landing: landing.id):
             await held.enter_async_context(review_service.lock(landing.id))
         again = False
         for landing in landings:
             await s.refresh(landing)
-            again |= landing.head_sha != picked[landing.branch] or landing.status not in (LandingStatus.WAITING, LandingStatus.BACK)
+            again |= landing.head_sha != picked[landing.branch] or landing.status not in (LandingStatus.WAITING, LandingStatus.BACK) or landing_service.held(landing)
         return again
 
     async def _dropped(self, r: Repo, result: TrainResult) -> TrainResult:

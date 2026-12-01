@@ -2264,3 +2264,39 @@ def test_a_branch_handed_over_again_while_its_train_is_assembled_keeps_its_newer
     on = "merged" if land_first else "train"
     assert states["feat-a"][:2] == (on, "sha-newer") and states["feat-b"][:2] == (on, "sha-feat-b")
     assert states["feat-a"][2] == states["feat-b"][2] is not None  # one train, and it holds both of them
+
+
+def test_a_branch_held_while_its_land_first_assembly_is_made_is_not_pushed(client, project):
+    from datetime import datetime
+
+    from sqlalchemy import select, update
+
+    from plainboard.db import sessionmaker
+    from plainboard.models import Landing, LandingStatus
+    from test_mcp_server import db
+
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a", "feat-b"], land_first=True, check_command="")
+    assemble = fake.assemble_train
+
+    async def held_meanwhile(spec):
+        result = await assemble(spec)
+        async with sessionmaker()() as s:
+            await s.execute(update(Landing).where(Landing.branch == "feat-a").values(hold="manager", held_at=datetime(2026, 1, 1), hold_reason="wait"))
+            await s.commit()
+        return result
+
+    fake.assemble_train = held_meanwhile
+    land_tick(client)
+    wait_for(lambda: idle(client, pid))
+    assert fake.land_specs == []  # nothing pushed: the held branch was in the assembly
+
+    async def statuses(s):
+        return dict((await s.execute(select(Landing.branch, Landing.status))).all())
+
+    assert db(statuses) == {"feat-a": LandingStatus.WAITING, "feat-b": LandingStatus.WAITING}
+    fake.assemble_train = assemble
+    land_tick(client)
+    wait_for(lambda: idle(client, pid))
+    (landed,) = fake.land_specs
+    assert set(landed.delete_branches) == {"feat-b"}  # the next one goes without the held branch

@@ -232,3 +232,20 @@ def test_a_ticket_whose_branch_a_repair_branch_carries_shows_that_trains_approva
     db(carry)
     (row,) = [t for t in client.get(f"/api/projects/{pid}/tasks").json() if t["id"] == task["id"]]
     assert row["landing"] == "approval"
+
+
+def test_a_train_whose_push_finds_the_base_moved_closes_its_pull_request_before_it_is_assembled_again(client, project):
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a"], url=GITHUB)
+    with_token(client, pid)
+    assert require(client, pid, ["octocat"]).status_code == 200
+    land_tick(client)
+    number = fake.train_results[-1].number
+    finish_check(client, fake)
+    review(fake, number, "octocat", "APPROVED")
+    fake.land_error = "! [rejected] main -> main (fetch first)"
+    land_tick(client)
+    assert number in fake.closed  # its approvals do not stay actionable for a train that is no more
+    fake.land_error = ""
+    land_tick(client)
+    assert len(fake.train_specs) == 2 and fake.train_specs[-1].members == ["feat-a"]

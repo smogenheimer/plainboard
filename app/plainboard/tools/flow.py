@@ -374,10 +374,14 @@ async def hold_branch(ctx: ToolContext, args: HoldBranchArgs) -> str:
     landing = await landing_service.find(ctx.session, repo.id, branch)
     if landing is None or landing.status not in landing_service.ACTIVE:
         raise ToolError(f"{branch} is not on its way to land (handed over, on a train or being repaired).")
-    if landing.hold == review_service.REVIEW:
-        raise ToolError(f"{branch} is held already: it {review_service.reason(landing)}.")
-    landing_service.hold(landing, landing_service.MANAGER, args.reason.strip(), utcnow())
-    await ctx.session.commit()
+    async with review_service.lock(landing.id):  # the watcher checks a branch behind it right before it lands it
+        await ctx.session.refresh(landing)
+        if landing.status not in landing_service.ACTIVE:
+            raise ToolError(f"{branch} is not on its way to land any more ({landing.status}).")
+        if landing.hold == review_service.REVIEW:
+            raise ToolError(f"{branch} is held already: it {review_service.reason(landing)}.")
+        landing_service.hold(landing, landing_service.MANAGER, args.reason.strip(), utcnow())
+        await ctx.session.commit()
     await flow_log.record(ctx.session, ctx.project.id, "landing.hold", landing_id=landing.id, agent_id=ctx.agent.id, branch=branch, reason=args.reason, by="manager", was=str(landing.status))
     on_train = " It is on a train now: when that ends, the train lands without it (the others go on the next one if it passed)." if landing.status == LandingStatus.TRAIN else ""
     return f"Branch {branch} is held: it does not land until release_branch.{on_train}"

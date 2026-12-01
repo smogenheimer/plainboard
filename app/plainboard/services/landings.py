@@ -145,10 +145,20 @@ async def hold_for_message(session: AsyncSession, agent_id: int, text: str, reas
     if mine and named:
         numbers = dict((await session.execute(select(Task.id, Task.number).where(Task.id.in_([m.task_id for m in mine if m.task_id])))).all())
         mine = [m for m in mine if numbers.get(m.task_id or 0) in named]
-    for landing in mine:
-        hold(landing, MESSAGE, reason, now)
-    if mine:
-        await session.commit()
+    from contextlib import AsyncExitStack
+
+    from . import reviews as review_service  # it imports this module
+
+    async with AsyncExitStack() as locked:  # behind the lock the watcher checks a branch with before it lands it
+        for landing in mine:
+            await locked.enter_async_context(review_service.lock(landing.id))
+        for landing in mine:
+            await session.refresh(landing)
+        mine = [m for m in mine if m.status in ACTIVE and m.hold not in (MANAGER, REVIEW)]
+        for landing in mine:
+            hold(landing, MESSAGE, reason, now)
+        if mine:
+            await session.commit()
     return mine
 
 
