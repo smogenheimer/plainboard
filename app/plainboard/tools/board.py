@@ -421,7 +421,8 @@ async def propose_board_columns(ctx: ToolContext, args: ProposeColumnsArgs) -> s
         if change["action"] == "rename" and not change.get("new_name"):
             raise ToolError(f'Renaming "{change["name"]}" needs new_name.')
     await column_service.validate_changes(ctx.session, ctx.project.id, changes)
-    details = args.reason.strip() + "\n\n" + "\n".join(f"- {column_service.change_text(c)}" for c in changes)
+    names = column_service.status_names(ctx.project)
+    details = args.reason.strip() + "\n\n" + "\n".join(f"- {column_service.change_text(c, names)}" for c in changes)
     decision = await decision_service.create(
         ctx.session, task, "Change the board columns?", details=details, agent_id=ctx.agent.id, column_changes=changes,
         options=[DecisionOption(label="Apply", description="Change the columns as proposed"), DecisionOption(label="Decline", description="Keep the columns as they are")],
