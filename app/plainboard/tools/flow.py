@@ -237,8 +237,8 @@ async def _area_review(ctx: ToolContext, repo: Repository, branch: str, before: 
     assignment = await ctx.session.get(Assignment, ctx.run.assignment_id) if ctx.run.assignment_id else None
     area = review_service.Area(found, bool(assignment and assignment.risky))
     known = before if before is not None and before.status != LandingStatus.MERGED else None  # landed: handed over anew
-    if review_service.again(known.review if known else None) or review_service.stays(known, head):
-        return area  # a second look by the same reviewers, or nothing to review: no paths to read
+    if review_service.stays(known, head):
+        return area  # nothing to review: no paths to read
     if not found or not review_service.needs_diff(found, area.flagged):
         area.chosen = []
         return area

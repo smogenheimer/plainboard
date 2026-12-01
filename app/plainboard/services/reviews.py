@@ -184,15 +184,14 @@ async def plan(session: AsyncSession, known: Landing | None, head: str, area: Ar
     round to start and that round, or, while a round waits for its verdicts on another commit, whom this commit's paths
     call for in addition (they review it with the round's reviewers once the round is over, reviews._verdict)."""
     review = known.review if known else None
-    if second := again(review):
-        if not repaired(known, head):
-            return [], None, None
-        wanted = {r.get("id"): r.get("files", []) for r in second}
-        picked = [(a, wanted[a.id], "again") for a in area.found if a.id in wanted]
-        return picked, opened(picked, int(review.get("round", 1)) + 1, head, review) if picked else None, None
     if stays(known, head):
         return [], None, None
     fresh = area.chosen if area.chosen is not None else chosen(area.found, None, area.flagged)
+    if second := again(review):
+        # The repair: who asked to see it again, and whom the paths it changes call for.
+        wanted = {r.get("id"): r.get("files", []) for r in second}
+        picked = joined([(a, wanted[a.id], "again") for a in area.found if a.id in wanted], fresh)
+        return picked, opened(picked, int(review.get("round", 1)) + 1, head, review) if picked else None, None
     if review is None:
         return fresh, opened(fresh, 1, head) if fresh else None, None
     if review.get("state") == WAITING:

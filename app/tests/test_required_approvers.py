@@ -110,6 +110,27 @@ def test_approvals_of_a_commit_pushed_to_the_pull_request_later_do_not_land_the_
     assert len(fake.train_specs) == 2 and fake.train_specs[-1].members == ["feat-a"]  # assembled and checked again
 
 
+def test_a_github_checked_train_whose_pull_request_head_moved_is_assembled_again(client, project):
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a"], url=GITHUB, check_command="")
+    with_token(client, pid)
+    land_tick(client)
+    number = fake.train_results[-1].number
+    key = ("acme/api", number)
+    fake.pulls[key] = fake.pulls[key].model_copy(update={"head_sha": "pushed-later"})  # GitHub's "Update branch", say
+    checks_pass(fake, number)  # the checks of the commit pushed later
+    land_tick(client)
+    assert not fake.merged and number in fake.closed
+    land_tick(client)
+    assert len(fake.train_specs) == 2 and fake.train_specs[-1].members == ["feat-a"]  # assembled and checked again
+    # The same head as assembled: merged, only at that commit.
+    number = fake.train_results[-1].number
+    checks_pass(fake, number)
+    land_tick(client)
+    ((_, merged_number, options),) = fake.merged
+    assert merged_number == number and options["head_sha"] == fake.train_results[-1].head_sha
+
+
 def test_without_approvers_nothing_changes(client, project):
     pid = project["id"]
     fake = team_with_branches(client, pid, ["feat-a"], url=GITHUB)

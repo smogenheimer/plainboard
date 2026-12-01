@@ -138,6 +138,7 @@ class FakeRunner:
         self.reruns: list[list[int]] = []  # workflow runs whose failed jobs were run once more
         self.job_timings_of: dict[str, list] = {}  # commit -> how long its jobs of Actions took
         self.on_base: set[str] = set()  # branches the base branch already contains
+        self.ignores_reviewed = False  # a runner from before TrainSpec.reviewed: merges whatever head it finds
         self.train_specs: list = []
         self.breaks = 0  # how many streams broke (BREAK, BREAK_ONCE)
         self.emptied: set[str] = set()  # runs whose turn ended without a step once
@@ -338,7 +339,7 @@ class FakeRunner:
                 result.missing.append(branch)
             elif spec.skip_unchanged.get(branch) == self.branches[branch]:
                 result.unchanged.append(branch)
-            elif spec.reviewed.get(branch, self.branches[branch]) != self.branches[branch]:
+            elif not self.ignores_reviewed and spec.reviewed.get(branch, self.branches[branch]) != self.branches[branch]:
                 result.moved[branch] = self.branches[branch]
             elif branch in self.on_base:
                 result.landed.append(branch)

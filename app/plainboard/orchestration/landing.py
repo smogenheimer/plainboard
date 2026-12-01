@@ -401,6 +401,12 @@ class LandingWatcher:
             return True
         if train.status == TrainStatus.BLOCKED:
             return False  # until someone merges it or closes it
+        if state.head_sha and train.head_sha and state.head_sha != train.head_sha:
+            # Someone pushed to its pull request (GitHub's "Update branch", say): its checks and approvals are of a commit
+            # PlainBoard did not assemble from the branches' reviewed heads. Assembled and checked again.
+            await self._runs.runners.of(r.repo.project_id).close_pull_request(r.credentials, r.slug, train.number)
+            await self._abort(s, r, train, members, now)
+            return True
         if state.mergeable == "conflict":  # the base branch moved under it: assemble again
             await self._runs.runners.of(r.repo.project_id).close_pull_request(r.credentials, r.slug, train.number)
             await self._abort(s, r, train, members, now)
@@ -433,7 +439,7 @@ class LandingWatcher:
         await s.commit()  # nothing of the database is held while the runner merges (see _depart)
         merged = await self._runs.runners.of(r.repo.project_id).merge_pull_request(
             r.credentials, r.slug, train.number, methods=MERGE_METHODS, key=r.key, remote=r.remote, delete_branches={m.branch: m.head_sha for m in members},
-            base=train.base, head_sha=state.head_sha or train.head_sha, branch=train.branch, restack=restack,
+            base=train.base, head_sha=train.head_sha or state.head_sha, branch=train.branch, restack=restack,
         )  # fmt: skip
         if merged.ok:
             await flow_log.record(s, r.project.id, "train.merged", train_id=train.id, how=truncate(merged.detail, 300))
@@ -875,7 +881,7 @@ class LandingWatcher:
         # the database's one writer for as long as git takes, and every write of everyone waits for
         # that: seen as a click in a ticket that took nine seconds, and turns that started late.
         await s.commit()
-        result = await self._runs.runners.of(r.repo.project_id).assemble_train(spec)
+        result = await self._pinned(r, spec, await self._runs.runners.of(r.repo.project_id).assemble_train(spec))
         by_branch = {p.branch: p for p in pick}
         on_train = [by_branch[b] for b in result.merged if b in by_branch]
         train = None
@@ -903,6 +909,17 @@ class LandingWatcher:
         )  # fmt: skip
 
         await self._left_out(s, r, result, by_branch, tickets, now, busy)
+
+    async def _pinned(self, r: Repo, spec: TrainSpec, result: TrainResult) -> TrainResult:
+        """The assembly, if every approved branch on it is at the commit its area review approved (#29). A runner from
+        before TrainSpec.reviewed merges whatever head it finds: then nothing of this assembly goes on (its pull request
+        is closed), those branches are reviewed again (TrainResult.moved), and the others go on the next train."""
+        moved = {b: head for b, head in result.merged.items() if b in spec.reviewed and head != spec.reviewed[b]}
+        if not moved:
+            return result
+        if result.number and r.slug:
+            await self._runs.runners.of(r.repo.project_id).close_pull_request(r.credentials, r.slug, result.number)
+        return result.model_copy(update={"merged": {}, "summaries": {}, "number": None, "url": "", "moved": {**result.moved, **moved}})
 
     async def _lingers(self, s: AsyncSession, r: Repo, pick: list[Landing], now: datetime, *, full: bool) -> bool:
         """Whether the next train still waits for further branches (``linger``). Not when it is full, nor
@@ -1038,7 +1055,7 @@ class LandingWatcher:
             busy_files=list(busy.files),
         )
         await s.commit()  # nothing of the database is held while the runner merges and pushes (see _depart)
-        result = await self._runs.runners.of(r.repo.project_id).assemble_train(spec)
+        result = await self._pinned(r, spec, await self._runs.runners.of(r.repo.project_id).assemble_train(spec))
         by_branch = {p.branch: p for p in pick}
         landed = [by_branch[b] for b in result.merged if b in by_branch]
         pushed = None

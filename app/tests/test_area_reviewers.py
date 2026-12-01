@@ -20,9 +20,12 @@ def _fresh_locks(monkeypatch):
     monkeypatch.setattr(review_service, "_locks", {})
 
 
-def setup(client, pid: int, *, risky: list[str] | None = None, area: list[str] | None = None) -> tuple[dict, dict]:
-    """A repository checked by its command, an author and a reviewer of the given area."""
-    assert client.post(f"/api/projects/{pid}/repositories", json={"url": "https://gitlab.com/acme/api.git", "check_command": "./ci.sh"}).status_code == 201
+def setup(client, pid: int, *, risky: list[str] | None = None, area: list[str] | None = None, github: bool = False) -> tuple[dict, dict]:
+    """A repository checked by its command (``github``: by its pull request's checks), an author and a reviewer of the given area."""
+    if github:
+        assert client.patch(f"/api/projects/{pid}", json={"github_token": "ghp_secret"}).status_code == 200
+    repo = {"url": "https://github.com/acme/api.git", "check_command": ""} if github else {"url": "https://gitlab.com/acme/api.git", "check_command": "./ci.sh"}
+    assert client.post(f"/api/projects/{pid}/repositories", json=repo).status_code == 201
     client.post(f"/api/projects/{pid}/tasks", json={"title": "Login rework", "status": "todo"})
     dev, rev = make_member(client, pid, "Dev"), make_member(client, pid, "Rev")
     resp = client.patch(f"/api/agents/{rev['id']}", json={"reviews": area or [], "reviews_risky": risky if risky is not None else ["**/migrations/**"]})
@@ -199,9 +202,29 @@ def test_a_reviewer_who_asks_for_it_reviews_the_repair_once_more(client, project
     assert "this is the commit its review had findings on" in tool_results(client, dev["id"])[-1]
     assert len(reviews_of(client, pid, rev)) == 1 and flow_branch(client, pid)["held"] == "review"
     runner(client).branches["feat-a"] = "fed9876cba"  # the repair's commit
-    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), None)  # the repair: no diff job, the same reviewer
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), [])  # the repair touches no risky path: the same reviewer
     assert len(reviews_of(client, pid, rev)) == 2 and flow_branch(client, pid)["held"] == "review"
     assert "Approved" in verdict(client, pid, rev, approve=True)
+
+
+def test_a_repair_reviewed_again_is_also_reviewed_by_whom_its_paths_call_for(client, project):
+    pid = project["id"]
+    dev, rev = setup(client, pid)
+    sec = make_member(client, pid, "Sec")
+    assert client.patch(f"/api/agents/{sec['id']}", json={"reviews_risky": ["app/plainboard/auth/**"]}).status_code == 200
+    fake = runner(client)
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), [MIGRATION])  # only Rev's area
+    verdict(client, pid, rev, approve=False, findings="Missing index.", review_again=True)
+    fake.branches["feat-a"] = "fed9876cba"  # the repair also touches Sec's area
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), [MIGRATION, "app/plainboard/auth/login.py"])
+    assert len(reviews_of(client, pid, rev)) == 2 and [a for a in assignments(client, pid) if a["agent_id"] == sec["id"]]
+    assert flow_branch(client, pid)["held_reason"] == "waits for review by Rev, Sec"
+    assert "It still waits for Sec" in verdict(client, pid, rev, approve=True)
+    land_tick(client)
+    assert fake.train_specs == []
+    assert "Approved" in verdict(client, pid, sec, approve=True)
+    land_tick(client)
+    assert [t.members for t in fake.train_specs] == [["feat-a"]]
 
 
 def test_the_author_is_never_its_own_reviewer(client, project):
@@ -437,6 +460,41 @@ def test_a_branch_lands_only_with_the_commit_its_review_approved(client, project
     assert "Approved" in verdict(client, pid, rev, approve=True)
     land_tick(client)
     assert fake.train_specs[-1].reviewed == {"feat-a": "bbb2222bbb"} and list(fake.train_results[-1].merged) == ["feat-a"]
+
+
+@pytest.mark.parametrize("land_first", [False, True])
+def test_a_runner_that_ignores_the_approved_commit_lands_nothing_of_its_train(client, project, land_first):
+    pid = project["id"]
+    dev, rev = setup(client, pid)
+    (repo,) = client.get(f"/api/projects/{pid}/repositories").json()
+    assert client.patch(f"/api/repositories/{repo['id']}", json={"land_first": land_first}).status_code == 200
+    fake = runner(client)
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), [MIGRATION])
+    assert "Approved" in verdict(client, pid, rev, approve=True)  # abc1234def
+    fake.branches["feat-a"] = "bbb2222bbb"  # pushed after it, not handed over
+    fake.ignores_reviewed = True  # an older runner merges it anyway
+    land_tick(client)
+    wait_for(lambda: idle(client, pid))
+    assert list(fake.train_results[-1].merged) == ["feat-a"]  # what the runner says
+    assert fake.check_specs == [] and fake.land_specs == [] and client.get(f"/api/projects/{pid}/flow").json()["trains"] == []
+    assert flow_branch(client, pid)["held"] == "review" and len(reviews_of(client, pid, rev)) == 2
+    assert "Approved" in verdict(client, pid, rev, approve=True)  # bbb2222bbb
+    land_tick(client)
+    assert fake.train_specs[-1].reviewed == {"feat-a": "bbb2222bbb"} and (fake.land_specs if land_first else fake.check_specs)
+
+
+def test_a_pull_request_of_a_runner_that_ignores_the_approved_commit_is_closed(client, project):
+    pid = project["id"]
+    dev, rev = setup(client, pid, github=True)
+    fake = runner(client)
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), [MIGRATION])
+    assert "Approved" in verdict(client, pid, rev, approve=True)
+    fake.branches["feat-a"] = "bbb2222bbb"
+    fake.ignores_reviewed = True
+    land_tick(client)
+    wait_for(lambda: idle(client, pid))
+    assert fake.train_results[-1].number in fake.closed and client.get(f"/api/projects/{pid}/flow").json()["trains"] == []
+    assert flow_branch(client, pid)["held"] == "review"
 
 
 def test_another_commit_handed_over_after_the_approval_is_reviewed_too(client, project):
