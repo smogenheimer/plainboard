@@ -904,6 +904,30 @@ async def test_a_pull_request_whose_statuses_cannot_be_read_is_not_green(monkeyp
     assert [(c.name, c.state) for c in await github.commit_checks(Credentials(github_token="t"), "acme/api", "abc")] == [("ci", "pass")]
 
 
+async def test_a_draft_pull_request_falls_back_to_a_normal_one_where_drafts_are_not_supported(monkeypatch):
+    from plainboard_runner import github
+
+    created = []
+
+    async def fake_run(args, cwd, env, timeout=600):
+        if args[2] == "list":
+            return "[]"
+        created.append("--draft" in args)
+        if "--draft" in args and not supported:
+            raise WorkspaceError("gh pr failed: pull request create failed: GraphQL: Draft pull requests are not supported in this repository. (createPullRequest)")
+        return "https://github.com/acme/api/pull/7"
+
+    monkeypatch.setattr(github, "run_cmd", fake_run)
+    supported = True
+    assert await github.open_pull_request(Credentials(github_token="t"), "acme/api", "main", "train", "T", "B", draft=True) == (7, "https://github.com/acme/api/pull/7")
+    assert created == [True]
+    supported = False
+    assert (await github.open_pull_request(Credentials(github_token="t"), "acme/api", "main", "train", "T", "B", draft=True))[0] == 7
+    assert created[1:] == [True, False]
+    await github.open_pull_request(Credentials(github_token="t"), "acme/api", "main", "train", "T", "B")
+    assert created[3:] == [False]  # not asked for: no draft
+
+
 async def test_merge_tries_the_methods_a_repository_allows(monkeypatch):
     from plainboard_runner import github
 
@@ -932,6 +956,17 @@ async def test_merge_tries_the_methods_a_repository_allows(monkeypatch):
     monkeypatch.setattr(github, "run_cmd", conflict)
     result = await github.merge(Credentials(github_token="t"), "acme/api", 7)
     assert not result.ok and "not mergeable" in result.detail and calls[5:] == ["x"]  # another method would fail the same way
+
+    # Only the commit that was checked and approved: a head pushed since makes GitHub refuse the merge.
+    seen = []
+
+    async def record(args, cwd, env, timeout=600):
+        seen.append(args)
+        return ""
+
+    monkeypatch.setattr(github, "run_cmd", record)
+    assert (await github.merge(Credentials(github_token="t"), "acme/api", 9, ["squash"], head_sha="abc123")).ok
+    assert seen[-1][-2:] == ["--match-head-commit", "abc123"]
 
 
 async def test_how_far_the_running_plainboard_is_behind_its_upstream():

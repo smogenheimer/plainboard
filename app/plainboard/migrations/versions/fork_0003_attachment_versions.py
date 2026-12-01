@@ -8,6 +8,8 @@ names the earlier version it replaces; a chain of them is one slot, and the newe
 stay single versions.
 """
 from alembic import op
+
+from plainboard.migrations.constraints import drop_foreign_keys
 import sqlalchemy as sa
 
 revision = "fork_0003"
@@ -26,5 +28,5 @@ def upgrade() -> None:
 def downgrade() -> None:
     with op.batch_alter_table("attachments") as batch:
         batch.drop_index("ix_attachments_replaces_id")
-        batch.drop_constraint("fk_attachments_replaces_id", type_="foreignkey")
+        drop_foreign_keys(batch, "attachments", "replaces_id")
         batch.drop_column("replaces_id")

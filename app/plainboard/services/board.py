@@ -32,6 +32,7 @@ from ..models import (
     Landing,
     LandingStatus,
     Project,
+    ProjectRole,
     Repository,
     Run,
     RunStatus,
@@ -45,7 +46,9 @@ from ..models import (
 )
 from ..schemas import AssignmentOut, AttachmentOut, CommentOut, DecisionOut, PublicBoard, PublicTask, TaskCreate, TaskDetail, TaskOut, TaskUpdate
 from . import customer_texts, flow_log, ticket_state
+from . import epics as epic_service
 from . import mentions as mention_service
+from . import users as user_service
 from .errors import NotFound, ServiceError
 from .timing import duration, ticket_times
 from .util import truncate
@@ -70,7 +73,12 @@ async def create_tasks(session: AsyncSession, project_id: int, items: list[TaskC
     if project is None:
         raise NotFound("Project not found")
     tasks = []
+    done_in: dict[int, Task] = {}  # epic id → its last ticket created done
     for data in items:
+        if data.preferred_agent_id is not None:
+            await check_preferred(session, project_id, data.preferred_agent_id)
+        if data.epic_id is not None:
+            await epic_service.check_for(session, project_id, data.epic_id)
         project.task_counter += 1
         task = Task(
             project_id=project_id,
@@ -82,8 +90,12 @@ async def create_tasks(session: AsyncSession, project_id: int, items: list[TaskC
             status=data.status,
             priority=data.priority,
             labels=data.labels,
+            needs_visual_proof=data.needs_visual_proof,
+            test_steps=data.test_steps,
             position=await _next_position(session, project_id, data.status),
             created_by_agent_id=by_agent_id,
+            preferred_agent_id=data.preferred_agent_id,
+            epic_id=data.epic_id,
             customer_texts={},
         )
         if data.customer_texts:
@@ -91,7 +103,11 @@ async def create_tasks(session: AsyncSession, project_id: int, items: list[TaskC
         session.add(task)
         session.add(TaskTransition(project_id=project_id, task_number=task.number, from_status=None, status=task.status))
         await session.flush()  # the next ticket's position counts this one
+        if task.status == TaskStatus.DONE and task.epic_id:
+            done_in[task.epic_id] = task
         tasks.append(task)
+    for epic_id in sorted(done_in):  # once per epic, with the whole batch there: a later open ticket counts
+        await epic_service.ticket_done(session, done_in[epic_id])
     await session.commit()
     for task in tasks:
         await publish_task(session, task)
@@ -116,6 +132,16 @@ async def public_board(session: AsyncSession, project: Project, lang: str | None
     return PublicBoard(project=project.name, languages=languages, default_language=first, tasks=out)
 
 
+async def check_preferred(session: AsyncSession, project_id: int, agent_id: int) -> Agent:
+    """A ticket's preferred member (#30): a member of its project's team, not the manager (who hands the work out)."""
+    agent = await session.get(Agent, agent_id)
+    if agent is None or agent.project_id != project_id or agent.doc_site_id is not None:
+        raise ServiceError("The preferred member is not on this project's team")
+    if agent.is_manager:
+        raise ServiceError("The manager hands the work out: name a team member as preferred")
+    return agent
+
+
 async def update_task(session: AsyncSession, task: Task, data: TaskUpdate, agent_id: int | None = None) -> tuple[Task, str]:
     """Returns the task and its previous status. ``agent_id``: who asks, where the change sets a user action."""
     previous = await _apply_update(session, task, data.model_dump(exclude_unset=True), agent_id)
@@ -138,21 +164,27 @@ async def update_tasks(
     found = await _by_number(session, project_id, numbers)
     tasks = [found[n] for n in dict.fromkeys(numbers) if n in found]
     removed = {label.lower() for label in remove_labels or []}
+    done_in: dict[int, Task] = {}  # epic id → a ticket of it this change made done
     for task in tasks:
         fields = data.model_dump(exclude_unset=True)
         if add_labels or remove_labels:
             labels = [label for label in fields.get("labels", task.labels) if label.lower() not in removed]
             have = {label.lower() for label in labels}
             fields["labels"] = labels + [label for label in add_labels or [] if label.lower() not in have]
-        await _apply_update(session, task, fields, agent_id)
+        previous = await _apply_update(session, task, fields, agent_id, check_epic=False)
+        if task.status != previous and task.status == TaskStatus.DONE and task.epic_id:
+            done_in[task.epic_id] = task
         await session.flush()  # the next ticket moved into the same column goes below this one
+    # Epics locked after all tickets are written and in one order (epics.ticket_done): two batches can't wait on each other.
+    for epic_id in sorted(done_in):
+        await epic_service.ticket_done(session, done_in[epic_id])
     await session.commit()
     for task in tasks:
         await publish_task(session, task)
     return tasks, [n for n in dict.fromkeys(numbers) if n not in found]
 
 
-async def _apply_update(session: AsyncSession, task: Task, fields: dict, agent_id: int | None = None) -> str:
+async def _apply_update(session: AsyncSession, task: Task, fields: dict, agent_id: int | None = None, *, check_epic: bool = True) -> str:
     previous = task.status
     if "user_action" in fields:
         await set_action(session, task, fields.pop("user_action") or "", agent_id)
@@ -166,10 +198,28 @@ async def _apply_update(session: AsyncSession, task: Task, fields: dict, agent_i
     if given := fields.pop("customer_texts", None):
         project = await session.get(Project, task.project_id)
         customer_texts.apply(task, project, given)
+    # A custom column (#26) belongs to a status: a status change takes the ticket out of it, unless the same
+    # change puts it into a column of its new status.
+    if fields.get("preferred_agent_id") is not None:
+        await check_preferred(session, task.project_id, fields["preferred_agent_id"])
+    if fields.get("epic_id") is not None:
+        await epic_service.check_for(session, task.project_id, fields["epic_id"])
+    column_given = "column_id" in fields
+    column_id = fields.pop("column_id", None)
+    if column_id is not None:
+        from . import columns as column_service
+
+        await column_service.check_for(session, task.project_id, fields.get("status", task.status), column_id)
     for key, value in fields.items():
         setattr(task, key, value)
+    if column_given:
+        task.column_id = column_id
+    elif task.status != previous:
+        task.column_id = None
     if task.status != previous:
         session.add(TaskTransition(project_id=task.project_id, task_number=task.number, from_status=previous, status=task.status))
+        if task.status == TaskStatus.DONE and check_epic:
+            await epic_service.ticket_done(session, task)
     return previous
 
 
@@ -275,7 +325,7 @@ async def stale_reviews(session: AsyncSession) -> list[tuple[Project, Agent, lis
 
 async def finish_user_action(
     session: AsyncSession, task: Task, note: str = "", author_name: str | None = None, decision: Decision | None = None,
-    *, attachment_ids: list[int] | None = None, shown_only: bool = False,
+    *, attachment_ids: list[int] | None = None, shown_only: bool = False, user: User | None = None,
 ) -> Decision:
     """The user did what the ticket waited for: its open request of kind action (or ``decision``) is answered. Returns it."""
     decision = decision or await session.scalar(
@@ -298,7 +348,7 @@ async def finish_user_action(
         raise ServiceError("This ticket is not waiting for you")
     await session.refresh(decision)
     body = f"Done: {decision.question}" + (f"\n\n{note.strip()}" if note.strip() else "")
-    await add_comment(session, task, body, author_name=author_name)
+    await add_comment(session, task, body, author_name=author_name, by=user)
     return decision
 
 
@@ -413,6 +463,20 @@ async def capacity(
     )
 
 
+PREFERRED_LINES = 15
+
+
+async def preferred_waiting(session: AsyncSession, project_id: int) -> list[str]:
+    """Open tickets with a preferred member (#30) and no open work, for the manager's turn: "#12 Backend"."""
+    names = await agent_names(session, project_id)
+    busy = select(Assignment.task_id).where(Assignment.project_id == project_id, Assignment.status.in_(OPEN_ASSIGNMENT_STATUSES), Assignment.task_id.is_not(None))
+    q = select(Task).where(
+        Task.project_id == project_id, Task.preferred_agent_id.is_not(None), Task.archived_at.is_(None), Task.status != TaskStatus.DONE, Task.id.not_in(busy)
+    )
+    tasks = await session.scalars(q.order_by(Task.number).limit(PREFERRED_LINES))
+    return [f"#{t.number} {names.get(t.preferred_agent_id, '?')}" for t in tasks]
+
+
 IN_FLIGHT_LINES = 12
 LANDING_IN_FLIGHT = (LandingStatus.WAITING, LandingStatus.TRAIN, LandingStatus.BACK)
 LONG_JOB_SECONDS = 2 * 3600  # an assignment waiting this long for one job may be stuck: its agent takes no other work meanwhile
@@ -464,6 +528,8 @@ async def in_flight(session: AsyncSession, project_id: int, now: datetime | None
             state = "did not pass the checks, it is being repaired"
         elif landing.status == LandingStatus.TRAIN and train and train.status == TrainStatus.BLOCKED:
             state = f"passed its checks, waits for pull request #{train.number} to be merged by hand"
+        elif landing.status == LandingStatus.TRAIN and train and train.approval_waits:
+            state = f"passed its checks, waits for approval from {', '.join(train.approval_waits)} on pull request #{train.number} ({age(train.finished_at or now)})"
         elif landing.status == LandingStatus.TRAIN and train:
             state = f"being checked with {train.size - 1} other branch{'es' if train.size != 2 else ''} ({age(train.created_at)})" if train.size > 1 else f"being checked ({age(train.created_at)})"
         else:
@@ -474,6 +540,8 @@ async def in_flight(session: AsyncSession, project_id: int, now: datetime | None
             lands = f"held by you{why}: it does not land until release_branch"
         elif landing.hold == "message":
             lands = f"held{why}, {age(landing.held_at or now)}: it lands once {author} hands it over again or confirms it"
+        elif landing.hold == "review":
+            lands = f"{landing.hold_reason or 'waits for its area review'} (#29), {age(landing.held_at or now)}: it lands with their verdict (review_verdict) or when the owner lets it land anyway"
         elif landing.hold == "next":
             lands = "handed over again: it lands with the next train, not this one"
         else:
@@ -532,8 +600,11 @@ async def list_tasks(
     label: str | None = None,
     archived: bool = False,
     limit: int | None = None,
+    epic_id: int | None = None,
 ) -> list[Task]:
     q = select(Task).where(Task.project_id == project_id, Task.archived_at.is_not(None) if archived else Task.archived_at.is_(None))
+    if epic_id is not None:
+        q = q.where(Task.epic_id == epic_id)
     if status:
         q = q.where(Task.status == status)
     if priority:
@@ -551,7 +622,7 @@ async def list_tasks(
 
 
 LANDING_PHASE = {LandingStatus.WAITING: "waiting", LandingStatus.TRAIN: "checking", LandingStatus.BACK: "repairing"}
-LANDING_ORDER = ["waiting", "checking", "repairing", "held"]  # the one shown when a ticket has several branches: the furthest from done
+LANDING_ORDER = ["waiting", "checking", "approval", "review", "repairing", "held"]  # the one shown when a ticket has several branches: the furthest from done
 
 
 async def carried(session: AsyncSession, task_ids: list[int] | None = None, project_id: int | None = None) -> list[tuple[int, str, str]]:
@@ -657,15 +728,30 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
     landing: dict[int, str] = {}
     own = (await session.execute(select(Landing.task_id, Landing.status, Landing.hold).where(Landing.task_id.in_(ids), Landing.status.in_(LANDING_IN_FLIGHT)))).all()
     for task_id, status, hold in (*own, *await carried(session, ids)):  # a branch a repair branch carries shows that one's way
-        phase = "held" if hold in ("message", "manager") else LANDING_PHASE[status]
+        phase = "review" if hold == "review" else "held" if hold in ("message", "manager") else LANDING_PHASE[status]
         landing[task_id] = max(landing.get(task_id, "waiting"), phase, key=LANDING_ORDER.index)
+    if landing:  # passed its checks, waits for required approvers on GitHub (#28)
+        on_trains = select(Landing.task_id, Train.approval_waits).join(Train, Train.id == Landing.train_id)
+        waiting = on_trains.where(Landing.task_id.in_(list(landing)), Landing.status == LandingStatus.TRAIN, Train.status == TrainStatus.CHECKING)
+        carrier = aliased(Landing)  # a branch a repair branch carries waits with that one's train
+        by_carrier = (
+            select(Landing.task_id, Train.approval_waits)
+            .join(carrier, carrier.id == Landing.carried_by)
+            .join(Train, Train.id == carrier.train_id)
+            .where(Landing.task_id.in_(list(landing)), Landing.status == LandingStatus.CLOSED, carrier.status == LandingStatus.TRAIN, Train.status == TrainStatus.CHECKING)
+        )
+        for task_id, waits in (*(await session.execute(waiting)).all(), *(await session.execute(by_carrier)).all()):
+            if waits and landing.get(task_id) == "checking":
+                landing[task_id] = "approval"
     actions = await open_actions(session, ids)
     pauses = await _pauses(session, {t.project_id for t in tasks})
     times = await ticket_times(session, ids, OPEN_ASSIGNMENT_STATUSES)
+    done_at = await _done_times(session, [t for t in tasks if t.status == TaskStatus.DONE])
     out = []
     for task in tasks:
         item = TaskOut.model_validate(task)
         item.user_action = actions.get(task.id, "")
+        item.done_at = done_at.get((task.project_id, task.number))
         if (spent := times.get(task.id)) is not None:
             item.work_seconds, item.working_since, item.waiting_job = spent.seconds, spent.since, spent.job
         item.landing = landing.get(task.id) if task.id not in active and task.id not in manager_busy else None
@@ -679,6 +765,18 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
         item.waiting_on, item.waiting_reason = waiting_on(item, pauses.get(task.project_id))
         out.append(item)
     return out
+
+
+async def _done_times(session: AsyncSession, tasks: list[Task]) -> dict[tuple[int, int], datetime]:
+    """When each ticket on done last moved there, from its transitions."""
+    if not tasks:
+        return {}
+    q = (
+        select(TaskTransition.project_id, TaskTransition.task_number, func.max(TaskTransition.at))
+        .where(TaskTransition.project_id.in_({t.project_id for t in tasks}), TaskTransition.task_number.in_({t.number for t in tasks}), TaskTransition.status == TaskStatus.DONE)
+        .group_by(TaskTransition.project_id, TaskTransition.task_number)
+    )
+    return {(pid, number): at for pid, number, at in (await session.execute(q)).all()}
 
 
 WAITING_STATUSES = (TaskStatus.TODO, TaskStatus.IN_PROGRESS, TaskStatus.REVIEW)
@@ -713,6 +811,8 @@ def waiting_on(task: TaskOut, pause: str | None) -> tuple[str | None, str]:
         return "paused", pause
     if task.landing == "checking":
         return "check", ""
+    if task.landing == "approval":
+        return "landing", "approval"
     if task.landing:
         return "landing", task.landing
     return None, ""
@@ -763,7 +863,9 @@ async def add_comment(
     mention_text: str | None = None,
 ) -> Comment:
     """``by``: the person who wrote it; ``mention_text``: where to look for @mentions (default: the body)."""
-    comment = Comment(task_id=task.id, body=body, author_kind=author_kind, author_agent_id=agent_id, author_name=author_name)
+    comment = Comment(
+        task_id=task.id, body=body, author_kind=author_kind, author_agent_id=agent_id, author_name=author_name, author_user_id=by.id if by and author_kind == "user" else None
+    )
     session.add(comment)
     await session.commit()
     bus.publish(task.project_id, "comment.created", CommentOut.model_validate(comment))
@@ -773,6 +875,33 @@ async def add_comment(
         await mention_service.record(
             session, task.project_id, body if mention_text is None else mention_text, kind="comment", author=author, author_user_id=by.id if by else None, task_id=task.id
         )
+    return comment
+
+
+async def may_edit_comment(session: AsyncSession, user: User, task: Task, comment: Comment) -> bool:
+    """Who may edit a comment (#35): the person who wrote it, and an owner of the project (or an admin) any,
+    also those of agents and the system. One without a stored author (imported, its author deleted) only an owner:
+    a name names no one (migration fork_0020 gave the ones from before authors were stored theirs)."""
+    if await user_service.role_in(session, user, task.project_id) == ProjectRole.OWNER:
+        return True
+    return comment.author_kind == "user" and comment.author_user_id is not None and comment.author_user_id == user.id
+
+
+async def edit_comment(session: AsyncSession, task: Task, comment_id: int, body: str, *, by: User) -> Comment:
+    """Changes a comment's text and marks it edited. Sends no mention or push again: the edit is no new comment."""
+    comment = await session.get(Comment, comment_id)
+    if comment is None or comment.task_id != task.id:
+        raise NotFound("Comment not found")
+    if not await may_edit_comment(session, by, task, comment):
+        raise ServiceError("Only its author or an owner of the project can edit this comment.", 403)
+    if not body.strip():
+        raise ServiceError("A comment needs text.")
+    if body != comment.body:
+        comment.body = body
+        comment.edited_at = utcnow()
+        comment.edited_by = by.name
+        await session.commit()
+        bus.publish(task.project_id, "comment.updated", CommentOut.model_validate(comment))
     return comment
 
 
@@ -1061,7 +1190,15 @@ async def ticket_text(session: AsyncSession, task: Task, comment_limit: int = CO
     comments = await recent_comments(session, task.id, comment_limit)
     total = await count_comments(session, task.id)
     project = await session.get(Project, task.project_id)
-    brief = ticket_brief(task, await list_attachments(session, task.id), comments, names, path or runner_path, decisions, comment_total=total, project=project)
+    column = ""
+    if task.column_id:
+        from . import columns as column_service
+
+        column = (await column_service.names(session, task.project_id)).get(task.column_id, "")
+    brief = ticket_brief(
+        task, await list_attachments(session, task.id), comments, names, path or runner_path, decisions, comment_total=total, project=project, column=column,
+        epic=await epic_service.ticket_line(session, task),
+    )
     stands = ticket_state.lines(await ticket_state.get(session, task.id))
     work = await work_lines(session, task, names)
     return "\n\n".join(part for part in (brief, "\n".join(stands), "\n".join(work)) if part)

@@ -6,7 +6,7 @@ import re
 import pytest
 from conftest import agents_by_slug, idle, runs_of, wait_for
 from plainboard_protocol import CompletionResult
-from test_flow import chat, tool_results
+from test_flow import assignments, chat, delegate, make_member, tool_results
 from test_transfer import bring_in, export
 from test_users import new_user, sign_in
 
@@ -1071,3 +1071,56 @@ def test_an_idea_model_the_project_may_not_use_is_shown_and_never_swapped(client
     assert ideas_of(client, pid)["model_blocked"] is None
     wait_for(lambda: ideas_of(client, pid)["ideas"][0]["sort_state"] == "sorted")
     assert (asked["sort"][0].provider, asked["sort"][0].model) == ("codex", "gpt-6-luna")
+
+
+def test_a_member_suggests_ideas_from_its_work_marked_with_its_name_and_ticket(client, project):
+    pid = project["id"]
+    answer(client)
+    make_member(client, pid)
+    manager = agents_by_slug(client, pid)["manager"]
+    client.post(f"/api/projects/{pid}/tasks", json={"title": "Build it", "status": "in_progress"})
+    work = "\n".join(
+        "TOOL suggest_idea " + json.dumps({"title": title, "text": text})
+        for title, text in (("Cache the build", "Builds take long."), ("cache the BUILD", "Again."), ("Faster tests", "Run in parallel."), ("Third", "Too many."))
+    )
+    chat(client, manager["id"], delegate("dev", "Do it", work + "\nSAY Done", ticket_number=1))
+    wait_for(lambda: idle(client, pid) and assignments(client, pid)[0]["status"] == "done")
+    added, duplicate, second, capped = tool_results(client, agents_by_slug(client, pid)["dev"]["id"])[-4:]
+    assert added.startswith("Added as i") and "Nothing starts from it" in second
+    assert duplicate.startswith("Already in the ideas as i") and capped == "Not added: 2 ideas per assignment at most."
+    ideas = sorted(settled(client, pid)["ideas"], key=lambda i: i["id"])
+    assert [(i["title"], i["author"]) for i in ideas] == [("Cache the build", "Dev"), ("Faster tests", "Dev")]
+    assert ideas[0]["text"] == "Builds take long.\n\nSuggested by Dev during #1."
+    # Every member is told when to suggest one, and how to drive a UI with scripts instead of screenshots (#39).
+    prompt = next(s.system_prompt for s in reversed(client.app_ref.state.runner.specs) if s.system_prompt.startswith("You are Dev,"))
+    assert "suggest_idea puts it into the project's Ideas" in prompt and "the user hands ideas over" in prompt
+    assert "script in your scratch folder (ui-scripts/)" in prompt and "Read text,\n  not pixels" in prompt
+
+
+def test_a_persons_answer_is_worked_in_over_the_plain_budget_but_not_into_the_reserve(client, project):
+    """Sorting waits for room under the Plain Budget (#24); a person waits for the answer to their question, so only
+    the real limits (the supervisor's reserve) hold that."""
+    from test_limit_pause import record, two_subscriptions
+    from test_plain_budget import budget
+
+    pid = project["id"]
+    two_subscriptions(client)
+    question = {"action": "question", "question": "What should be exported?", "options": ["Invoices", "Customers"]}
+    answer(client, intent=[json.dumps(question), json.dumps(question)])
+    (first,) = typed(client, pid, "export")["ideas"]
+    (second,) = typed(client, pid, "import")["ideas"]
+    budget(client, "Claude", five_hour=0.5)
+    budget(client, "Second", five_hour=0.5)
+
+    record(client, Claude=0.6, Second=0.6)  # over the budget, below the reserve
+    resolved = {"action": "amend", "target": first["id"], "title": "Export invoices", "text": "Export invoices as PDF"}
+    asked = answer(client, intent=[json.dumps(resolved)])
+    resp = client.post(f"/api/projects/{pid}/ideas/{first['id']}/answer", json={"option_index": 0})
+    assert resp.status_code == 200, resp.text
+    assert len(asked["intent"]) == 1 and not resp.json()["error"] and resp.json()["ideas"][0]["text"] == "Export invoices as PDF"
+
+    record(client, Claude=0.97, Second=0.97)  # into the reserve: written as it is
+    asked = answer(client)
+    resp = client.post(f"/api/projects/{pid}/ideas/{second['id']}/answer", json={"option_index": 0})
+    assert resp.status_code == 200, resp.text
+    assert asked["intent"] == [] and "95 %" in resp.json()["error"]

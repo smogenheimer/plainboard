@@ -1,16 +1,18 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, CircleDashed, Hourglass, Lightbulb, Play, Send, Trash2, X } from "lucide-react";
+import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, CircleDashed, Hourglass, Lightbulb, Pencil, Play, Send, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { api, errorMessage } from "../../api/client";
-import { qk, useTask } from "../../api/queries";
+import { qk, useMe, useTask } from "../../api/queries";
 import type { Assignment, Attachment, Comment, Priority, TaskDetail, TaskStatus } from "../../api/types";
 import { AttachmentGrid } from "../../components/AttachmentGrid";
 import { Lightbox } from "../../components/Lightbox";
 import { isVideoFile } from "../../lib/media";
 import { Markdown } from "../../components/Markdown";
 import { useMentionPicker, useReadMentionsOf } from "../../components/Mentions";
-import { AgentSquare, AgentDot, Badge, Button, ErrorText, IconButton, Input, Modal, Segmented, Select, Spinner, Textarea } from "../../components/ui";
+import { AgentSquare, AgentDot, Badge, Button, ErrorText, IconButton, Input, Modal, Segmented, Select, Spinner, Textarea, Toggle } from "../../components/ui";
+import { CompareVersions } from "../../components/CompareVersions";
+import { PROOF_KINDS, proofPair } from "../../lib/proof";
 import { formatDateTime, timeAgo } from "../../lib/format";
 import { useDuration, useWorkSeconds } from "../../lib/time";
 import { useDraft } from "../../lib/drafts";
@@ -20,15 +22,18 @@ import { STATUSES } from "./Board";
 import { Decisions, isMedia, reviewAttachmentIds } from "./Decisions";
 import { FlowTicket } from "../flow/Integrations";
 import { Label } from "./TaskCard";
+import { PreferredMemberSelect } from "./PreferredMember";
+import { EpicSelect, useEpicsWith } from "./Epics";
 import { languageName } from "../projects/CustomerLanguages";
 
 const PRIORITIES: Priority[] = ["low", "medium", "high", "urgent"];
 
 export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => void }) {
   const { t } = useTranslation();
-  const { project, canWrite } = useShell();
+  const { project, canWrite, agentById } = useShell();
   const qc = useQueryClient();
   const task = useTask(taskId);
+  const epics = useEpicsWith(task.data?.epic_id);
   const [error, setError] = useState<unknown>(null);
   const [viewing, setViewing] = useState<number | null>(null);
 
@@ -38,6 +43,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
       await api.patch(`/tasks/${taskId}`, body);
       qc.invalidateQueries({ queryKey: qk.task(taskId) });
       qc.invalidateQueries({ queryKey: qk.tasks(project.id) });
+      qc.invalidateQueries({ queryKey: qk.epics(project.id) }); // their progress and tickets (#47)
     } catch (err) {
       setError(err);
     }
@@ -107,6 +113,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
       await api.post(`/tasks/${taskId}/to-idea`);
       qc.invalidateQueries({ queryKey: qk.tasks(project.id) });
       qc.invalidateQueries({ queryKey: qk.ideas(project.id) });
+      qc.invalidateQueries({ queryKey: qk.epics(project.id) });
       onClose();
     } catch (err) {
       setError(err);
@@ -117,6 +124,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
     if (!confirm(t("ticket.confirmDelete", { number: data.number }))) return;
     await api.del(`/tasks/${taskId}`);
     qc.invalidateQueries({ queryKey: qk.tasks(project.id) });
+    qc.invalidateQueries({ queryKey: qk.epics(project.id) });
     onClose();
   };
 
@@ -146,10 +154,22 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
       <div className="mb-6 empty:hidden">
         <Decisions decisions={data.decisions} attachments={data.attachments} onView={setViewing} />
       </div>
-      <div className="grid gap-6 md:grid-cols-[1fr_220px]" onPaste={canWrite ? onPaste : undefined}>
+      <div className="grid grid-cols-1 gap-6 md:grid-cols-[minmax(0,1fr)_220px]" onPaste={canWrite ? onPaste : undefined}>
         <div className="min-w-0 space-y-6">
           <FlowTicket taskId={taskId} />
           <DescriptionEditor draftKey={`description:${taskId}`} value={data.description} onSave={(description) => patch({ description })} canWrite={canWrite} />
+          {(canWrite || data.test_steps) && (
+            <DescriptionEditor
+              draftKey={`test-steps:${taskId}`}
+              value={data.test_steps ?? ""}
+              onSave={(test_steps) => patch({ test_steps })}
+              canWrite={canWrite}
+              title={t("ticket.testSteps")}
+              placeholder={t("ticket.testStepsPlaceholder")}
+              addLabel={t("ticket.testStepsAdd")}
+            />
+          )}
+          {data.needs_visual_proof && <VisualProof attachments={data.attachments} onView={setViewing} />}
           <CustomerTexts task={data} languages={project.customer_languages?.length ? project.customer_languages : ["en"]} onSave={patch} canWrite={canWrite} />
           <AttachmentGrid
             attachments={data.attachments}
@@ -170,7 +190,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
           <Assignments assignments={data.assignments} canWrite={canWrite} />
           <Comments key={taskId} taskId={taskId} comments={data.comments} total={data.comment_count} canWrite={canWrite} />
         </div>
-        <aside className="order-first space-y-4 md:order-none">
+        <aside className="order-first min-w-0 space-y-4 md:order-none">
           {canWrite && (
             <>
               <Button variant="primary" className="w-full" icon={<Play className="size-3.5" />} onClick={handToManager} disabled={data.manager_active}>
@@ -181,7 +201,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
           )}
           <SideField label={t("ticket.status")}>
             {canWrite ? (
-              <Select value={data.status} onChange={(e) => patch({ status: e.target.value as TaskStatus })}>
+              <Select value={data.status} onChange={(e) => patch({ status: e.target.value as TaskStatus })} aria-label={t("ticket.status")}>
                 {STATUSES.map((s) => (
                   <option key={s} value={s}>
                     {t(`taskStatus.${s}`)}
@@ -194,7 +214,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
           </SideField>
           <SideField label={t("ticket.priority")}>
             {canWrite ? (
-              <Select value={data.priority} onChange={(e) => patch({ priority: e.target.value as Priority })}>
+              <Select value={data.priority} onChange={(e) => patch({ priority: e.target.value as Priority })} aria-label={t("ticket.priority")}>
                 {PRIORITIES.map((p) => (
                   <option key={p} value={p}>
                     {t(`priority.${p}`)}
@@ -205,9 +225,31 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
               <div>{t(`priority.${data.priority}`)}</div>
             )}
           </SideField>
+          <SideField label={t("epics.epic")}>
+            {canWrite ? (
+              <EpicSelect value={data.epic_id} onChange={(id) => patch({ epic_id: id })} />
+            ) : (
+              <div className="break-words">{(data.epic_id && epics.find((e) => e.id === data.epic_id)?.title) || t("epics.none")}</div>
+            )}
+          </SideField>
+          <SideField label={t("ticket.preferred")}>
+            {canWrite ? (
+              <PreferredMemberSelect value={data.preferred_agent_id} onChange={(id) => patch({ preferred_agent_id: id })} />
+            ) : (
+              <div>{(data.preferred_agent_id && agentById(data.preferred_agent_id)?.name) || t("ticket.preferredNone")}</div>
+            )}
+            <p className="text-fg-3">{t("ticket.preferredHint")}</p>
+          </SideField>
           <SideField label={t("ticket.labels")}>
             <LabelsEditor value={data.labels} onSave={(labels) => patch({ labels })} canWrite={canWrite} />
           </SideField>
+          {canWrite ? (
+            <div title={t("ticket.visualProofHint")}>
+              <Toggle checked={!!data.needs_visual_proof} onChange={(on) => patch({ needs_visual_proof: on })} label={t("ticket.visualProof")} />
+            </div>
+          ) : (
+            data.needs_visual_proof && <div className="text-fg-2">{t("ticket.visualProof")}</div>
+          )}
           <div className="space-y-1 border-t border-line pt-3 text-fg-3">
             <div>{t("ticket.created", { when: timeAgo(data.created_at) })}</div>
             <div>{t("ticket.updated", { when: timeAgo(data.updated_at) })}</div>
@@ -374,11 +416,28 @@ function CustomerFields({ language, title, description, onSave, canWrite }: { la
   );
 }
 
-function DescriptionEditor({ draftKey, value, onSave, canWrite }: { draftKey: string; value: string; onSave: (v: string) => void; canWrite: boolean }) {
+/** The description, and with ``addLabel`` the test steps (#32): those stay closed while empty, behind that button. */
+function DescriptionEditor({
+  draftKey,
+  value,
+  onSave,
+  canWrite,
+  title,
+  placeholder,
+  addLabel,
+}: {
+  draftKey: string;
+  value: string;
+  onSave: (v: string) => void;
+  canWrite: boolean;
+  title?: string;
+  placeholder?: string;
+  addLabel?: string;
+}) {
   const { t } = useTranslation();
   const [draft, setDraft] = useDraft(canWrite ? draftKey : null, value);
   // A draft left from before opens the editor again.
-  const [editing, setEditing] = useState(!value || draft !== value);
+  const [editing, setEditing] = useState((!value && !addLabel) || draft !== value);
   useEffect(() => {
     if (!editing) setDraft(value);
   }, [value, editing, setDraft]);
@@ -390,16 +449,23 @@ function DescriptionEditor({ draftKey, value, onSave, canWrite }: { draftKey: st
           !editing &&
           canWrite && (
             <Button size="sm" variant="ghost" onClick={() => setEditing(true)}>
-              {t("common.edit")}
+              {!value && addLabel ? addLabel : t("common.edit")}
             </Button>
           )
         }
       >
-        {t("ticket.description")}
+        {title ?? t("ticket.description")}
       </SectionTitle>
       {editing && canWrite ? (
         <div className="space-y-2">
-          <Textarea autoFocus={!!value} rows={8} value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={t("ticket.descriptionPlaceholder")} className="font-mono" />
+          <Textarea
+            autoFocus={!!value || !!addLabel}
+            rows={addLabel ? 5 : 8}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            placeholder={placeholder ?? t("ticket.descriptionPlaceholder")}
+            className="font-mono"
+          />
           <div className="flex gap-2">
             <Button
               size="sm"
@@ -415,7 +481,7 @@ function DescriptionEditor({ draftKey, value, onSave, canWrite }: { draftKey: st
               size="sm"
               onClick={() => {
                 setDraft(value);
-                setEditing(!value);
+                setEditing(!value && !addLabel);
               }}
             >
               {t("common.cancel")}
@@ -426,6 +492,59 @@ function DescriptionEditor({ draftKey, value, onSave, canWrite }: { draftKey: st
         <div onDoubleClick={canWrite ? () => setEditing(true) : undefined} className="rounded-sm">
           <Markdown>{value}</Markdown>
         </div>
+      )}
+    </section>
+  );
+}
+
+/** A ticket's before and after picture side by side (#34); Compare opens them in the version compare view (#21). */
+function VisualProof({ attachments, onView }: { attachments: Attachment[]; onView: (id: number) => void }) {
+  const { t } = useTranslation();
+  const pair = proofPair(attachments);
+  const [comparing, setComparing] = useState(false);
+  const names = { before: t("ticket.proofBefore"), after: t("ticket.proofAfter") };
+  return (
+    <section data-part="visual-proof">
+      <SectionTitle
+        right={
+          pair.before &&
+          pair.after && (
+            <Button size="sm" variant="ghost" onClick={() => setComparing(true)}>
+              {t("ticket.proofCompare")}
+            </Button>
+          )
+        }
+      >
+        {t("ticket.proofSection")}
+      </SectionTitle>
+      <div className="grid gap-3 sm:grid-cols-2">
+        {PROOF_KINDS.map((kind) => {
+          const a = pair[kind];
+          return (
+            <figure key={kind} className="space-y-1">
+              {a ? (
+                <button type="button" onClick={() => onView(a.id)} className="block w-full">
+                  <img src={`/api/attachments/${a.id}`} alt={a.filename} className="max-h-64 w-full rounded-sm object-contain ring-1 ring-line" />
+                </button>
+              ) : (
+                <div className="flex h-32 items-center justify-center rounded-sm bg-sunk px-3 text-center text-fg-3">{t("ticket.proofMissing", { kind })}</div>
+              )}
+              <figcaption className="text-fg-3">
+                {names[kind]}
+                {a && ` - ${a.filename}`}
+              </figcaption>
+            </figure>
+          );
+        })}
+      </div>
+      {comparing && pair.before && pair.after && (
+        <CompareVersions
+          older={pair.before}
+          newer={pair.after}
+          initialMode="side"
+          names={{ title: t("ticket.proofTitle"), older: names.before, newer: names.after }}
+          onClose={() => setComparing(false)}
+        />
       )}
     </section>
   );
@@ -560,11 +679,108 @@ function mergeComments(a: Comment[], b: Comment[]) {
   return [...byId.values()].sort((x, y) => x.id - y.id);
 }
 
+// Editing a comment in place: Save, Cancel or Escape (which leaves the ticket open).
+function CommentEditor({
+  taskId,
+  comment,
+  onSaving,
+  onSaved,
+  onCancel,
+}: {
+  taskId: number;
+  comment: Comment;
+  onSaving: (saving: boolean) => void;
+  onSaved: (c: Comment, close: boolean) => void;
+  onCancel: () => void;
+}) {
+  const { t } = useTranslation();
+  const [text, setText] = useState(comment.body);
+  const [saving, setSaving] = useState(false);
+  const busy = useRef(false); // set at once: a second Ctrl+Enter before the next render sends nothing
+  const [error, setError] = useState<string | null>(null);
+  const field = useRef<HTMLTextAreaElement>(null);
+  // False once this editor is closed: a save that answers later must not close an editor opened since.
+  const open = useRef(true);
+  useEffect(() => {
+    open.current = true;
+    return () => {
+      open.current = false;
+    };
+  }, []);
+
+  // The modal closes on Escape at the window: catch it before, while the editor is open.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || !field.current?.contains(document.activeElement)) return;
+      e.stopImmediatePropagation();
+      onCancel();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [onCancel]);
+
+  const save = async () => {
+    if (busy.current || !text.trim()) return;
+    if (text === comment.body) return onCancel();
+    busy.current = true;
+    setSaving(true);
+    onSaving(true);
+    setError(null);
+    try {
+      const saved = await api.patch<Comment>(`/tasks/${taskId}/comments/${comment.id}`, { body: text });
+      onSaved(saved, open.current);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      busy.current = false;
+      setSaving(false);
+      onSaving(false);
+    }
+  };
+
+  return (
+    <div className="mt-1 space-y-1.5">
+      <Textarea
+        ref={field}
+        autoFocus
+        rows={3}
+        aria-label={t("ticket.editComment")}
+        readOnly={saving}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void save();
+        }}
+      />
+      <div className="flex items-center gap-2">
+        <Button size="sm" variant="primary" loading={saving} disabled={!text.trim()} onClick={save}>
+          {t("ticket.saveComment")}
+        </Button>
+        <Button size="sm" variant="ghost" onClick={onCancel}>
+          {t("ticket.cancelEdit")}
+        </Button>
+        {error && <span className="text-you-fg">{error}</span>}
+      </div>
+    </div>
+  );
+}
+
 // The ticket only carries the newest comments; older ones are paged in on demand.
 function Comments({ taskId, comments, total, canWrite }: { taskId: number; comments: Comment[]; total: number; canWrite: boolean }) {
   const { t } = useTranslation();
-  const { agentById, project } = useShell();
+  const { agentById, project, isOwner } = useShell();
+  const me = useMe();
   const qc = useQueryClient();
+  const [editing, setEditing] = useState<number | null>(null);
+  // Comments with a save under way: no second editor opens on one, or an older save could land after a newer one.
+  const [savingIds, setSavingIds] = useState<ReadonlySet<number>>(new Set());
+  const markSaving = (id: number, on: boolean) =>
+    setSavingIds((prev) => {
+      const next = new Set(prev);
+      if (on) next.add(id);
+      else next.delete(id);
+      return next;
+    });
   const [body, setBody, clearBody] = useDraft(`comment:${taskId}`);
   const field = useRef<HTMLTextAreaElement>(null);
   const picker = useMentionPicker(project.id, body, setBody, field);
@@ -602,6 +818,19 @@ function Comments({ taskId, comments, total, canWrite }: { taskId: number; comme
     }
   };
 
+  // As board.may_edit_comment: its author, or an owner of the project (admins are owners of all).
+  // One without a stored author only an owner: a name names no one.
+  const mayEdit = (c: Comment) =>
+    canWrite && (isOwner || (c.author_kind === "user" && !!me && c.author_user_id != null && c.author_user_id === me.id));
+
+  const saved = (c: Comment, close: boolean) => {
+    setSeen((prev) => mergeComments(prev, [c]));
+    // The ticket's newest comments win over seen ones in shown: they carry the saved text too until the refetch.
+    qc.setQueryData<TaskDetail>(qk.task(taskId), (old) => (old ? { ...old, comments: old.comments.map((o) => (o.id === c.id ? c : o)) } : old));
+    if (close) setEditing(null); // not when its editor was closed meanwhile: one opened since stays open
+    qc.invalidateQueries({ queryKey: qk.task(taskId) });
+  };
+
   return (
     <section>
       <SectionTitle>{t("ticket.comments")}</SectionTitle>
@@ -613,9 +842,16 @@ function Comments({ taskId, comments, total, canWrite }: { taskId: number; comme
         )}
         {shown.map((c) => {
           const agent = agentById(c.author_agent_id);
-          const author = c.author_kind === "agent" ? (agent?.name ?? t("ticket.agent")) : c.author_kind === "system" ? t("ticket.system") : t("ticket.you");
+          const author =
+            c.author_kind === "agent"
+              ? (agent?.name ?? t("ticket.agent"))
+              : c.author_kind === "system"
+                ? t("ticket.system")
+                : c.author_name && c.author_name !== me?.name
+                  ? c.author_name
+                  : t("ticket.you");
           return (
-            <div key={c.id} className="flex gap-2.5">
+            <div key={c.id} className="group flex gap-2.5">
               {agent ? (
                 <AgentSquare agent={agent} className="mt-px" />
               ) : (
@@ -624,10 +860,30 @@ function Comments({ taskId, comments, total, canWrite }: { taskId: number; comme
                 </span>
               )}
               <div className="min-w-0 flex-1">
-                <div className="text-fg-3">
-                  <span className="font-medium text-fg">{author}</span> · {timeAgo(c.created_at)}
+                <div className="flex items-center gap-1 text-fg-3">
+                  <span>
+                    <span className="font-medium text-fg">{author}</span> · {timeAgo(c.created_at)}
+                    {c.edited_at && (
+                      <span title={t("ticket.editedBy", { name: c.edited_by ?? "", when: formatDateTime(c.edited_at) })}> · {t("ticket.edited")}</span>
+                    )}
+                  </span>
+                  {mayEdit(c) && editing !== c.id && !savingIds.has(c.id) && (
+                    <IconButton label={t("ticket.editComment")} onClick={() => setEditing(c.id)} className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100">
+                      <Pencil className="size-3.5" />
+                    </IconButton>
+                  )}
                 </div>
-                <Markdown>{c.body}</Markdown>
+                {editing === c.id ? (
+                  <CommentEditor
+                    taskId={taskId}
+                    comment={c}
+                    onSaving={(on) => markSaving(c.id, on)}
+                    onSaved={saved}
+                    onCancel={() => setEditing(null)}
+                  />
+                ) : (
+                  <Markdown>{c.body}</Markdown>
+                )}
               </div>
             </div>
           );

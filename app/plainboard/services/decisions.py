@@ -8,9 +8,10 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..events import bus
-from ..models import Attachment, Decision, DecisionKind, DecisionStatus, Task, utcnow
+from ..models import Attachment, Decision, DecisionKind, DecisionStatus, Task, User, utcnow
 from ..schemas import DecisionOption, DecisionOut
 from . import board as board_service
+from . import columns as column_service
 from . import mentions as mention_service
 from .errors import NotFound, ServiceError
 
@@ -52,6 +53,7 @@ async def create(
     announced_id: int | None = None,
     train_id: int | None = None,
     defer_publish: bool = False,
+    column_changes: list[dict] | None = None,
 ) -> Decision:
     """``evidence``: a decision or review must show what it is about (#20): an attachment or a link, else
     ``no_evidence_reason`` says why there is none (shown to the user). An action asks the user for it instead.
@@ -96,7 +98,7 @@ async def create(
             setattr(decision, key, value)
         decision.created_at = utcnow()
     else:
-        decision = Decision(project_id=task.project_id, task_id=task.id, requested_by_agent_id=agent_id, train_id=train_id, **values)
+        decision = Decision(project_id=task.project_id, task_id=task.id, requested_by_agent_id=agent_id, train_id=train_id, column_changes=column_changes, **values)
         session.add(decision)
     if not defer_publish:
         await session.commit()
@@ -123,9 +125,10 @@ def answer_summary(decision: Decision) -> str:
 
 async def answer(
     session: AsyncSession, decision: Decision, *, option_index: int | None = None, text: str = "", by: str = "user", agent_id: int | None = None,
-    author_name: str | None = None, attachment_ids: list[int] | None = None, shown_only: bool = False,
+    author_name: str | None = None, attachment_ids: list[int] | None = None, shown_only: bool = False, user: User | None = None,
 ) -> Decision:  # fmt: skip
-    """``author_name``: the person who answered, where several work in the project (``users.author``)."""
+    """``author_name``: the person who answered, where several work in the project (``users.author``); ``user``:
+    that person, so the answer's comment is theirs to edit (#35) and no one else's of the same name."""
     text = text.strip()
     if decision.status != DecisionStatus.OPEN:
         raise ServiceError("This decision is already closed", 409)
@@ -158,7 +161,7 @@ async def answer(
     for one in together:
         task = await board_service.get_task(session, one.task_id)
         # The comment keeps the outcome in the ticket history that agents read.
-        await board_service.add_comment(session, task, f"**Decision:** {one.question}\n\n{answer_summary(one)}", author_kind=by, agent_id=agent_id, author_name=author_name, mention_text=answer_summary(one))
+        await board_service.add_comment(session, task, f"**Decision:** {one.question}\n\n{answer_summary(one)}", author_kind=by, agent_id=agent_id, author_name=author_name, by=user, mention_text=answer_summary(one))
         await _publish(session, one, task)
     return decision
 
@@ -185,16 +188,24 @@ async def viewed_evidence(
 
 async def respond(
     session: AsyncSession, runs, decision: Decision, *, option_index: int | None = None, text: str = "", author: str | None = None,
-    attachment_ids: list[int] | None = None, shown_only: bool = False,
+    attachment_ids: list[int] | None = None, shown_only: bool = False, user: User | None = None,
 ) -> Decision:
     """Record the user's answer (or completed action) in the web UI or Telegram and notify the agent."""
     if decision.kind == DecisionKind.ACTION:
         task = await board_service.get_task(session, decision.task_id)
-        await board_service.finish_user_action(session, task, text, author, decision=decision, attachment_ids=attachment_ids, shown_only=shown_only)
+        await board_service.finish_user_action(session, task, text, author, decision=decision, attachment_ids=attachment_ids, shown_only=shown_only, user=user)
         await board_service.publish_task(session, task)
         await runs.user_action_done(session, task, decision.question, text, author)
         return decision
-    await answer(session, decision, option_index=option_index, text=text, author_name=author, attachment_ids=attachment_ids, shown_only=shown_only)
+    # The manager's proposal of board columns (#26): only the user's "Apply" changes them, in the same commit as the answer.
+    moved = None
+    if decision.column_changes and option_index == column_service.APPLY:
+        moved = await column_service.apply_changes(session, decision.project_id, decision.column_changes)
+    await answer(session, decision, option_index=option_index, text=text, author_name=author, attachment_ids=attachment_ids, shown_only=shown_only, user=user)
+    if moved is not None:
+        await column_service.publish(session, decision.project_id)
+        for task_id in moved:
+            await board_service.publish_task_id(session, task_id)
     await runs.decision_answered(session, decision, author)
     return decision
 

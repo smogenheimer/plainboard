@@ -682,7 +682,7 @@ priority, customer texts, archive), `start_ticket`, `add_comment`, `user_action_
 manager, then its answer, waiting up to 50 seconds per call), `read_chat`, `list_assignments`,
 `list_runs`, `in_flight` (work, branches on their way, trains), `list_notes`, `get_note`,
 `create_note`, `update_note`, `list_schedules`, `search_history` (where semantic search is on),
-`mentions`, `get_attachment`, `upload_attachment`, `usage_limits`.
+`mentions`, `get_attachment` (small text inline, else a short-lived curl download command), `upload_url` (a one-time `curl -T` upload address, the same size limit as every upload, `PLAINBOARD_MAX_UPLOAD_MB`), `upload_attachment` (text or base64 inline, at most 2 MB: one `/mcp` request holds 4 MB; bigger files through `upload_url`), `usage_limits`.
 
 The token also works for the REST API (`Authorization: Bearer pbp_...`), except for making tokens and
 changing your account. The MCP server never accepts the browser login, so no other website can use

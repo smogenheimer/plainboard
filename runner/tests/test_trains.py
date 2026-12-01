@@ -110,6 +110,17 @@ async def test_a_branch_built_on_another_rides_along_and_landed_or_unchanged_one
     assert result.landed == ["feat-b"] and result.unchanged == ["feat-a"] and not result.merged  # nothing to check
 
 
+async def test_a_branch_lands_only_with_the_commit_its_review_approved(remote, tmp_path):
+    approved = heads(remote)["feat-a"]
+    work = tmp_path / "work"
+    git(work, "checkout", "-q", "feat-a")
+    commit(work, "a.txt", "pushed after the review\n", "unreviewed")
+    git(work, "push", "-q", "origin", "feat-a")
+    result = await trains.assemble(spec(remote, ["feat-a", "feat-b"], reviewed={"feat-a": approved, "feat-b": heads(remote)["feat-b"]}))
+    assert result.moved == {"feat-a": heads(remote)["feat-a"]} and set(result.merged) == {"feat-b"}
+    assert (trains.folder("p1-r1") / "a.txt").read_text() == "one\n"  # nothing of feat-a is on the train
+
+
 async def test_a_checked_train_is_pushed_to_the_base_branch_and_its_branches_are_removed(remote):
     result = await trains.assemble(spec(remote, ["feat-a", "feat-b"]))
     state = await trains.start_check(TrainCheckSpec(credentials=Credentials(), key="p1-r1", id="ab12", command="test -f b.txt && grep -q 'from a' a.txt && echo checked"))
@@ -156,7 +167,8 @@ class FakeGh:
             return "[false,true,true]"
         if args[:3] == ["gh", "pr", "view"]:
             return '{"state": "MERGED"}'
-        method = args[-2]
+        method = next(a for a in args if a in ("--merge", "--rebase", "--squash"))
+        assert args[args.index("--match-head-commit") + 1]  # only the train's checked commit is merged
         self.calls.append(method)
         if method == "--rebase":
             raise WorkspaceError("gh pr failed: GraphQL: This branch can't be rebased (mergePullRequest)")

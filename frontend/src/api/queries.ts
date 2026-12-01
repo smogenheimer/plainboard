@@ -33,6 +33,8 @@ import type {
   IdeasData,
   IdeaVersion,
   Stats,
+  BoardColumn,
+  Epic,
   Task,
   TaskDetail,
   TodoPage,
@@ -56,6 +58,8 @@ export const qk = {
   projects: ["projects"] as const,
   agents: (pid: number) => ["agents", pid] as const,
   tasks: (pid: number) => ["tasks", pid] as const,
+  columns: (pid: number) => ["columns", pid] as const,
+  epics: (pid: number) => ["epics", pid] as const,
   task: (id: number) => ["task", id] as const,
   todos: (agentId: number, state: TodoState) => ["todos", agentId, state] as const,
   ownNotes: (agentId: number) => ["ownNotes", agentId] as const,
@@ -134,6 +138,12 @@ export const usePause = () =>
  * server needs a moment to answer after its job started, and no event says when it does. */
 export const usePreviews = (pid: number, enabled: boolean) =>
   useQuery({ queryKey: qk.previews(pid), queryFn: () => api.get<Preview[]>(`/projects/${pid}/previews`), enabled, refetchInterval: 10_000 });
+export const useColumns = (pid: number) =>
+  useQuery({ queryKey: qk.columns(pid), queryFn: () => api.get<BoardColumn[]>(`/projects/${pid}/columns`) });
+export const useEpics = (pid: number) => useQuery({ queryKey: qk.epics(pid), queryFn: () => api.get<Epic[]>(`/projects/${pid}/epics`) });
+// Shares the epics key, so every epic event refreshes it too.
+export const useArchivedEpics = (pid: number, enabled = true) =>
+  useQuery({ queryKey: [...qk.epics(pid), "archived"], queryFn: () => api.get<Epic[]>(`/projects/${pid}/epics?archived=true`), enabled });
 export const useTasks = (pid: number) =>
   useQuery({ queryKey: qk.tasks(pid), queryFn: () => api.get<Task[]>(`/projects/${pid}/tasks`) });
 // Shares the tasks key, so every ticket event refreshes it too.
@@ -260,5 +270,9 @@ export const usePromote = (pid: number) =>
     ({ repoId, tag, sha }: { repoId: number; tag: string; sha: string }) => api.post<Promotion>(`/repositories/${repoId}/promotion`, { tag, sha }),
     () => [qk.flow(pid)],
   );
+/** A train that waits for its required approvers on GitHub (#28) lands without them. */
+export const useLandAnyway = (pid: number) => useApiMutation((trainId: number) => api.post<void>(`/trains/${trainId}/land-anyway`, {}), () => [qk.flow(pid)]);
+/** A risky branch that waits for its area review (#29) lands without it. */
+export const useLandWithoutReview = (pid: number) => useApiMutation((landingId: number) => api.post<void>(`/landings/${landingId}/land-anyway`, {}), () => [qk.flow(pid)]);
 /** The way a ticket's branches take to the base branch. */
 export const useTaskFlow = (taskId: number) => useQuery({ queryKey: ["taskflow", taskId], queryFn: () => api.get<FlowTicketBranch[]>(`/tasks/${taskId}/flow`) });

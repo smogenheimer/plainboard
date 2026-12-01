@@ -1,12 +1,20 @@
 import pytest
 
-from plainboard_runner import errors
+from plainboard_runner import errors, signins
 
 
 @pytest.fixture(autouse=True)
 def _error_log(tmp_path_factory, monkeypatch):
     """The tests' errors never go into the real ~/.plainboard/runner-errors.log (PLAINBOARD_RUNNER_ERRORS)."""
     monkeypatch.setattr(errors, "ERROR_LOG", tmp_path_factory.getbasetemp() / "runner-errors.log")
+
+
+@pytest.fixture(autouse=True)
+def _own_signins(tmp_path_factory, monkeypatch):
+    """The tests never touch the real sign-in folder under the temp folder (signins.ROOT): the runner's start
+    removes it, and on a machine where a runner is working that signs every running agent out
+    ("Not logged in · Please run /login")."""
+    monkeypatch.setattr(signins, "ROOT", tmp_path_factory.getbasetemp() / "plainboard-signins")
 
 
 @pytest.fixture(autouse=True)

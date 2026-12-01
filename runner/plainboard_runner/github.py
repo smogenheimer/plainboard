@@ -10,11 +10,11 @@ from datetime import datetime
 from typing import Any
 
 import httpx
-from plainboard_protocol import CheckResult, Credentials, JobTiming, PullRequestCheck, PullRequestState, UpstreamState
+from plainboard_protocol import CheckResult, Credentials, JobTiming, PullRequestCheck, PullRequestComment, PullRequestReview, PullRequestState, UpstreamState
 
 from .workspace import WorkspaceError, git_env, run_cmd
 
-BASIC_FIELDS = "state,mergeable,headRefOid,headRefName,url,title"
+BASIC_FIELDS = "state,mergeable,headRefOid,headRefName,url,title,isDraft"
 FIELDS = BASIC_FIELDS + ",statusCheckRollup"
 PASSED = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 MERGE_METHODS = ("merge", "rebase", "squash")  # tried in this order: a repository may allow only some
@@ -55,11 +55,16 @@ def parse_state(data: dict[str, Any]) -> PullRequestState:
         branch=data.get("headRefName") or "",
         url=data.get("url") or "",
         title=data.get("title") or "",
+        draft=bool(data.get("isDraft")),
         checks=list(checks.values()),
+        reviews=[
+            PullRequestReview(login=(r.get("author") or {}).get("login") or "", state=(r.get("state") or "").upper(), commit=(r.get("commit") or {}).get("oid") or "", body=r.get("body") or "")
+            for r in data.get("reviews") or []
+        ],
     )
 
 
-async def pull_request(credentials: Credentials, repo: str, number: int) -> PullRequestState:
+async def pull_request(credentials: Credentials, repo: str, number: int, reviews: bool = False) -> PullRequestState:
     """State and checks of a pull request. Not every token may read the checks' roll-up (seen with a
     fine-grained token, #50), and then the whole query fails: a green pull request was never merged, and
     not even a merge by hand was noticed. So it is read again without the roll-up, and the checks of
@@ -68,10 +73,11 @@ async def pull_request(credentials: Credentials, repo: str, number: int) -> Pull
     rather than green. A pull request that is merged or closed needs no checks at all."""
     env = git_env(credentials)
     view = ["gh", "pr", "view", str(number), "--repo", repo, "--json"]
+    review_fields = ",reviews" if reviews else ""  # reviews only where a repository waits for approvers (#28)
     try:
-        return parse_state(json.loads(await run_cmd([*view, FIELDS], cwd=None, env=env, timeout=60)))
+        return parse_state(json.loads(await run_cmd([*view, FIELDS + review_fields], cwd=None, env=env, timeout=60)))
     except WorkspaceError:
-        state = parse_state(json.loads(await run_cmd([*view, BASIC_FIELDS], cwd=None, env=env, timeout=60)))
+        state = parse_state(json.loads(await run_cmd([*view, BASIC_FIELDS + review_fields], cwd=None, env=env, timeout=60)))
     if state.state != "open" or not state.head_sha:
         return state
     checks = await commit_checks(credentials, repo, state.head_sha, statuses_required=True)
@@ -80,13 +86,27 @@ async def pull_request(credentials: Credentials, repo: str, number: int) -> Pull
     return state
 
 
-async def open_pull_request(credentials: Credentials, repo: str, base: str, head: str, title: str, body: str) -> tuple[int, str]:
-    """The open pull request of a branch, created if there is none: its number and URL."""
+async def review_comments(credentials: Credentials, repo: str, number: int) -> list[PullRequestComment]:
+    """The inline review comments of a pull request, oldest first."""
+    jq = ".[] | {login: .user.login, path: .path, line: (.line // .original_line), commit: .commit_id, body: .body} | tojson"
+    out = await run_cmd(["gh", "api", "--paginate", f"repos/{repo}/pulls/{number}/comments?per_page=100", "--jq", jq], cwd=None, env=git_env(credentials), timeout=90)
+    return [PullRequestComment.model_validate_json(line) for line in out.splitlines() if line.strip()]
+
+
+async def open_pull_request(credentials: Credentials, repo: str, base: str, head: str, title: str, body: str, draft: bool = False) -> tuple[int, str]:
+    """The open pull request of a branch, created if there is none: its number and URL. ``draft``: as a draft where
+    the repository has drafts (not every plan of a private repository does), else as a normal one."""
     env = git_env(credentials)
     found = json.loads(await run_cmd(["gh", "pr", "list", "--repo", repo, "--head", head, "--state", "open", "--json", "number,url"], cwd=None, env=env, timeout=60) or "[]")
     if found:
         return found[0]["number"], found[0]["url"]
-    out = await run_cmd(["gh", "pr", "create", "--repo", repo, "--base", base, "--head", head, "--title", title, "--body", body], cwd=None, env=env, timeout=120)
+    create = ["gh", "pr", "create", "--repo", repo, "--base", base, "--head", head, "--title", title, "--body", body]
+    try:
+        out = await run_cmd([*create, "--draft"] if draft else create, cwd=None, env=env, timeout=120)
+    except WorkspaceError as exc:
+        if not draft or "draft pull requests are not supported" not in str(exc).lower():
+            raise
+        out = await run_cmd(create, cwd=None, env=env, timeout=120)
     created = PULL_URL.search(out)
     if not created:
         raise WorkspaceError(f"Could not open the pull request: {out[-300:]}")
@@ -112,9 +132,10 @@ async def allowed_methods(credentials: Credentials, repo: str) -> tuple[str, ...
     return _allowed[repo]
 
 
-async def merge(credentials: Credentials, repo: str, number: int, methods: tuple[str, ...] | list[str] = MERGE_METHODS) -> CheckResult:
+async def merge(credentials: Credentials, repo: str, number: int, methods: tuple[str, ...] | list[str] = MERGE_METHODS, head_sha: str = "") -> CheckResult:
     """Merge a pull request with the first of ``methods`` the repository allows. A rebase GitHub cannot
-    replay (a branch with a merge commit that resolved a conflict: "can't be rebased") goes on to the next."""
+    replay (a branch with a merge commit that resolved a conflict: "can't be rebased") goes on to the next.
+    ``head_sha``: only if the pull request's head is still this commit (the one checked and approved)."""
     env = git_env(credentials)
     order = list(methods or MERGE_METHODS)
     allowed = await allowed_methods(credentials, repo)
@@ -123,7 +144,8 @@ async def merge(credentials: Credentials, repo: str, number: int, methods: tuple
     error = ""
     for method in order:
         try:
-            await run_cmd(["gh", "pr", "merge", str(number), "--repo", repo, f"--{method}", "--delete-branch"], cwd=None, env=env, timeout=120)
+            match = ["--match-head-commit", head_sha] if head_sha else []
+            await run_cmd(["gh", "pr", "merge", str(number), "--repo", repo, f"--{method}", "--delete-branch", *match], cwd=None, env=env, timeout=120)
             return CheckResult(ok=True, detail=method)
         except WorkspaceError as exc:
             error = str(exc)
@@ -303,6 +325,15 @@ async def _ask(client: httpx.AsyncClient, credentials: Credentials, url: str, pa
     if resp.status_code == 404:
         return None
     raise WorkspaceError(f"GitHub answered {resp.status_code} for {repository}")
+
+
+async def ready(credentials: Credentials, repo: str, number: int) -> bool:
+    """Mark a draft pull request ready for review: a train's, right before PlainBoard pushes its checked commit."""
+    try:
+        await run_cmd(["gh", "pr", "ready", str(number), "--repo", repo], cwd=None, env=git_env(credentials), timeout=60)
+        return True
+    except WorkspaceError:
+        return False
 
 
 async def close(credentials: Credentials, repo: str, number: int) -> bool:

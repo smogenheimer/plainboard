@@ -6,6 +6,8 @@ Revises: 0084
 import sqlalchemy as sa
 from alembic import op
 
+from plainboard.migrations.constraints import drop_foreign_keys
+
 revision = "0085"
 down_revision = "0084"
 branch_labels = None
@@ -22,5 +24,5 @@ def upgrade() -> None:
 def downgrade() -> None:
     with op.batch_alter_table("attachments") as batch:
         batch.drop_index("ix_attachments_idea_id")
-        batch.drop_constraint("fk_attachments_idea_id_ideas", type_="foreignkey")
+        drop_foreign_keys(batch, "attachments", "idea_id")
         batch.drop_column("idea_id")

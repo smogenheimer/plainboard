@@ -218,7 +218,14 @@ function handle(qc: QueryClient, pid: number, event: ServerEvent) {
     case "decision":
       invalidateSoon(qc, qk.tasks(pid));
       invalidateSoon(qc, ["task"]);
+      if (entity === "task") invalidateSoon(qc, qk.epics(pid)); // their progress
       if (entity === "attachment") invalidateSoon(qc, ["docs", pid, "files"]);
+      break;
+    case "columns":
+      qc.setQueryData(qk.columns(pid), data.columns);
+      break;
+    case "epics":
+      invalidateSoon(qc, qk.epics(pid));
       break;
     case "todo":
       invalidateSoon(qc, ["todos"]);
@@ -276,6 +283,7 @@ function handle(qc: QueryClient, pid: number, event: ServerEvent) {
       break;
     case "project":
       invalidateSoon(qc, qk.projects);
+      invalidateSoon(qc, qk.agents(pid)); // a limit pause starting, moving or ending changes their limit wait
       break;
     case "pause":
       invalidateSoon(qc, qk.pause);

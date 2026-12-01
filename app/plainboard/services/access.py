@@ -25,7 +25,7 @@ from enum import StrEnum
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models import Agent, AgentNote, Assignment, Attachment, Decision, ProjectRole, PublicApiKey, Repository, Run, Secret, Task, Todo, User
+from ..models import Agent, AgentNote, Assignment, Attachment, Decision, Landing, ProjectRole, PublicApiKey, Repository, Run, Secret, Task, Todo, Train, User
 from ..security import read_session_cookie
 from . import access_keys as access_key_service
 from . import permissions
@@ -135,6 +135,8 @@ RULES: tuple[Rule, ...] = (
     _project("/agents", write=Need.MEMBER),
     _project("/questions", read=Need.MEMBER, write=Need.MEMBER),  # who may chat with the manager may ask (orchestration/questions.py)
     _project("/tasks", write=Need.MEMBER),
+    _project("/epics", write=Need.MEMBER),  # epics (#47): changed by who changes tickets
+    _project("/columns"),  # its own board columns (#26): everyone sees them, its owner changes them; a ticket's column is moved like the ticket
     _project("/notes", write=Need.MEMBER),
     _project("/search"),  # the command palette: its history by meaning, for everyone who reads the project
     _project("/ideas", write=Need.MEMBER),
@@ -160,6 +162,8 @@ RULES: tuple[Rule, ...] = (
     _of("/api/agents/{agent_id}", "agent_id", Agent),
     _of("/api/agent-notes/{note_id}", "note_id", AgentNote),
     _of("/api/tasks/{task_id}", "task_id", Task),
+    # Editing a comment: members pass here, board.may_edit_comment lets its author or an owner do it (#35).
+    _of("/api/tasks/{task_id}/comments", "task_id", Task),
     _of("/api/todos/{todo_id}", "todo_id", Todo),
     _of("/api/runs/{run_id}", "run_id", Run),
     _of("/api/assignments/{assignment_id}", "assignment_id", Assignment),
@@ -167,6 +171,8 @@ RULES: tuple[Rule, ...] = (
     _of("/api/decisions/{decision_id}", "decision_id", Decision),
     _of("/api/repositories/{repo_id}", "repo_id", Repository, write=Need.OWNER),
     _of("/api/repositories/{repo_id}/promotion", "repo_id", Repository, write=Need.MEMBER),  # its preview, and promoting it (#129): a member can ask the manager anyway
+    _of("/api/trains/{train_id}", "train_id", Train, read=Need.MEMBER, write=Need.OWNER),  # letting a train land without its approvers (#28)
+    _of("/api/landings/{landing_id}", "landing_id", Landing, read=Need.MEMBER, write=Need.OWNER),  # letting a branch land without its area review (#29)
     _of("/api/public-api-keys/{key_id}", "key_id", PublicApiKey, read=Need.OWNER, write=Need.OWNER),
     _of("/api/secrets/{secret_id}", "secret_id", Secret, read=Need.OWNER, write=Need.OWNER),  # a secret of no project: admins
 )

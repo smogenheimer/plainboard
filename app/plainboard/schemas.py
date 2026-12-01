@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from plainboard_protocol import LimitWindow
-from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_validator, model_validator
 
 from .models import ProjectRole
 
@@ -149,6 +149,7 @@ class RepositoryCreate(BaseModel):
     quick_check_command: str = Field(default="", max_length=2000)  # run on a branch when it is handed over
     land_first: bool = False  # merge finished branches at once, check the base branch afterwards
     review_gate: bool = False  # a green train waits for the user's review before it lands (#31)
+    required_approvers: list[str] = Field(default_factory=list, max_length=10)  # GitHub logins whose approval a green train waits for (#28)
     release_branch: str = Field(default="", max_length=200, pattern=r"^[^\s~^:?*\[\\]*$")  # promoted to on request (#129); empty: none
     tidy_branches: bool = True  # remove branches whose content is all on the base branch (orchestration/tidy.py)
     check_target_seconds: int = Field(default=0, ge=0, le=7 * 86400)  # how long a check run should take; 0: no target
@@ -168,6 +169,7 @@ class RepositoryUpdate(BaseModel):
     quick_check_command: str | None = Field(default=None, max_length=2000)
     land_first: bool | None = None
     review_gate: bool | None = None
+    required_approvers: list[str] | None = Field(default=None, max_length=10)  # []: off
     release_branch: str | None = Field(default=None, max_length=200, pattern=r"^[^\s~^:?*\[\\]*$")  # "": no promotion step
     tidy_branches: bool | None = None
     check_target_seconds: int | None = Field(default=None, ge=0, le=7 * 86400)  # 0: no target
@@ -508,6 +510,13 @@ class RepositoryOut(ORM):
     quick_check_command: str = ""
     land_first: bool = False
     review_gate: bool = False
+    required_approvers: list[str] = Field(default_factory=list)
+
+    @field_validator("required_approvers", mode="before")
+    @classmethod
+    def _none_is_empty(cls, value: list[str] | None) -> list[str]:
+        return value or []
+
     release_branch: str = ""
     tidy_branches: bool = True
     check_target_seconds: int = 0
@@ -642,6 +651,10 @@ class SecretOut(ORM):
 # --- agents ---------------------------------------------------------------------------------
 
 
+# Path globs of an area reviewer (#29, services/reviews.py), e.g. "app/plainboard/auth/**", "**/migrations/**".
+ReviewGlobs = Annotated[list[Annotated[str, Field(min_length=1, max_length=200, pattern=r"^[^\s]+$")]], Field(max_length=30)]
+
+
 class AgentCreate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     role: str = ""
@@ -661,6 +674,8 @@ class AgentCreate(BaseModel):
     all_repos: bool = True
     repository_ids: list[int] | None = None
     account_id: int | None = None  # None = automatic
+    reviews: ReviewGlobs = Field(default_factory=list)  # its review area (#29)
+    reviews_risky: ReviewGlobs = Field(default_factory=list)  # paths that make a branch risky: it waits for this reviewer
 
 
 class AgentUpdate(BaseModel):
@@ -683,6 +698,8 @@ class AgentUpdate(BaseModel):
     all_repos: bool | None = None
     repository_ids: list[int] | None = None
     account_id: int | None = None  # None = automatic
+    reviews: ReviewGlobs | None = None  # []: reviews nothing (#29)
+    reviews_risky: ReviewGlobs | None = None
 
 
 class AgentOut(ORM):
@@ -710,6 +727,14 @@ class AgentOut(ORM):
     all_repos: bool = True
     repository_ids: list[int] = Field(default_factory=list)
     account_id: int | None = None
+    reviews: list[str] = Field(default_factory=list)  # area reviewer (#29): its area's path globs
+    reviews_risky: list[str] = Field(default_factory=list)  # of them, those that make a branch wait for its review
+
+    @field_validator("reviews", "reviews_risky", mode="before")
+    @classmethod
+    def _no_globs(cls, value: list[str] | None) -> list[str]:
+        return value or []
+
     # live state
     status: Literal["idle", "queued", "running", "background"] = "idle"
     running_jobs: int = 0
@@ -738,6 +763,9 @@ class CustomerTextIn(BaseModel):
     description: str | None = Field(default=None, max_length=CUSTOMER_DESCRIPTION_MAX)
 
 
+TEST_STEPS_MAX = 10000
+
+
 class CustomerText(BaseModel):
     title: str = ""
     description: str = ""
@@ -755,6 +783,10 @@ class TaskCreate(BaseModel):
     status: Status = "backlog"
     priority: Priority = "medium"
     labels: list[str] = Field(default_factory=list)
+    needs_visual_proof: bool = False
+    test_steps: str = Field(default="", max_length=TEST_STEPS_MAX)
+    preferred_agent_id: int | None = None  # the member it should go to when it starts (#30): a wish for the manager
+    epic_id: int | None = None  # the epic it belongs to (#47)
 
 
 class TaskUpdate(BaseModel):
@@ -769,6 +801,67 @@ class TaskUpdate(BaseModel):
     position: float | None = None
     user_action: str | None = Field(default=None, max_length=USER_ACTION_MAX)
     archived: bool | None = None
+    column_id: int | None = None  # a custom column of its (new) status (#26); None: the plain part
+    needs_visual_proof: bool | None = None
+    test_steps: str | None = Field(default=None, max_length=TEST_STEPS_MAX)
+    preferred_agent_id: int | None = None  # the preferred member (#30); None: none
+    epic_id: int | None = None  # the epic it belongs to (#47); None: none
+
+
+class EpicOut(ORM):
+    id: int
+    number: int
+    ref: str = ""  # E<number>
+    title: str
+    description: str
+    status: str
+    priority: str
+    position: float
+    archived_at: UTCDateTime | None = None
+    done: int = 0  # its tickets in done (archived ones too)
+    total: int = 0  # its tickets on the board and its archived done ones
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
+
+
+class EpicCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    description: str = ""
+    status: Status = "backlog"
+    priority: Priority = "medium"
+
+
+class EpicUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = None
+    status: Status | None = None
+    priority: Priority | None = None
+    archived: bool | None = None
+
+
+class EpicOrder(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=500)  # top first; the others follow in their order
+
+
+class BoardColumnOut(ORM):
+    id: int
+    status: str
+    name: str
+    position: int
+
+
+class BoardColumnCreate(BaseModel):
+    status: Status
+    name: str = Field(min_length=1, max_length=60)
+
+
+class BoardColumnUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+
+
+class BoardColumnOrder(BaseModel):
+    status: Status
+    ids: list[int] = Field(max_length=100)  # all columns of the status, left to right
 
 
 class UserActionDone(BaseModel):
@@ -790,7 +883,13 @@ class TaskOut(ORM):
     priority: str
     labels: list[str]
     user_action: str = ""  # what only the user can do: its open request of kind action (board.open_actions)
+    column_id: int | None = None  # a custom column of its status (#26, services/columns.py); None: the plain part
+    needs_visual_proof: bool = False  # #34: a "before" and an "after" picture belong to it
+    test_steps: str = ""  # #32: markdown list, how to test it
+    preferred_agent_id: int | None = None  # the member it should go to when it starts (#30), a wish
+    epic_id: int | None = None  # the epic it belongs to (#47)
     archived_at: UTCDateTime | None = None
+    done_at: UTCDateTime | None = None  # when it last moved to done (task_transitions); None outside done
     created_by_agent_id: int | None
     created_at: UTCDateTime
     updated_at: UTCDateTime
@@ -802,7 +901,7 @@ class TaskOut(ORM):
     open_kinds: list[str] = Field(default_factory=list)  # kinds of its open requests (decision, review, action), each once
     announced_requests: int = 0  # said ahead of time, not the user's turn yet (#18)
     # Work is finished and only waits to land (no open assignment): its branch waits for a train, is checked, or is repaired.
-    landing: Literal["waiting", "checking", "repairing", "held"] | None = None
+    landing: Literal["waiting", "checking", "approval", "review", "repairing", "held"] | None = None
     # Who it waits on (#19, board.waiting_on): with the pause (paused_everything, project_paused, limit_paused) or the landing phase.
     waiting_on: Literal["you", "agent", "check", "landing", "paused"] | None = None
     waiting_reason: str = ""
@@ -968,8 +1067,15 @@ class CommentOut(ORM):
     author_kind: str
     author_agent_id: int | None
     author_name: str | None = None
+    author_user_id: int | None = None
     body: str
     created_at: UTCDateTime
+    edited_at: UTCDateTime | None = None
+    edited_by: str | None = None
+
+
+class CommentUpdate(BaseModel):
+    body: str = Field(min_length=1)
 
 
 class AttachmentOut(ORM):
@@ -1545,8 +1651,9 @@ class FlowBranch(BaseModel):
     since: UTCDateTime  # when it entered this state
     merged_at: UTCDateTime | None
     conflict_files: list[str] = Field(default_factory=list)
-    held: Literal["message", "manager"] | None = None  # it does not land until its author hands it over again / the manager releases it
+    held: Literal["message", "manager", "review"] | None = None  # it does not land until its author hands it over again / the manager releases it / its area review (#29)
     held_reason: str = ""
+    review_waits: list[str] = Field(default_factory=list)  # risky: waits for the area review of these members (#29)
 
 
 class FlowTrain(BaseModel):
@@ -1562,6 +1669,8 @@ class FlowTrain(BaseModel):
     repaired_group: bool = False  # branches that failed together, checked again as a group
     escalated: bool = False
     branches: list[str] = Field(default_factory=list)
+    url: str = ""  # its pull request, if it has one
+    approval_waits: list[str] = Field(default_factory=list)  # passed, waits for these approvers on GitHub (#28)
 
 
 class PromotionTicket(BaseModel):

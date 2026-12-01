@@ -2,16 +2,19 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from plainboard_protocol import Credentials
 from pydantic import BaseModel, Field
 
+from ..models import Assignment
 from ..orchestration.runner_client import RunnerError
 from ..schemas import PromoteIn, PromotionOut, PromotionPreview, RepositoryCreate, RepositoryOut, RepositoryUpdate
+from ..services import landings as landing_service
 from ..services import ownership, permissions
 from ..services import projects as project_service
 from ..services import promotions as promotion_service
 from ..services import repositories as repo_service
+from ..services import reviews as review_service
 from ..services import settings as settings_service
 from ..services.errors import ServiceError
 from .deps import Runs, Session, Who
@@ -105,3 +108,22 @@ async def promote(repo_id: int, body: PromoteIn, session: Session, runs: Runs, w
     except RunnerError as exc:
         raise ServiceError(f"The repository could not be read: {exc}", 502) from exc
     return promotion_service.out(promotion)
+
+
+@router.post("/trains/{train_id}/land-anyway", status_code=204)
+async def land_anyway(train_id: int, request: Request, session: Session, who: Who) -> None:
+    """A train that waits for its required approvers on GitHub (#28) lands without them."""
+    train = await landing_service.land_without_approval(session, train_id, who.name)
+    if (watcher := getattr(request.app.state, "landing", None)) is not None:
+        watcher.wake(train.repository_id)
+
+
+@router.post("/landings/{landing_id}/land-anyway", status_code=204)
+async def land_without_review(landing_id: int, request: Request, session: Session, runs: Runs, who: Who) -> None:
+    """A risky branch that waits for its area review (#29) lands without it; the open reviews are cancelled."""
+    landing = await review_service.land_anyway(session, landing_id, who.name)
+    for entry in (landing.review or {}).get("reviewers", []):
+        if entry.get("assignment") and not entry.get("verdict") and (assignment := await session.get(Assignment, entry["assignment"])):
+            await runs.cancel_assignment(session, assignment)
+    if (watcher := getattr(request.app.state, "landing", None)) is not None:
+        watcher.wake(landing.repository_id)

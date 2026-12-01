@@ -349,7 +349,7 @@ async def update(session: AsyncSession, account: Account, data: AccountUpdate) -
     if data.plan_size is not None:
         account.plan_size = data.plan_size or None
     if data.budgets is not None:
-        account.budgets = clean_budgets(data.budgets)
+        account.budgets = clean_budgets(data.budgets) or None
     if account.owner_id is not None and (data.share is not None or data.shared_with is not None):
         if data.shared_with is not None:
             ids = [i for i in dict.fromkeys(data.shared_with) if i != account.owner_id]
@@ -566,6 +566,15 @@ def kept_back(account: Account | None, windows: dict[str, list[LimitWindow]], ag
         return False
     model = model or (agent.model if agent else None)
     return used_up_now(account, windows, model, full_at(agent)) and not used_up_now(account, windows, model)
+
+
+async def held_back(session: AsyncSession, account: Account | None, agent: Agent | None, model: str | None = None) -> bool:
+    """``kept_back`` under the Plain Budget (#24) of the agent's project: for PlainBoard's own work that nobody
+    waits for (a summary, a cleanup, sorting ideas, a docs site's assistant). A person's chat or question is not
+    held by a budget."""
+    if account is None:
+        return False
+    return kept_back(account, await _seen(session, agent, [account]), agent, model)
 
 
 def plan_sizes(accounts: list[Account], said: dict[str, float]) -> dict[int, float]:

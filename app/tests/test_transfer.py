@@ -26,7 +26,8 @@ def test_a_project_moves_as_one_file_with_its_board_team_and_history(client, pro
     assert client.patch(f"/api/projects/{pid}", json={"github_token": "ghp_secret", "description": "A shop"}).status_code == 200
     assert client.post(f"/api/projects/{pid}/secrets", json={"name": "NPM_TOKEN", "value": "npm-1"}).status_code == 201
     assert client.post(f"/api/projects/{pid}/notes", json={"title": "Deploy", "content": "Tag, then push", "pinned": True}).status_code == 201
-    ticket = client.post(f"/api/projects/{pid}/tasks", json={"title": "Build the cart", "description": "With totals", "status": "todo"}).json()
+    epic = client.post(f"/api/projects/{pid}/epics", json={"title": "Checkout"}).json()
+    ticket = client.post(f"/api/projects/{pid}/tasks", json={"title": "Build the cart", "description": "With totals", "status": "todo", "epic_id": epic["id"]}).json()
     assert client.post(f"/api/tasks/{ticket['id']}/comments", json={"body": "Mind the taxes"}).status_code == 201
     (picture,) = client.post(f"/api/tasks/{ticket['id']}/attachments", files={"files": ("cart.png", b"PNG-bytes", "image/png")}).json()
     chat(client, manager["id"], delegate("dev1", "Build it", "SAY cart built on branch shop/cart", ticket_number=1))
@@ -60,6 +61,8 @@ def test_a_project_moves_as_one_file_with_its_board_team_and_history(client, pro
     assert set(team) == {"manager", "dev1"} and team["manager"]["is_manager"] and team["dev1"]["id"] not in {a["id"] for a in agents_by_slug(client, pid).values()}
     tickets = {t["number"]: t for t in client.get(f"/api/projects/{new['id']}/tasks").json()}
     assert tickets[1]["title"] == "Build the cart" and tickets[1]["id"] != ticket["id"]
+    (new_epic,) = client.get(f"/api/projects/{new['id']}/epics").json()
+    assert new_epic["ref"] == "E1" and new_epic["id"] != epic["id"] and tickets[1]["epic_id"] == new_epic["id"] and new_epic["total"] == 1
     detail = client.get(f"/api/tasks/{tickets[1]['id']}").json()
     assert [c["body"] for c in detail["comments"]] == ["Mind the taxes"]
     (report,) = detail["assignments"]
@@ -110,3 +113,28 @@ def test_only_an_owner_takes_a_project_along(client):
 
     assert rule_for("/api/projects/{project_id}/export").read == Need.OWNER and rule_for("/api/projects/{project_id}/export").write in (None, Need.OWNER)
     assert rule_for("/api/projects/import").write == Need.CREATOR
+
+
+def test_board_columns_of_an_older_file_get_their_name_keys_and_a_number_where_two_are_the_same(client, project):
+    """A file from before fork_0022 has no name_key; names alike by casefold come in numbered (as the migration did)."""
+    pid = project["id"]
+    assert client.post(f"/api/projects/{pid}/columns", json={"status": "todo", "name": "Ärger"}).status_code == 201
+    data = export(client, pid)
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        files = {name: archive.read(name) for name in archive.namelist()}
+    document = json.loads(files["project.json"])
+    (row,) = document["tables"]["board_columns"]
+    del row["name_key"]
+    document["tables"]["board_columns"].append({**row, "id": row["id"] + 1000, "status": "done", "name": "ärger"})
+    files["project.json"] = json.dumps(document).encode()
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+
+    resp = bring_in(client, out.getvalue())
+    assert resp.status_code == 201, resp.text
+    new = resp.json()["project"]["id"]
+    assert [c["name"] for c in client.get(f"/api/projects/{new}/columns").json()] == ["Ärger", "ärger 2"]
+    # The key is there: the same name again is refused.
+    assert client.post(f"/api/projects/{new}/columns", json={"status": "todo", "name": "ÄRGER"}).status_code == 409

@@ -16,6 +16,7 @@ export interface RepoDraft {
   quick_check_command: string;
   land_first: boolean;
   review_gate: boolean; // a green train waits for the user's review (#31)
+  required_approvers: string; // GitHub logins a green train waits for (#28), separated by commas or spaces; empty: none
   release_branch: string; // promoted to on request (#129); empty: none
   tidy_branches: boolean;
   check_target_minutes: string; // empty: no target
@@ -43,6 +44,7 @@ export const emptyRepo = (): RepoDraft => ({
   quick_check_command: "",
   land_first: false,
   review_gate: false,
+  required_approvers: "",
   release_branch: "",
   tidy_branches: true,
   check_target_minutes: "",
@@ -65,6 +67,7 @@ export const toDraft = (r: Repository): RepoDraft => ({
   quick_check_command: r.quick_check_command ?? "",
   land_first: r.land_first ?? false,
   review_gate: r.review_gate ?? false,
+  required_approvers: (r.required_approvers ?? []).join(", "),
   release_branch: r.release_branch ?? "",
   tidy_branches: r.tidy_branches ?? true,
   check_target_minutes: r.check_target_seconds ? String(Math.round(r.check_target_seconds / 60)) : "",
@@ -89,6 +92,7 @@ export const toBody = (d: RepoDraft) => ({
   quick_check_command: d.quick_check_command.trim(),
   land_first: d.land_first,
   review_gate: d.review_gate,
+  required_approvers: d.required_approvers.split(/[\s,]+/).filter(Boolean),
   release_branch: d.release_branch.trim(),
   tidy_branches: d.tidy_branches,
   check_target_seconds: Math.max(0, Math.round(Number(d.check_target_minutes) || 0)) * 60,
@@ -312,6 +316,12 @@ export function RepositoriesEditor({
                 <Toggle checked={editing.review_gate} onChange={(v) => setEditing({ ...editing, review_gate: v })} label={t("projects.repoReviewGate")} />
                 <p className="text-fg-3">{t("projects.repoReviewGateHint")}</p>
               </div>
+            )}
+            {/* Filled in, it stays when landing first is chosen: they can't go together, so it is to be emptied there. */}
+            {(!editing.land_first || editing.required_approvers.trim()) && (
+              <Field label={t("projects.repoApprovers")} hint={t("projects.repoApproversHint")}>
+                <Input placeholder="coderabbitai[bot], octocat" value={editing.required_approvers} onChange={(e) => setEditing({ ...editing, required_approvers: e.target.value })} className="font-mono" />
+              </Field>
             )}
             <Field label={t("projects.repoRelease")} hint={t("projects.repoReleaseHint")}>
               <Input placeholder="main" value={editing.release_branch} onChange={(e) => setEditing({ ...editing, release_branch: e.target.value })} className="w-60 max-w-full font-mono" />

@@ -326,6 +326,31 @@ async def create(session: AsyncSession, project_id: int, data: IdeaCreate, autho
     return idea
 
 
+SUGGESTIONS_PER_ASSIGNMENT = 2
+
+
+async def suggest(
+    session: AsyncSession, project_id: int, title: str, text: str, author: str, *, ticket: int | None = None, since: datetime | None = None
+) -> Idea:
+    """A team member's idea from its work (#31), marked with its name and the ticket it came from. Starts nothing."""
+    title, text = title.strip(), text.strip()
+    same = await session.scalar(
+        select(Idea).where(Idea.project_id == project_id, Idea.status == IdeaStatus.OPEN, func.lower(Idea.title) == title.lower()).limit(1)
+    )
+    if same is not None:
+        raise ServiceError(f"Already in the ideas as i{same.id}: {_title(same)}")
+    if since is not None:
+        count = await session.scalar(select(func.count()).select_from(Idea).where(Idea.project_id == project_id, Idea.author == author[:100], Idea.created_at >= since))
+        if (count or 0) >= SUGGESTIONS_PER_ASSIGNMENT:
+            raise ServiceError(f"Not added: {SUGGESTIONS_PER_ASSIGNMENT} ideas per assignment at most.")
+    mark = f"Suggested by {author}" + (f" during #{ticket}" if ticket else "") + "."
+    idea = Idea(project_id=project_id, title=truncate(title, 200), text=truncate(f"{text}\n\n{mark}", IDEA_TEXT_MAX), author=author[:100], sort_state=PENDING)
+    session.add(idea)
+    await session.commit()
+    await publish(session, project_id, [idea])
+    return idea
+
+
 async def receive(session: AsyncSession, project_id: int, text: str, files: list[tuple[str, str, BinaryIO]], author: str) -> Idea:
     """What a person typed, kept at once with its files: waiting to be read (status reading) by the model in the
     background (``orchestration.ideas.Ideas.read_soon``), in the order it came. Files alone become an idea named

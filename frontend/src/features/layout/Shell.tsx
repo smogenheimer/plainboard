@@ -6,6 +6,7 @@ import {
   BarChart3,
   BookOpen,
   CalendarClock,
+  Flag,
   FolderKanban,
   GitMerge,
   Lightbulb,
@@ -25,6 +26,7 @@ import {
   useMemo,
   useState,
   type PointerEvent as ReactPointerEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
@@ -74,10 +76,12 @@ const FlowView = lazy(() => import("../flow/FlowView").then((m) => ({ default: m
 const StatsView = lazy(() => import("../stats/StatsView").then((m) => ({ default: m.StatsView })));
 const IdeasView = lazy(() => import("../ideas/IdeasView").then((m) => ({ default: m.IdeasView })));
 const DocsView = lazy(() => import("../docs/DocsView").then((m) => ({ default: m.DocsView })));
+const EpicsView = lazy(() => import("../epics/EpicsView").then((m) => ({ default: m.EpicsView })));
 const TeamView = lazy(() => import("../team/TeamView").then((m) => ({ default: m.TeamView })));
 
 export type View =
   | "board"
+  | "epics"
   | "ideas"
   | "chat"
   | "team"
@@ -91,6 +95,7 @@ export type View =
 
 const VIEWS: { id: View; icon: (cls: string) => ReactNode }[] = [
   { id: "board", icon: (c) => <FolderKanban className={c} /> },
+  { id: "epics", icon: (c) => <Flag className={c} /> },
   { id: "chat", icon: (c) => <MessageSquare className={c} /> },
   { id: "ideas", icon: (c) => <Lightbulb className={c} /> },
   { id: "flow", icon: (c) => <GitMerge className={c} /> },
@@ -104,7 +109,7 @@ const VIEWS: { id: View; icon: (cls: string) => ReactNode }[] = [
   { id: "project", icon: (c) => <SlidersHorizontal className={c} /> },
 ];
 /** The main navigation: daily work, in the sidebar and as the phone's tabs. */
-const MAIN: View[] = ["board", "chat", "ideas", "flow", "team"];
+const MAIN: View[] = ["board", "epics", "chat", "ideas", "flow", "team"];
 /** On phones the tabs have room for four views and the search: the team moves to the "…" menu. */
 const PHONE_MAIN: View[] = ["board", "chat", "ideas", "flow"];
 /** The rest: in the "…" menu at the project name and in the palette (Ctrl+K). */
@@ -340,6 +345,10 @@ function UpdateNotice({ wide }: { wide: boolean }) {
 }
 
 const MIN_PANEL = 340;
+const SIDE_WIDTH = 184; // w-46, the default
+const MIN_SIDE = 160;
+const MAX_SIDE = 360;
+const clampSide = (w: number) => Math.min(MAX_SIDE, Math.max(MIN_SIDE, Math.round(w)));
 const NO_AGENTS: Agent[] = [];
 
 function ProjectWorkspace({
@@ -390,6 +399,7 @@ function ProjectWorkspace({
     "plainboard.panelWidth",
     380,
   );
+  const [sideWidth, setSideWidth] = useStored<number>("plainboard.sideWidth", SIDE_WIDTH);
   const [openTaskId, setOpenTaskId] = useState<number | null>(() => {
     const task = linked.task && (!linked.project || linked.project === project.id) ? linked.task : null;
     linked.task = null;
@@ -521,11 +531,44 @@ function ProjectWorkspace({
     const onUp = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
       document.body.style.cursor = "";
     };
     document.body.style.cursor = "col-resize";
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp); // a cancelled drag (palm rejection) ends without pointerup
+  };
+
+  const startSideResize = (e: ReactPointerEvent) => {
+    e.preventDefault();
+    const left = e.currentTarget.parentElement?.getBoundingClientRect().left ?? 0;
+    const onMove = (ev: PointerEvent) => setSideWidth(clampSide(ev.clientX - left));
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      document.body.style.cursor = "";
+    };
+    document.body.style.cursor = "col-resize";
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp); // a cancelled drag (palm rejection) ends without pointerup
+  };
+
+  // The window-splitter keys: arrows move it, Home and End to its bounds, Enter back to the default.
+  const sideKey = (e: ReactKeyboardEvent) => {
+    const now = clampSide(sideWidth);
+    const to =
+      e.key === "ArrowLeft" ? now - 16
+      : e.key === "ArrowRight" ? now + 16
+      : e.key === "Home" ? MIN_SIDE
+      : e.key === "End" ? MAX_SIDE
+      : e.key === "Enter" ? SIDE_WIDTH
+      : null;
+    if (to === null) return;
+    e.preventDefault();
+    setSideWidth(clampSide(to));
   };
 
   const showPanel =
@@ -559,11 +602,28 @@ function ProjectWorkspace({
         {isDesktop && (
           <aside
             data-part="side"
+            style={wide ? { width: clampSide(sideWidth) } : undefined}
             className={clsx(
-              "flex shrink-0 flex-col border-r border-line",
-              wide ? "w-46" : "w-[50px]",
+              "relative flex shrink-0 flex-col border-r border-line",
+              !wide && "w-[50px]",
             )}
           >
+            {wide && (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label={t("nav.resizeSidebar")}
+                aria-valuenow={clampSide(sideWidth)}
+                aria-valuemin={MIN_SIDE}
+                aria-valuemax={MAX_SIDE}
+                tabIndex={0}
+                title={t("nav.resizeSidebar")}
+                onPointerDown={startSideResize}
+                onKeyDown={sideKey}
+                onDoubleClick={() => setSideWidth(SIDE_WIDTH)}
+                className="absolute inset-y-0 -right-1.5 z-20 w-3 cursor-col-resize hover:bg-fg/15 focus-visible:bg-fg/15"
+              />
+            )}
             <div
               className={clsx(
                 "flex h-12 shrink-0 items-center",
@@ -668,6 +728,7 @@ function ProjectWorkspace({
                 }
               >
                 {view === "team" && <TeamView />}
+                {view === "epics" && <EpicsView />}
                 {view === "ideas" && <IdeasView focus={ideaRequest} />}
                 {view === "notes" && <NotesView key={noteRequest.n} initial={noteRequest.id} />}
                 {view === "docs" && <DocsView focus={docRequest} />}

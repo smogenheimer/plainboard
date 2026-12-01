@@ -36,6 +36,7 @@ from ..models import (
 from ..schemas import FlowBranch, FlowHistory, FlowHistoryItem, FlowJob, FlowLive, FlowRepair, FlowRepo, FlowStep, FlowTicketBranch, FlowTrain, FlowWork
 from . import landings as landing_service
 from . import promotions as promotion_service
+from . import reviews as review_service
 
 TYPICAL_OF = 5  # the median of this many of the latest check runs that landed
 RECENTLY_LANDED = 5  # per repository
@@ -59,8 +60,8 @@ def _branch(landing: Landing, numbers: dict[int, int]) -> FlowBranch:
         task_id=landing.task_id, task_number=numbers.get(landing.task_id or 0), status=PHASE[landing.status],  # type: ignore[arg-type]
         train_id=landing.train_id, failures=landing.failures, since=landing.updated_at, merged_at=landing.merged_at,
         conflict_files=list(landing.conflict_files or []),
-        held=landing.hold if landing.hold in ("message", "manager") and landing.status in (LandingStatus.WAITING, LandingStatus.TRAIN, LandingStatus.BACK) else None,
-        held_reason=landing.hold_reason or "",
+        held=landing.hold if landing.hold in ("message", "manager", "review") and landing.status in (LandingStatus.WAITING, LandingStatus.TRAIN, LandingStatus.BACK) else None,
+        held_reason=landing.hold_reason or "", review_waits=review_service.waits_for(landing),
     )  # fmt: skip
 
 
@@ -69,7 +70,8 @@ def _train(train: Train, branches: list[str]) -> FlowTrain:
         id=train.id, repository_id=train.repository_id, status=train.status, direct=train.direct, size=train.size,  # type: ignore[arg-type]
         started_at=train.created_at, finished_at=train.finished_at, check_seconds=train.check_seconds,
         failed_checks=[c for c in (train.failed_checks or "").split("\n") if c], repaired_group=train.group_no is not None,
-        escalated=train.escalated, branches=branches,
+        escalated=train.escalated, branches=branches, url=train.url or "",
+        approval_waits=list(train.approval_waits or []) if train.status == TrainStatus.CHECKING else [],
     )  # fmt: skip
 
 

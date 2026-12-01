@@ -4,40 +4,57 @@ import {
   DragOverlay,
   KeyboardSensor,
   MouseSensor,
+  pointerWithin,
   TouchSensor,
   useDroppable,
   useSensor,
   useSensors,
+  type CollisionDetection,
   type DragEndEvent,
   type DragStartEvent,
 } from "@dnd-kit/core";
 import { arrayMove, SortableContext, sortableKeyboardCoordinates, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
-import { Archive, Check, ChevronDown, Plus, Search } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { Archive, Check, ChevronDown, Columns3, Plus, Search } from "lucide-react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../../api/client";
-import { qk, useTasks } from "../../api/queries";
-import type { Task, TaskStatus } from "../../api/types";
+import { qk, useColumns, useEpics, useTasks } from "../../api/queries";
+import type { BoardColumn, Task, TaskStatus } from "../../api/types";
 import { Button, ChatPanelToggle, IconButton, Input, Spinner } from "../../components/ui";
 import { useAutoGrow, useMediaQuery, useStored } from "../../lib/hooks";
 import { useShell } from "../layout/shell-context";
 import { ArchiveDialog } from "./ArchiveDialog";
-import { TaskCard } from "./TaskCard";
+import { ColumnsDialog } from "./ColumnsDialog";
+import { LabelFilterContext, TaskCard } from "./TaskCard";
 import { TicketRequestDialog } from "./TicketRequestDialog";
+import { PreferredMemberSelect } from "./PreferredMember";
+import { LabelChips, LabelFilter } from "./LabelFilter";
+import { BoardEpicContext, EpicFilter, EpicSelect } from "./Epics";
 import { useTicketFilter } from "./ticketFilter";
 
 export const STATUSES: TaskStatus[] = ["backlog", "todo", "in_progress", "review", "done"];
 
 const taskKey = (id: number) => `t-${id}`;
-const columnKey = (s: TaskStatus) => `c-${s}`;
+/** A drop target: the plain part of a status, or one of its custom columns (#26). */
+const laneKey = (status: TaskStatus, column: BoardColumn | null) => (column ? `k-${column.id}` : `c-${status}`);
+
+/** One part of a status on the board: its plain part (column null) or a custom column. */
+interface Lane {
+  key: string;
+  status: TaskStatus;
+  column: BoardColumn | null;
+  tasks: Task[];
+}
 
 export function Board() {
   const { t } = useTranslation();
-  const { project, canWrite, agents } = useShell();
+  const { project, canWrite, isOwner, agents } = useShell();
   const qc = useQueryClient();
   const tasks = useTasks(project.id);
+  const customColumns = useColumns(project.id);
+  const [columnsOpen, setColumnsOpen] = useState(false);
   // With a manager, "Add ticket" hands a described wish to it; without one, a title goes into the Backlog.
   const manager = agents.find((a) => a.is_manager && a.enabled);
   const [requesting, setRequesting] = useState(false);
@@ -51,6 +68,12 @@ export function Board() {
   const columnsLayout = useMediaQuery("(min-width: 768px)");
   const [shut, setShut] = useStored<TaskStatus[]>("plainboard.boardShut", ["backlog", "done"]);
   const [filter, setFilter] = useState("");
+  // The label filter (#38), kept per project in this browser.
+  const [labelFilter, setLabelFilter] = useStored<string[]>(`plainboard.boardLabels.${project.id}`, []);
+  // The epic filter (#47), kept the same way; it combines with the labels and the search.
+  const [epicFilter, setEpicFilter] = useStored<number | null>(`plainboard.boardEpic.${project.id}`, null);
+  const epics = useEpics(project.id);
+  const epicShown = epicFilter !== null && (epics.isLoading || (epics.data ?? []).some((e) => e.id === epicFilter)) ? epicFilter : null;
   const [activeId, setActiveId] = useState<number | null>(null);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [adding, setAdding] = useState<TaskStatus | null>(null);
@@ -61,15 +84,52 @@ export function Board() {
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
 
-  const { matches: visible } = useTicketFilter(project.id, filter, tasks.data);
-  const columns = useMemo(() => {
-    const byStatus = Object.fromEntries(STATUSES.map((s) => [s, [] as Task[]])) as Record<TaskStatus, Task[]>;
-    for (const task of visible) byStatus[task.status]?.push(task);
-    for (const s of STATUSES) byStatus[s].sort((a, b) => a.position - b.position);
+  const { matches } = useTicketFilter(project.id, filter, tasks.data);
+  const boardLabels = useMemo(() => [...new Set([...(tasks.data ?? []).flatMap((task) => task.labels), ...labelFilter])].sort((a, b) => a.localeCompare(b)), [tasks.data, labelFilter]);
+  const visible = useMemo(
+    () =>
+      matches.filter((task) => (!labelFilter.length || task.labels.some((l) => labelFilter.includes(l))) && (epicShown === null || task.epic_id === epicShown)),
+    [matches, labelFilter, epicShown],
+  );
+  const addLabel = useCallback((label: string) => setLabelFilter((old) => (old.includes(label) ? old : [...old, label])), [setLabelFilter]);
+  // A ticket in a column that is gone, or that belongs to another status, shows in the plain part.
+  const columnOf = useCallback(
+    (task: Task) => (customColumns.data ?? []).find((c) => c.id === task.column_id && c.status === task.status) ?? null,
+    [customColumns.data],
+  );
+  const lanes = useMemo(() => {
+    const byStatus = Object.fromEntries(
+      STATUSES.map((s) => [
+        s,
+        [null, ...(customColumns.data ?? []).filter((c) => c.status === s).sort((a, b) => a.position - b.position || a.id - b.id)].map(
+          (column): Lane => ({ key: laneKey(s, column), status: s, column, tasks: [] }),
+        ),
+      ]),
+    ) as Record<TaskStatus, Lane[]>;
+    for (const task of visible) {
+      const key = laneKey(task.status, columnOf(task));
+      byStatus[task.status]?.find((lane) => lane.key === key)?.tasks.push(task);
+    }
+    // Done: the most recently finished first; its manual order is ignored.
+    const finished = (task: Task) => Date.parse(task.done_at ?? task.updated_at) || 0;
+    for (const s of STATUSES)
+      for (const lane of byStatus[s]) lane.tasks.sort(s === "done" ? (a, b) => finished(b) - finished(a) || b.id - a.id : (a, b) => a.position - b.position);
     return byStatus;
-  }, [visible]);
+  }, [visible, customColumns.data, columnOf]);
 
   const findTask = (key: string | number) => tasks.data?.find((task) => taskKey(task.id) === key);
+  const findLane = (key: string) => STATUSES.flatMap((s) => lanes[s]).find((lane) => lane.key === key);
+
+  // The part under the pointer wins (#26): closestCorners alone would pick a card of a neighbouring
+  // part when the target part is empty. Inside the part, the nearest of its cards sets the place.
+  const collision: CollisionDetection = (args) => {
+    const hit = pointerWithin({ ...args, droppableContainers: args.droppableContainers.filter((c) => !String(c.id).startsWith("t-")) });
+    const lane = hit.length ? findLane(String(hit[0].id)) : undefined;
+    if (!lane) return closestCorners(args);
+    const keys = new Set(lane.tasks.map((x) => taskKey(x.id)));
+    const cards = args.droppableContainers.filter((c) => keys.has(String(c.id)));
+    return cards.length ? closestCorners({ ...args, droppableContainers: cards }) : hit;
+  };
 
   const onDragStart = (e: DragStartEvent) => setActiveId(findTask(e.active.id)?.id ?? null);
 
@@ -80,12 +140,17 @@ export function Board() {
     if (!task || !e.over) return;
     const overKey = String(e.over.id);
     const overTask = findTask(overKey);
-    const status = overTask ? overTask.status : (overKey.replace("c-", "") as TaskStatus);
+    const lane = findLane(overTask ? laneKey(overTask.status, columnOf(overTask)) : overKey);
+    if (!lane) return;
+    const { status } = lane;
+    const column_id = lane.column?.id ?? null;
+    const sameLane = lane.key === laneKey(task.status, columnOf(task));
+    if (status === "done" && sameLane) return; // Done is ordered by finish date
 
-    let list = columns[status].filter((x) => x.id !== task.id);
+    let list = lane.tasks.filter((x) => x.id !== task.id);
     let index = overTask ? list.findIndex((x) => x.id === overTask.id) : list.length;
-    if (overTask && status === task.status) {
-      const ordered = arrayMove(columns[status], columns[status].indexOf(task), columns[status].indexOf(overTask));
+    if (overTask && sameLane) {
+      const ordered = arrayMove(lane.tasks, lane.tasks.indexOf(task), lane.tasks.indexOf(overTask));
       list = ordered.filter((x) => x.id !== task.id);
       index = ordered.indexOf(task);
     }
@@ -93,11 +158,12 @@ export function Board() {
     const prev = list[index - 1]?.position;
     const next = list[index]?.position;
     const position = prev === undefined && next === undefined ? 1024 : prev === undefined ? next! - 1024 : next === undefined ? prev + 1024 : (prev + next) / 2;
-    if (status === task.status && position === task.position) return;
+    if (sameLane && position === task.position) return;
 
-    qc.setQueryData<Task[]>(qk.tasks(project.id), (old) => old?.map((x) => (x.id === task.id ? { ...x, status, position } : x)));
+    const doneAt = status === "done" ? (task.status === "done" ? task.done_at : new Date().toISOString()) : null;
+    qc.setQueryData<Task[]>(qk.tasks(project.id), (old) => old?.map((x) => (x.id === task.id ? { ...x, status, position, column_id, done_at: doneAt } : x)));
     try {
-      await api.patch(`/tasks/${task.id}`, { status, position });
+      await api.patch(`/tasks/${task.id}`, { status, position, column_id });
     } finally {
       qc.invalidateQueries({ queryKey: qk.tasks(project.id) });
     }
@@ -114,20 +180,27 @@ export function Board() {
   const active = activeId !== null ? tasks.data?.find((x) => x.id === activeId) : undefined;
   const empty = (tasks.data ?? []).length === 0;
   // While filtering, or while dragging, every status stays open: nothing matching may hide.
-  const folded = (status: TaskStatus) => !columnsLayout && !filter.trim() && activeId === null && adding !== status && shut.includes(status);
+  const folded = (status: TaskStatus) => !columnsLayout && !filter.trim() && labelFilter.length === 0 && epicShown === null && activeId === null && adding !== status && shut.includes(status);
   const toggle = (status: TaskStatus) => setShut(shut.includes(status) ? shut.filter((s) => s !== status) : [...shut, status]);
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex h-12 shrink-0 items-center gap-2 px-4">
+      <div className="@container flex h-12 shrink-0 items-center gap-2 px-4">
         <h1 className="mr-2 font-extrabold max-sm:hidden">{t("nav.board")}</h1>
-        <div className="relative min-w-0 flex-1 sm:max-w-56">
+        <div className="relative min-w-0 flex-1 max-sm:min-w-11 sm:max-w-56 sm:min-w-32">
           <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-fg-3" />
           <Input type="search" className="pl-8" placeholder={t("board.filter")} aria-label={t("board.filter")} value={filter} onChange={(e) => setFilter(e.target.value)} />
         </div>
+        <LabelFilter labels={boardLabels} colors={project.label_colors} selected={labelFilter} onChange={setLabelFilter} />
+        <EpicFilter value={epicShown} onChange={setEpicFilter} />
         <div className="hidden flex-1 sm:block" />
-        <Button variant="ghost" className="max-sm:w-11 max-sm:px-0" icon={<Archive className="size-4" />} aria-label={t("archive.title")} onClick={() => setArchiveOpen(true)}>
-          <span className="label-line max-sm:hidden">{t("archive.title")}</span>
+        {isOwner && (
+          <Button variant="ghost" className="@max-4xl:aspect-square @max-4xl:px-0" icon={<Columns3 className="size-4" />} aria-label={t("board.columns.title")} onClick={() => setColumnsOpen(true)}>
+            <span className="label-line @max-4xl:hidden">{t("board.columns.title")}</span>
+          </Button>
+        )}
+        <Button variant="ghost" className="@max-4xl:aspect-square @max-4xl:px-0" icon={<Archive className="size-4" />} aria-label={t("archive.title")} onClick={() => setArchiveOpen(true)}>
+          <span className="label-line @max-4xl:hidden">{t("archive.title")}</span>
         </Button>
         {canWrite && (
           <Button variant="primary" className="max-sm:w-11 max-sm:px-0" icon={<Plus className="size-4" />} aria-label={t("board.addTicket")} onClick={() => (manager ? setRequesting(true) : setAdding("backlog"))}>
@@ -136,7 +209,9 @@ export function Board() {
         )}
         <ChatPanelToggle where="view" divider />
       </div>
+      <LabelChips colors={project.label_colors} selected={labelFilter} onChange={setLabelFilter} />
       {archiveOpen && <ArchiveDialog onClose={() => setArchiveOpen(false)} />}
+      {columnsOpen && <ColumnsDialog columns={customColumns.data ?? []} onClose={() => setColumnsOpen(false)} />}
       {requesting && manager && (
         <TicketRequestDialog
           manager={manager}
@@ -156,13 +231,15 @@ export function Board() {
         </div>
       )}
       {empty && adding === null && <p className="mx-4 mb-3 max-w-prose text-fg-2">{t("board.hint")}</p>}
-      <DndContext sensors={sensors} collisionDetection={closestCorners} onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={() => setActiveId(null)}>
+      <BoardEpicContext.Provider value={epicShown}>
+      <LabelFilterContext.Provider value={addLabel}>
+      <DndContext sensors={sensors} collisionDetection={collision} onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={() => setActiveId(null)}>
         <div data-part="board" className="scroll-thin min-h-0 flex-1 overflow-y-auto border-t border-line md:grid md:auto-cols-[minmax(172px,1fr)] md:grid-flow-col md:grid-rows-[minmax(0,1fr)] md:overflow-x-auto md:overflow-y-hidden md:border-t md:border-line">
           {STATUSES.map((status) => (
             <Column
               key={status}
               status={status}
-              tasks={columns[status]}
+              lanes={lanes[status]}
               folded={folded(status)}
               foldable={!columnsLayout}
               onToggle={() => toggle(status)}
@@ -173,13 +250,15 @@ export function Board() {
         </div>
         <DragOverlay dropAnimation={null}>{active ? <TaskCard task={active} overlay /> : null}</DragOverlay>
       </DndContext>
+      </LabelFilterContext.Provider>
+      </BoardEpicContext.Provider>
     </div>
   );
 }
 
 function Column({
   status,
-  tasks,
+  lanes,
   folded,
   foldable,
   onToggle,
@@ -187,7 +266,7 @@ function Column({
   setAdding,
 }: {
   status: TaskStatus;
-  tasks: Task[];
+  lanes: Lane[];
   folded: boolean;
   foldable: boolean;
   onToggle: () => void;
@@ -195,8 +274,9 @@ function Column({
   setAdding: (on: boolean) => void;
 }) {
   const { t } = useTranslation();
-  const { setNodeRef, isOver } = useDroppable({ id: columnKey(status) });
   const { project, canWrite } = useShell();
+  const count = lanes.reduce((n, lane) => n + lane.tasks.length, 0);
+  const split = lanes.length > 1;
   const qc = useQueryClient();
 
   const archiveDone = async () => {
@@ -205,7 +285,13 @@ function Column({
   };
 
   return (
-    <section data-part="column" data-status={status} className="flex min-h-0 min-w-0 flex-col md:border-r md:border-line md:last:border-r-0">
+    <section
+      data-part="column"
+      data-status={status}
+      // With custom columns (#26) the status spans one board column per part (side by side from md).
+      style={split ? { gridColumn: `span ${lanes.length}` } : undefined}
+      className="flex min-h-0 min-w-0 flex-col md:border-r md:border-line md:last:border-r-0"
+    >
       {/* Title (folds on phones), then fixed cells from the right: add, count; archive sits before them. */}
       <header data-part="column-head" className="sticky top-0 z-10 flex h-11 shrink-0 items-center rule-b bg-bg pr-1 pl-4 md:static md:mx-2.5 md:h-[38px] md:px-0 md:touch:h-11">
         {foldable ? (
@@ -216,29 +302,61 @@ function Column({
         ) : (
           <h2 className="caps min-w-0 flex-1 truncate">{t(`taskStatus.${status}`)}</h2>
         )}
-        {canWrite && status === "done" && tasks.length > 0 && (
+        {canWrite && status === "done" && count > 0 && (
           <IconButton label={t("archive.archiveDone")} onClick={archiveDone}>
             <Archive className="size-4" />
           </IconButton>
         )}
-        <span className="w-7 shrink-0 text-right text-fg-3">{tasks.length}</span>
+        <span className="w-7 shrink-0 text-right text-fg-3">{count}</span>
         {canWrite && (
           <IconButton label={t("board.addTicket")} onClick={() => setAdding(true)} className="ml-1 md:-mr-1.5">
             <Plus className="size-4" />
           </IconButton>
         )}
       </header>
-      {!folded && (
-        <div ref={setNodeRef} data-part="column-body" data-over={isOver || undefined} className={clsx("min-h-6 md:scroll-thin md:min-h-0 md:flex-1 md:overflow-y-auto", isOver && "bg-sunk")}>
-          {adding && <NewTicket status={status} onDone={() => setAdding(false)} />}
-          <SortableContext items={tasks.map((x) => taskKey(x.id))} strategy={verticalListSortingStrategy}>
-            {tasks.map((task) => (
-              <TaskCard key={task.id} task={task} done={status === "done"} />
+      {!folded &&
+        (split ? (
+          <div data-part="column-lanes" className="md:flex md:min-h-0 md:flex-1">
+            {lanes.map((lane) => (
+              <LaneBody key={lane.key} lane={lane} split adding={adding && lane.column === null} setAdding={setAdding} />
             ))}
-          </SortableContext>
-        </div>
-      )}
+          </div>
+        ) : (
+          <LaneBody lane={lanes[0]} split={false} adding={adding} setAdding={setAdding} />
+        ))}
     </section>
+  );
+}
+
+/** The cards of one part of a status; with custom columns, each part has a small head with its name and count. */
+function LaneBody({ lane, split, adding, setAdding }: { lane: Lane; split: boolean; adding: boolean; setAdding: (on: boolean) => void }) {
+  const { t } = useTranslation();
+  const { setNodeRef, isOver } = useDroppable({ id: lane.key });
+  const body = (
+    <div
+      ref={setNodeRef}
+      data-part="column-body"
+      data-column={lane.column?.id}
+      data-over={isOver || undefined}
+      className={clsx("min-h-6 md:scroll-thin md:min-h-0 md:flex-1 md:overflow-y-auto", isOver && "bg-sunk")}
+    >
+      {adding && <NewTicket status={lane.status} onDone={() => setAdding(false)} />}
+      <SortableContext items={lane.tasks.map((x) => taskKey(x.id))} strategy={verticalListSortingStrategy}>
+        {lane.tasks.map((task) => (
+          <TaskCard key={task.id} task={task} done={lane.status === "done"} />
+        ))}
+      </SortableContext>
+    </div>
+  );
+  if (!split) return body;
+  return (
+    <div data-part="column-lane" className="flex min-w-0 flex-col md:min-h-0 md:flex-1 md:basis-0 md:border-l md:border-line md:first:border-l-0">
+      <div data-part="lane-head" className="flex h-8 shrink-0 items-center gap-1.5 rule-b pr-4 pl-6 text-fg-2 md:mx-2.5 md:px-0">
+        <span className="min-w-0 flex-1 truncate">{lane.column ? lane.column.name : t("board.columns.plain")}</span>
+        <span className="w-7 shrink-0 text-right text-fg-3">{lane.tasks.length}</span>
+      </div>
+      {body}
+    </div>
   );
 }
 
@@ -247,12 +365,14 @@ function NewTicket({ status, onDone }: { status: TaskStatus; onDone: () => void 
   const { project, openTask } = useShell();
   const qc = useQueryClient();
   const [title, setTitle] = useState("");
+  const [preferred, setPreferred] = useState<number | null>(null);
+  const [epic, setEpic] = useState<number | null>(useContext(BoardEpicContext));
   const field = useRef<HTMLTextAreaElement>(null);
   useAutoGrow(field, title);
 
   const create = async (open: boolean) => {
     if (!title.trim()) return onDone();
-    const task = await api.post<Task>(`/projects/${project.id}/tasks`, { title: title.trim(), status });
+    const task = await api.post<Task>(`/projects/${project.id}/tasks`, { title: title.trim(), status, preferred_agent_id: preferred, epic_id: epic });
     qc.invalidateQueries({ queryKey: qk.tasks(project.id) });
     setTitle("");
     if (open) {
@@ -270,7 +390,11 @@ function NewTicket({ status, onDone }: { status: TaskStatus; onDone: () => void 
   };
 
   return (
-    <div data-part="new-ticket" className="border-b border-line bg-sunk px-4 py-2.5 ring-2 ring-fg ring-inset md:px-2.5">
+    <div
+      data-part="new-ticket"
+      // Closes when focus leaves the row with no title, not when it moves to the member picker.
+      onBlur={(e) => !title.trim() && !e.currentTarget.contains(e.relatedTarget) && onDone()}
+      className="border-b border-line bg-sunk px-4 py-2.5 ring-2 ring-fg ring-inset md:px-2.5">
       <textarea
         ref={field}
         autoFocus
@@ -278,11 +402,30 @@ function NewTicket({ status, onDone }: { status: TaskStatus; onDone: () => void 
         value={title}
         onChange={(e) => setTitle(e.target.value)}
         onKeyDown={onKey}
-        onBlur={() => !title.trim() && onDone()}
         placeholder={t("board.newTicketPlaceholder")}
         aria-label={t("board.newTicketPlaceholder")}
         className="scroll-thin block max-h-48 w-full resize-none bg-transparent outline-none"
       />
+      <div className="mt-1 flex flex-wrap items-center gap-2">
+        <span className="text-fg-3">{t("ticket.preferred")}</span>
+        <PreferredMemberSelect
+          value={preferred}
+          onChange={(id) => {
+            setPreferred(id);
+            field.current?.focus();
+          }}
+          className="w-40"
+        />
+        <span className="text-fg-3">{t("epics.epic")}</span>
+        <EpicSelect
+          value={epic}
+          onChange={(id) => {
+            setEpic(id);
+            field.current?.focus();
+          }}
+          className="w-40"
+        />
+      </div>
       <p className="text-fg-3 touch:hidden">{t("board.newTicketKeys")}</p>
     </div>
   );

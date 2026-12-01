@@ -4,6 +4,8 @@ Revision ID: 0061
 Revises: 0060
 """
 from alembic import op
+
+from plainboard.migrations.constraints import drop_foreign_keys
 import sqlalchemy as sa
 
 revision = "0061"
@@ -22,6 +24,6 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     with op.batch_alter_table("accounts") as batch:
-        batch.drop_constraint("fk_accounts_owner_id", type_="foreignkey")
+        drop_foreign_keys(batch, "accounts", "owner_id")
         for column in ("shared_with", "share", "owner_id"):
             batch.drop_column(column)

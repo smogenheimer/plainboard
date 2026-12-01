@@ -10,6 +10,7 @@ from plainboard_protocol import SCRATCH
 
 from ..models import Agent, AgentNote, Assignment, Attachment, Comment, Decision, DecisionStatus, Note, Project, Repository, Task
 from ..services import customer_texts as customer_text_service
+from ..services import proof as proof_service
 from ..services.timing import duration
 from ..services.util import truncate
 
@@ -328,10 +329,19 @@ How you work:
 - Only long or detail-heavy work needs the scratchpad (most don't): it survives context compression; the report is what counts.
 - If you installed a tool the project will keep needing, name the commands in your report. If the user
   has to decide something, say so in your report: the manager asks them.
+- Noticed something worth doing outside your assignment? suggest_idea puts it into the project's Ideas
+  for the user, at most one or two per assignment and only after search_history finds no such idea.
+  Nothing starts from an idea: the user hands ideas over.
 - To show the user an image or file in your chat, use send_files. Files for the user's review (e.g.
   design proposals): attach them with attach_file and name the attachment ids in your report.
   Attachments marked "for the user's review" are not input for your work.
-- Refer to tickets as #<number>: the user can click that. Write pull requests as PR #<number>."""
+- Refer to tickets as #<number>: the user can click that. Write pull requests as PR #<number>.
+- Driving a UI (browser, Playwright, screenshots): a UI sequence you need a second time becomes a
+  script in your scratch folder (ui-scripts/), written the first time you do it by hand, then only run.
+  Look for an existing script there before writing new steps. Each script checks its own result and
+  prints one line, `ok …` or what failed and where, and fails clearly when the layout changed. Read text,
+  not pixels: extract the text you need; take screenshots only when a step fails or the ticket or
+  assignment asks for one as evidence."""
 
 ENV_GUIDE = """\
 Environment: Linux container with full shell access and passwordless sudo. If a tool is missing, install
@@ -490,6 +500,7 @@ SECTION_TITLES = {
     "guide": "How you work",
     "customer_languages": "Customer languages",
     "backlog": "Backlog",
+    "board_columns": "Board columns",
     "checks": "Check runs",
     "environment": "Environment",
     "repositories": "Your repositories",
@@ -518,6 +529,7 @@ def system_prompt_sections(
     secrets: list[tuple[str, str]] | None = None,
     own_notes: list[AgentNote] | None = None,
     people: list[tuple[str, str]] | None = None,
+    board_columns: str = "",
 ) -> dict[str, str]:
     """The system prompt as named sections (ordered), so changes can be detected per section."""
     my_repos = my_repos or []
@@ -533,6 +545,8 @@ def system_prompt_sections(
     if agent.is_manager:
         sections["customer_languages"] = customer_languages_rule(project)
         sections["backlog"] = BACKLOG_NEXT if project.continue_with_backlog else BACKLOG_LATER
+        if board_columns:
+            sections["board_columns"] = board_columns
     elif my_repos and project.fast_checks:
         sections["checks"] = FAST_CHECKS
     if project.workspace_path:
@@ -609,10 +623,21 @@ def ticket_brief(
     decisions: list[Decision] | None = None,
     comment_total: int | None = None,
     project: Project | None = None,
+    column: str = "",
+    epic: str = "",
 ) -> str:
-    lines = [f"Ticket #{task.number}: {task.title}", f"Status: {task.status}{' (archived)' if task.archived_at else ''} | Priority: {task.priority}" + (f" | Labels: {', '.join(task.labels)}" if task.labels else "")]
+    lines = [f"Ticket #{task.number}: {task.title}", f"Status: {task.status}{f' (column: {column})' if column else ''}{' (archived)' if task.archived_at else ''} | Priority: {task.priority}" + (f" | Labels: {', '.join(task.labels)}" if task.labels else "")]
+    if epic:
+        lines.append(epic)
+    if task.preferred_agent_id:
+        lines.append(f"Preferred member: {names.get(task.preferred_agent_id, '?')} (a wish: the manager gives it to them when it starts, or to someone else if they are busy for long)")
     if task.description:
         lines += ["", task.description.strip()]
+    if task.test_steps.strip():
+        lines += ["", "Test steps:", task.test_steps.strip()]
+    if task.needs_visual_proof:
+        lack = proof_service.missing(task, attachments)
+        lines += ["", "Needs visual proof: " + (f"{' and '.join(lack)} picture missing ({proof_service.RULE})" if lack else "before and after pictures attached")]
     if task.customer_title:
         lang = f", {customer_text_service.default(project)}" if project else ""
         lines += ["", f"For customers (public{lang}): {task.customer_title}" + (f" - {task.customer_description}" if task.customer_description else "")]
@@ -692,9 +717,17 @@ def assignment_prompt(assignment: Assignment, from_name: str, ticket: Task | Non
         if ticket and state.strip()
         else ""
     )
+    work = ticket if ticket and not (assignment.landing_id or assignment.train_id) else None  # a repair is about its branches
+    steps = f"Test steps of ticket #{ticket.number}:\n{ticket.test_steps.strip()}\n\n" if work and work.test_steps.strip() else ""
+    proof = ""
+    if work and work.needs_visual_proof:
+        proof = (
+            f"Ticket #{ticket.number} needs visual proof: before you change code, attach a picture of the reproduced state named before-….png (attach_file), "
+            "and when done one of the result named after-….png. Look at both yourself and check that they show the change before you hand over.\n\n"
+        )
     return (
         f"Assignment #{assignment.id} from {from_name}{ref}: {assignment.title}\n\n"
-        f"{assignment.instructions.strip()}\n\n{stands}"
+        f"{assignment.instructions.strip()}\n\n{stands}{steps}{proof}"
         "It is yours until it is finished. Work lean: no tests, visual checks or extra verification unless asked for "
         "above or in your notes. Where something is unclear, decide and name the assumption. "
         "When finished, reply with your short report (it is sent back automatically)."
@@ -863,6 +896,39 @@ def returned_instructions(branch: str, by: str, reason: str, round_no: int, max_
     )
 
 
+def area_review_instructions(repo: str, branch: str, base: str, head: str, author: str, why: str, files: list[str], round_no: int) -> str:
+    """The assignment of an area reviewer (#29) for a risky branch."""
+    risky = {
+        "paths": "it touches risky paths of your area",
+        "unread": "PlainBoard could not read which paths it changes, and it may touch your area. If it does not, approve",
+    }.get(why, "its assignment was delegated as risky and it touches your area")
+    listed = f"\nPaths of your area it changes: {', '.join(files)}" if files else ""
+    second = " This is the second look you asked for: check that the repair answers your findings." if round_no > 1 else ""
+    return (
+        f"Review branch {branch} of {repo} by {author} before it lands: {risky}.{second}{listed}\n"
+        f"Your verdict is on commit {head}, not on later pushes. The diff: in your clone of {repo}, git fetch origin && git diff origin/{base}...{head}. "
+        "The ticket says what it is for.\n"
+        "Look for what would hurt once it is on the base branch: bugs, security holes, data loss, migrations that break. Verify every finding against "
+        "the code or by running it, and drop what you cannot confirm. Change nothing on the branch yourself.\n"
+        f"Then give your verdict once, with all findings at once: review_verdict(repository={repo}, branch={branch}, approve=true), or approve=false with "
+        "all findings. This is one round: the author gets all of them as one repair, and the branch lands after it without another review, unless "
+        "you set review_again=true because you must see the repair. The branch waits for your verdict, nobody else's."
+    )
+
+
+def review_findings_instructions(branch: str, findings: list[tuple[str, str]], again: bool) -> str:
+    listed = "\n\n".join(f"From {name}:\n{text.strip()}" for name, text in findings)
+    after = (
+        "Your branch is reviewed again after this repair."
+        if again
+        else "It lands after this repair's checks without another review: answer every point now."
+    )
+    return (
+        f"The area review of your branch {branch} found the points below. Fix all of them, see with the fastest check that covers them that they are "
+        f"fixed, push to the same branch and hand it over with merge_when_green. {after} If you think a point is wrong, say why in your report.\n\n{listed}"
+    )
+
+
 def conflict_instructions(branch: str, base: str, files: list[str] | None = None) -> str:
     named = f" It conflicts in: {', '.join(files)}." if files else ""
     return (
@@ -905,6 +971,14 @@ def held_for_message(branches: list[str]) -> str:
     return (
         f"PlainBoard holds your branch{'' if one else 'es'} {named} because of this message: {'it does' if one else 'they do'} not land until you hand "
         f"{'it' if one else 'each'} over again with merge_when_green: after pushing what the message asks for, or unchanged to confirm it may land as it is."
+    )
+
+
+def pushed_after_hand_over(branch: str, head: str) -> str:
+    """To the author of a branch that was pushed to after its hand-over, in a repository with area reviewers (#29, reviews.moved)."""
+    return (
+        f"Commit {head[:10]} was pushed to your branch {branch} after you handed it over. PlainBoard holds it: it does not land until you hand it over "
+        "again with merge_when_green, once it has what should land."
     )
 
 
@@ -1072,6 +1146,13 @@ def in_flight_block(lines: list[str], more: int) -> str:
         return "In flight: nothing. No assignment is open and no branch is on its way to the base branch."
     tail = f"\n(+{more} more: list_assignments)" if more else ""
     return "In flight (already ordered: don't delegate these again, their reports come by themselves):\n" + "\n".join(lines) + tail
+
+
+def preferred_line(items: list[str]) -> str:
+    """For the manager's turn: open tickets that name a preferred member (#30)."""
+    if not items:
+        return ""
+    return f"Preferred members of open tickets (a wish: delegate to them when the ticket starts, to someone else only if they are busy for long): {', '.join(items)}."
 
 
 def red_bases_block(lines: list[str]) -> str:

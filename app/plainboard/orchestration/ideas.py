@@ -35,9 +35,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..events import bus
 from ..models import Agent, Idea, IdeaChange, IdeaStatus, Project, Run, RunStatus, RunTrigger, utcnow
 from ..services import accounts as account_service
-from ..services import limits as limits_service
 from ..services import agents as agent_service
 from ..services import ideas as idea_service
+from ..services import limits as limits_service
 from ..services import settings as settings_service
 from ..schemas import IdeaModelBlocked
 from ..services.util import truncate
@@ -288,7 +288,7 @@ class Ideas:
             return await idea_service.resolve_conflict(s, idea, option_index, author), ""
         answer = await idea_service.take_answer(s, idea, option_index, text)
         prompt = await idea_service.intent_prompt(s, project, "", draft=idea, answer=answer)
-        data, error = await self._ask(s, project, idea_service.INTENT_SYSTEM, prompt)
+        data, error = await self._ask(s, project, idea_service.INTENT_SYSTEM, prompt, waits=True)
         change = await idea_service.apply_intent(s, project.id, data, answer, author, draft=idea)
         self.sort_soon(project.id)
         return change, error if data is None else ""
@@ -317,8 +317,9 @@ class Ideas:
         except Exception:
             return []
 
-    async def _ask(self, s: AsyncSession, project: Project, system: str, prompt: str) -> tuple[dict | None, str]:
-        """The model's JSON answer, or None and why not. ``s`` is committed before the call; the cost is stored."""
+    async def _ask(self, s: AsyncSession, project: Project, system: str, prompt: str, *, waits: bool = False) -> tuple[dict | None, str]:
+        """The model's JSON answer, or None and why not. ``s`` is committed before the call; the cost is stored.
+        ``waits``: a person waits for it (their answer), so the Plain Budget does not hold it, only the real limits."""
         provider, model, effort = await self.choice(s, project)
         manager = await agent_service.get_manager(s, project.id)
         where = self.runs.runners.where(project.id)
@@ -329,10 +330,12 @@ class Ideas:
             if why:
                 self._shut.add(project.id)
             why = why or await account_service.not_signed_in(s, provider, manager, where)
-        elif account_service.kept_back(account, await limits_service.windows(s), manager, model):
+        elif waits and account_service.kept_back(account, await limits_service.windows(s), manager, model):
             why = "Every subscription is at least 95 % used; the rest is kept for the supervisor."
+        elif not waits and await account_service.held_back(s, account, manager, model):
+            why = "Every subscription is over its Plain Budget or at least 95 % used; the rest is kept for the supervisor."
             self._reserved.add(project.id)  # sorted once there is room again (``sort_left``)
-        else:
+        elif not waits:  # a person's answer under the budget says nothing about room for the background work
             self._reserved.discard(project.id)
         if not why:
             self._shut.discard(project.id)

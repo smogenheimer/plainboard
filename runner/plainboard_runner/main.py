@@ -15,7 +15,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import Response, StreamingResponse
-from plainboard_protocol import ACCOUNT_KEY_PATTERN, DEFAULT_ACCOUNT, BranchRef, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CommitRef, CompletionResult, CompletionSpec, Credentials, DeleteSpec, ErrorEvent, NoticesReadEvent, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, JobPort, JobTiming, JobSpec, JobState, LeftoverResult, LeftoverSpec, LimitsEvent, MachineUsage, ProjectFiles, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, files_digest, PullRequestCheck, PullRequestRef, PullRequestState, RepoSpec, RerunRef, RunSpec, SkillFetch, TidyResult, TidySpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamRef, UpstreamState
+from plainboard_protocol import ACCOUNT_KEY_PATTERN, DEFAULT_ACCOUNT, BranchRef, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CommitRef, CompletionResult, CompletionSpec, Credentials, DeleteSpec, ErrorEvent, NoticesReadEvent, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, JobPort, JobTiming, JobSpec, JobState, LeftoverResult, LeftoverSpec, LimitsEvent, MachineUsage, ProjectFiles, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, files_digest, PullRequestCheck, PullRequestComment, PullRequestRef, PullRequestState, RepoSpec, RerunRef, RunSpec, SkillFetch, TidyResult, TidySpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamRef, UpstreamState
 from pydantic import BaseModel, Field
 
 from . import cleanup
@@ -610,7 +610,16 @@ async def github_create_repo(body: NewGitHubRepo) -> GitHubReposResult:
 async def github_pull_request(ref: PullRequestRef) -> PullRequestState:
     """State and checks of a pull request, for the app's watcher."""
     try:
-        return await github.pull_request(ref.credentials, ref.repo, ref.number)
+        return await github.pull_request(ref.credentials, ref.repo, ref.number, reviews=ref.reviews)
+    except (WorkspaceError, ValueError) as exc:
+        raise HTTPException(502, str(exc)[:600]) from exc
+
+
+@app.post("/github/pull-request/comments")
+async def github_review_comments(ref: PullRequestRef) -> list[PullRequestComment]:
+    """The inline review comments of a pull request: gathered for one repair when a required approver asks for changes (#28)."""
+    try:
+        return await github.review_comments(ref.credentials, ref.repo, ref.number)
     except (WorkspaceError, ValueError) as exc:
         raise HTTPException(502, str(exc)[:600]) from exc
 
@@ -665,7 +674,7 @@ async def github_merge(ref: MergeRequest) -> CheckResult:
             if ref.branch and await github.merged_soon(ref.credentials, ref.repo, ref.number):
                 await trains.delete_branches(ref.credentials, ref.remote, ref.key, {ref.branch: ref.head_sha})
             return CheckResult(ok=True, detail="fast-forward")
-    result = await github.merge(ref.credentials, ref.repo, ref.number, ref.methods)
+    result = await github.merge(ref.credentials, ref.repo, ref.number, ref.methods, ref.head_sha)
     if result.ok and ref.key and ref.remote and ref.delete_branches:
         await trains.delete_branches(ref.credentials, ref.remote, ref.key, ref.delete_branches)
     if result.ok and result.detail == "squash" and ref.key and ref.remote and ref.base and ref.head_sha and ref.restack:
@@ -682,6 +691,11 @@ async def github_close(ref: PullRequestRef) -> dict[str, bool]:
     return {"closed": await github.close(ref.credentials, ref.repo, ref.number)}
 
 
+@app.post("/github/pull-request/ready")
+async def github_ready(ref: PullRequestRef) -> dict[str, bool]:
+    return {"ready": await github.ready(ref.credentials, ref.repo, ref.number)}
+
+
 @app.post("/trains", response_model=TrainResult)
 async def assemble_train(spec: TrainSpec) -> TrainResult:
     """Merge finished branches into one, so one check run covers all of them. With ``github`` the
@@ -690,7 +704,7 @@ async def assemble_train(spec: TrainSpec) -> TrainResult:
         result = await trains.assemble(spec)
         if spec.github and result.merged:
             title = spec.title or f"Land {len(result.merged)} branches"
-            result.number, result.url = await github.open_pull_request(spec.credentials, spec.github, result.base, spec.branch, title, spec.body)
+            result.number, result.url = await github.open_pull_request(spec.credentials, spec.github, result.base, spec.branch, title, spec.body, draft=spec.draft)
         return result
     except (WorkspaceError, ValueError, OSError) as exc:
         raise HTTPException(502, str(exc)[:600]) from exc

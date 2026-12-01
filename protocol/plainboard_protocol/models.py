@@ -446,6 +446,26 @@ class PullRequestRef(BaseModel):
     credentials: Credentials
     repo: str = Field(pattern=r"^[\w.-]+/[\w.-]+$")  # owner/name
     number: int = Field(ge=1)
+    reviews: bool = False  # also its reviews (PullRequestState.reviews): for a repository that waits for approvers (#28)
+
+
+class PullRequestReview(BaseModel):
+    """A submitted review of a pull request: who, what (APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED) and on which commit."""
+
+    login: str
+    state: str
+    commit: str = ""
+    body: str = ""
+
+
+class PullRequestComment(BaseModel):
+    """An inline review comment of a pull request."""
+
+    login: str
+    path: str = ""
+    line: int | None = None
+    commit: str = ""
+    body: str = ""
 
 
 class PullRequestCheck(BaseModel):
@@ -462,7 +482,9 @@ class PullRequestState(BaseModel):
     branch: str = ""  # the branch the pull request comes from
     url: str = ""
     title: str = ""
+    draft: bool = False  # still a draft (TrainSpec.draft)
     checks: list[PullRequestCheck] = Field(default_factory=list)
+    reviews: list[PullRequestReview] = Field(default_factory=list)  # only when asked for (PullRequestRef.reviews), oldest first
 
 
 class RerunRef(BaseModel):
@@ -620,6 +642,8 @@ class TrainSpec(BaseModel):
     members: list[str]  # branches, in the order they are merged
     # Leave a branch out while its head is still this commit: it failed like this before.
     skip_unchanged: dict[str, str] = Field(default_factory=dict)
+    # Lands only with this commit, the one its area review approved: with another head it is left out (TrainResult.moved).
+    reviewed: dict[str, str] = Field(default_factory=dict)
     # Files in which an author resolves a conflict right now. A member that changes one of them is
     # left out: landing it would undo that work before it is back.
     busy_files: list[str] = Field(default_factory=list)
@@ -628,6 +652,9 @@ class TrainSpec(BaseModel):
     github: str | None = Field(default=None, pattern=r"^[\w.-]+/[\w.-]+$")
     title: str = ""
     body: str = ""
+    # Open the pull request as a draft, which nobody can merge on GitHub: a train checked by its command whose pull
+    # request is there only for its required approvers (#28). It lands by PlainBoard's push, after its check and approvals.
+    draft: bool = False
 
 
 class ChangedFile(BaseModel):
@@ -665,6 +692,7 @@ class TrainResult(BaseModel):
     conflict_files: dict[str, list[str]] = Field(default_factory=dict)  # branch -> the files it conflicts in
     missing: list[str] = Field(default_factory=list)  # not on the remote
     unchanged: list[str] = Field(default_factory=list)  # left out: see TrainSpec.skip_unchanged
+    moved: dict[str, str] = Field(default_factory=dict)  # left out, branch -> its head: not the commit TrainSpec.reviewed names
     landed: list[str] = Field(default_factory=list)  # already contained in the base branch
     summaries: dict[str, BranchSummary] = Field(default_factory=dict)  # merged branch -> what it adds (#31)
 

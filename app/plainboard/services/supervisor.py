@@ -306,7 +306,7 @@ async def carry_out(
                 raise ServiceError("That request is no longer open")
             await decision_service.respond(
                 session, runs, decision, option_index=data.get("option"), text=data.get("text") or "", author=author,
-                attachment_ids=attachment_ids, shown_only=shown_only,
+                attachment_ids=attachment_ids, shown_only=shown_only, user=user,
             )
             result = f"Answered R{decision.id}"
         elif proposal.kind == "message":

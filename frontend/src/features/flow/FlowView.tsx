@@ -1,9 +1,9 @@
 import clsx from "clsx";
-import { ArrowRight, ChevronRight, Radio } from "lucide-react";
+import { ArrowRight, ArrowUpRight, ChevronRight, Radio } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { useFlowHistory } from "../../api/queries";
-import type { FlowHistoryItem } from "../../api/types";
+import { useFlowHistory, useLandAnyway, useLandWithoutReview } from "../../api/queries";
+import type { FlowHistoryItem, FlowTrain } from "../../api/types";
 import { Badge, Button, EmptyState, PageHead, Segmented, Spinner } from "../../components/ui";
 import { formatDateTime } from "../../lib/format";
 import { useSince } from "../../lib/time";
@@ -49,6 +49,43 @@ function Stages({ m }: { m: FlowModel }) {
           {i < items.length - 1 && <ArrowRight className="size-3.5 text-fg-3" />}
         </div>
       ))}
+    </div>
+  );
+}
+
+/** A train that passed its checks and waits for its required approvers on GitHub (#28); its project's owner can let it land without them. */
+function ApprovalWait({ train }: { train: FlowTrain }) {
+  const { t } = useTranslation();
+  const { project, isOwner } = useShell();
+  const land = useLandAnyway(project.id);
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1" data-part="flow-approval">
+      <span className="text-fg-2">{t("flow.approvalWaits", { who: (train.approval_waits ?? []).join(", ") })}</span>
+      {train.url && (
+        <a href={train.url} target="_blank" rel="noreferrer" className="inline-flex items-center underline">
+          {t("flow.approvalOpen")} <ArrowUpRight className="size-3" />
+        </a>
+      )}
+      {isOwner && (
+        <Button size="sm" onClick={() => land.mutate(train.id)} disabled={land.isPending}>
+          {t("flow.landAnyway")}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+/** A risky branch that waits for its area review (#29); its project's owner can let it land without it. */
+function ReviewWait({ landingId, className = "px-2.5 pb-2" }: { landingId: number; className?: string }) {
+  const { t } = useTranslation();
+  const { project, isOwner } = useShell();
+  const land = useLandWithoutReview(project.id);
+  if (!isOwner) return null;
+  return (
+    <div className={className} data-part="flow-review">
+      <Button size="sm" onClick={() => land.mutate(landingId)} disabled={land.isPending}>
+        {t("flow.landAnyway")}
+      </Button>
     </div>
   );
 }
@@ -154,20 +191,27 @@ export function FlowView() {
 
                 <Lane title={t("flow.handed")} count={handed.length}>
                   {handed.map((l) => (
-                    <button key={l.id} type="button" onClick={() => l.task_id && openTask(l.task_id)} className={clsx(ROW, "w-full text-left", l.status === "waiting" ? "hover:bg-sunk" : "bg-sunk")}>
-                      {l.status === "waiting" && !l.held ? <Mark kind="plan" /> : <Mark kind="you" />}
-                      <span className="min-w-0">
-                        <Branch name={l.branch} />
-                        <span className="flex min-w-0 items-center gap-1.5 text-fg-2">
-                          <Held branch={l} />
-                          <span className="truncate">
-                            {l.task_number ? `#${l.task_number} · ` : ""}
-                            {l.held ? t("flow.state.held") : t(`flow.state.${l.status}`, { count: l.failures })}
+                    <div key={l.id}>
+                      <button type="button" onClick={() => l.task_id && openTask(l.task_id)} className={clsx(ROW, "w-full text-left", l.status === "waiting" ? "hover:bg-sunk" : "bg-sunk")}>
+                        {l.status === "waiting" && !l.held ? <Mark kind="plan" /> : <Mark kind="you" />}
+                        <span className="min-w-0">
+                          <Branch name={l.branch} />
+                          <span className="flex min-w-0 items-center gap-1.5 text-fg-2">
+                            <Held branch={l} />
+                            <span className="truncate">
+                              {l.task_number ? `#${l.task_number} · ` : ""}
+                              {l.held === "review"
+                                ? t("flow.state.review", { who: (l.review_waits ?? []).join(", ") })
+                                : l.held
+                                  ? t("flow.state.held")
+                                  : t(`flow.state.${l.status}`, { count: l.failures })}
+                            </span>
                           </span>
                         </span>
-                      </span>
-                      <span className="text-fg-3">{since(l.since)}</span>
-                    </button>
+                        <span className="text-fg-3">{since(l.since)}</span>
+                      </button>
+                      {l.held === "review" && <ReviewWait landingId={l.id} />}
+                    </div>
                   ))}
                   {handed.length === 0 && <Empty>{t("flow.noneHanded")}</Empty>}
                 </Lane>
@@ -192,15 +236,22 @@ export function FlowView() {
                           </div>
                         </>
                       )}
+                      {!!train.approval_waits?.length && <ApprovalWait train={train} />}
                       {train.repaired_group && <p className="mt-1 text-fg-3">{t("flow.repairedGroup")}</p>}
                       <div className="mt-2 space-y-1.5">
-                        {train.branches.map((name) => (
-                          <div key={name} className="flex min-w-0 items-center gap-2">
-                            <Who agent={agentById(m.branchByName(repo.id, name)?.agent_id)} className="shrink-0" />
-                            <Branch name={name} className="flex-1" />
-                            <Held branch={m.branchByName(repo.id, name)} />
-                          </div>
-                        ))}
+                        {train.branches.map((name) => {
+                          const branch = m.branchByName(repo.id, name);
+                          return (
+                            <div key={name}>
+                              <div className="flex min-w-0 items-center gap-2">
+                                <Who agent={agentById(branch?.agent_id)} className="shrink-0" />
+                                <Branch name={name} className="flex-1" />
+                                <Held branch={branch} />
+                              </div>
+                              {branch?.held === "review" && <ReviewWait landingId={branch.id} className="pt-1" />}
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   ))}

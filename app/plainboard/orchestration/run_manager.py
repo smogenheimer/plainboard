@@ -255,7 +255,11 @@ class RunManager:
         self._missing: dict[int, float] = {}  # running turn -> since when the runner does not list it
         self._lost: set[int] = set()  # turns being ended because the runner lost them
         self._limits_asked = 0.0
+        # The last full, strict reading (``read_limits_now`` with a timeout): a background one skips fresh accounts, and a
+        # non-strict one hides a failure (empty results), so neither spares a person's button a reading.
+        self._limits_read = 0.0
         self._limits_task: asyncio.Task[None] | None = None
+        self._limits_failed = ""  # why the last reading a person asked for failed
         self._sign_ins_asked = 0.0
         self._fresh_asked = 0.0
         self._sign_in_tasks: set[asyncio.Task[None]] = set()
@@ -1193,8 +1197,8 @@ class RunManager:
                 if account is None and (why := await account_service.shut_out(s, manager.provider, manager)):
                     log.info("Skipping ticket state for %s: %s", task_id, why)
                     return
-                if account_service.kept_back(account, await limits_service.windows(s), manager, manager.summary_model):
-                    return  # the rest is the supervisor's; written later
+                if await account_service.held_back(s, account, manager, manager.summary_model):
+                    return  # the rest is the supervisor's, or over its Plain Budget; written later
                 values = await settings_service.get_all(s)
                 credentials = settings_service.credentials(values, account=account_service.fields(account))
                 before = await ticket_state.text_for(s, task.id)
@@ -1260,15 +1264,46 @@ class RunManager:
         except Exception:
             log.warning("Could not refresh limits for account %s", account_id, exc_info=True)
 
-    async def read_limits_now(self) -> None:
+    async def read_limits_now(self, min_gap: float = 0, timeout: float | None = None) -> None:
         """Read the plan limits of every subscription at once, also of those that reported a moment
-        ago: a plan topped up shows only in a new reading (the limit pause ends with it)."""
+        ago: a plan topped up shows only in a new reading (the limit pause ends with it).
+        ``min_gap``: seconds since the last reading below which none is made (a person's button).
+        ``timeout``: seconds after which ``RunnerError`` is raised (the reading goes on in the background); with
+        it a reading that fails raises too, also again within ``min_gap`` (the person learns it, not stale values)."""
+        strict = timeout is not None
+        deadline = time.monotonic() + timeout if strict else None  # one wait in all, also across the reading it waits for first
         if self._limits_task and not self._limits_task.done():
-            await asyncio.gather(self._limits_task, return_exceptions=True)
+            await asyncio.wait([self._limits_task], timeout=timeout)
+            if not self._limits_task.done():
+                raise RunnerError("The runner did not answer in time")
+        if min_gap and self._limits_read and time.monotonic() - self._limits_read < min_gap:
+            if strict and self._limits_failed:
+                raise RunnerError(self._limits_failed)
+            return
         self._limits_asked = time.monotonic()
-        await self._refresh_limits(force=True)
+        if strict:
+            self._limits_read = self._limits_asked
+        task = self._limits_task = asyncio.create_task(self._read_limits(strict), name="limits-read")
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())  # one given up on is not "never retrieved"
+        try:
+            await asyncio.wait_for(asyncio.shield(task), None if deadline is None else max(0.0, deadline - time.monotonic()))
+        except asyncio.TimeoutError:
+            if not task.done():  # until the reading going on in the background ends (_read_limits)
+                self._limits_failed = "The runner did not answer in time"
+            raise RunnerError(self._limits_failed or "The runner did not answer in time") from None
 
-    async def _refresh_limits(self, force: bool = False) -> None:
+    async def _read_limits(self, strict: bool) -> None:
+        """A full reading that records its own outcome, also when the person stopped waiting for it."""
+        try:
+            await self._refresh_limits(force=True, strict=strict)
+        except Exception as exc:
+            if strict:
+                self._limits_failed = str(exc) or type(exc).__name__
+            raise
+        if strict:
+            self._limits_failed = ""
+
+    async def _refresh_limits(self, force: bool = False, strict: bool = False) -> None:
         async with self._sm() as s:
             values = await settings_service.get_all(s)
             # An account in use reports its limits with every turn, but not its plan.
@@ -1283,9 +1318,13 @@ class RunManager:
                 and (force or not (a.key in reported and a.key in (listed if a.provider in account_service.LISTED else planned) and (a.provider not in account_service.LISTED or a.models)))
             ]
             found = await asyncio.gather(
-                *(self.runner.limits(a.provider, settings_service.credentials(values, account=account_service.fields(a))) for a in accounts)
+                *(self.runner.limits(a.provider, settings_service.credentials(values, account=account_service.fields(a)), strict=strict) for a in accounts),
+                return_exceptions=True,
             )
+            failed = next((report for report in found if isinstance(report, BaseException)), None)
             for account, report in zip(accounts, found):
+                if isinstance(report, BaseException):  # the others' readings are kept; the failure is raised after them
+                    continue
                 # The plan first: a changed one forgets the old plan's limits, not the ones just read.
                 await limits_service.record_plan(s, account.key, report.plan, report.plan_size)
                 if report.windows:
@@ -1294,6 +1333,8 @@ class RunManager:
                     await s.commit()
             if any(account_service.kept_login(a) for a in accounts):
                 await self.keep_sign_ins(s, None)
+            if failed is not None:
+                raise failed
 
     async def wind_down(self, s: AsyncSession, agent: Agent, reason: str = "", *, jobs_end: bool = False) -> bool:
         """Let an agent finish safely: drop what it has not started and tell its running turn to wrap up.
@@ -2022,6 +2063,7 @@ class RunManager:
                     prompts.red_bases_block(await board_service.red_bases(s, project.id)),
                     prompts.board_check(await board_service.idle_in_progress(s, project.id)),
                     prompts.review_line(await board_service.unmarked_in_review(s, project.id)),
+                    prompts.preferred_line(await board_service.preferred_waiting(s, project.id)),
                     prompts.capacity_line(capacity),
                     prompts.team_todos_line(todo_counts),
                     prompts.ideas_line(await idea_service.count_open(s, project.id)),

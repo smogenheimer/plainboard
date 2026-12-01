@@ -30,6 +30,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from typing import Any
 
 from plainboard_protocol import RepoSpec
 from sqlalchemy import func, or_, select, update
@@ -63,8 +64,9 @@ UNREADABLE_GRACE_SECONDS = 600
 ACTIVE = (LandingStatus.WAITING, LandingStatus.TRAIN, LandingStatus.BACK)
 # Held branches (#96): a message to the author after the hand-over (MESSAGE), or the manager by hand (MANAGER).
 # NEXT: released by a new hand-over while on a train that has the commit from before: it lands with the next one.
-MESSAGE, MANAGER, NEXT = "message", "manager", "next"
-HELD = (MESSAGE, MANAGER)
+# REVIEW: a risky branch waits for its area review (#29, services/reviews.py).
+MESSAGE, MANAGER, NEXT, REVIEW = "message", "manager", "next", "review"
+HELD = (MESSAGE, MANAGER, REVIEW)
 HOLD_TELL_SECONDS = 2 * 3600  # held for a message this long without an answer: the manager hears it
 RUNNING_TRAINS = (TrainStatus.CHECKING, TrainStatus.BLOCKED)
 COMMAND, GITHUB = "command", "github"
@@ -125,6 +127,12 @@ def release(landing: Landing) -> None:
     landing.hold, landing.held_at, landing.hold_reason, landing.hold_told_at = "", None, "", None
 
 
+def repaired(landing: Landing, head_sha: str) -> bool:
+    """Whether a branch held after findings of its area review (#29) comes with another commit than the reviewed one."""
+    review = landing.review or {}
+    return review.get("state") == "findings" and bool(head_sha) and head_sha != review.get("head")
+
+
 async def hold_for_message(session: AsyncSession, agent_id: int, text: str, reason: str, now: datetime) -> list[Landing]:
     """Someone wrote to an agent while branches it handed over have not landed: they may be about to
     change (#95: a correction arrived after the hand-over). Those branches are held until the agent
@@ -132,15 +140,25 @@ async def hold_for_message(session: AsyncSession, agent_id: int, text: str, reas
     (#<number>) holds only the branches of those tickets, and none if it has none of them (#106: a
     message about other work must not stop finished branches). A message that names no ticket holds
     all of them. A branch the manager holds stays held by the manager."""
-    mine = list(await session.scalars(select(Landing).where(Landing.agent_id == agent_id, Landing.status.in_(ACTIVE), Landing.hold != MANAGER).order_by(Landing.id)))
+    mine = list(await session.scalars(select(Landing).where(Landing.agent_id == agent_id, Landing.status.in_(ACTIVE), Landing.hold.not_in((MANAGER, REVIEW))).order_by(Landing.id)))
     named = {int(n) for n in re.findall(r"#(\d+)", text)}
     if mine and named:
         numbers = dict((await session.execute(select(Task.id, Task.number).where(Task.id.in_([m.task_id for m in mine if m.task_id])))).all())
         mine = [m for m in mine if numbers.get(m.task_id or 0) in named]
-    for landing in mine:
-        hold(landing, MESSAGE, reason, now)
-    if mine:
-        await session.commit()
+    from contextlib import AsyncExitStack
+
+    from . import reviews as review_service  # it imports this module
+
+    async with AsyncExitStack() as locked:  # behind the lock the watcher checks a branch with before it lands it
+        for landing in mine:
+            await locked.enter_async_context(review_service.lock(landing.id))
+        for landing in mine:
+            await session.refresh(landing)
+        mine = [m for m in mine if m.status in ACTIVE and m.hold not in (MANAGER, REVIEW)]
+        for landing in mine:
+            hold(landing, MESSAGE, reason, now)
+        if mine:
+            await session.commit()
     return mine
 
 
@@ -154,19 +172,41 @@ async def held_long(session: AsyncSession, now: datetime, project_id: int | None
 
 async def hand_over(
     session: AsyncSession, repo: Repository, branch: str, head_sha: str, *, agent_id: int, task_id: int | None, fresh_start: bool, assignment_id: int | None = None,
-    releases: bool = False,
-) -> Landing:
+    releases: bool = False, area: Any = None,
+) -> tuple[Landing, list]:
     """Put a branch on the list for the next train. ``fresh_start`` (the manager hands it over, or
     it comes with new commits after it had landed) forgets its failed rounds. ``releases``: a hold
-    ends with this hand-over (see ``held``); on a train with another commit, it lands with the next one."""
+    ends with this hand-over (see ``held``); on a train with another commit, it lands with the next one.
+    ``area`` (reviews.Area): its area review (#29) is decided behind the branch's review lock, from its state there
+    (reviews.plan), and a round holds it in the same step, so it is never ready without it. Returns the branch and the
+    reviewers of a round that starts."""
+    from . import reviews as review_service  # it imports this module
+
     landing = await find(session, repo.id, branch)
+    if landing is None:
+        return await _hand_over(session, repo, branch, head_sha, None, agent_id, task_id, fresh_start, assignment_id, releases, area)
+    async with review_service.lock(landing.id):  # a verdict that comes in meanwhile reads this commit, or this hand-over reads it
+        await session.refresh(landing)
+        return await _hand_over(session, repo, branch, head_sha, landing, agent_id, task_id, fresh_start, assignment_id, releases, area)
+
+
+async def _hand_over(
+    session: AsyncSession, repo: Repository, branch: str, head_sha: str, landing: Landing | None, agent_id: int, task_id: int | None, fresh_start: bool,
+    assignment_id: int | None, releases: bool, area: Any,
+) -> tuple[Landing, list]:
+    from . import reviews as review_service  # it imports this module
+
+    known = landing if landing is not None and landing.status != LandingStatus.MERGED else None  # landed: handed over anew
+    picked, review, upcoming = await review_service.plan(session, known, head_sha, area) if area is not None else ([], None, None)
     # A held branch on a train keeps the commit that train checks (head_sha): released with another one, it
     # must not land with that train.
     checked = landing.head_sha if landing is not None and landing.status == LandingStatus.TRAIN and landing.hold else None
-    if landing is not None and landing.hold in HELD and releases:
+    if landing is not None and landing.hold in HELD and landing.hold != REVIEW and releases:  # a review ends with its verdict
         release(landing)
         if checked is not None and checked != head_sha:
             landing.hold = NEXT
+    elif landing is not None and landing.hold == REVIEW and repaired(landing, head_sha):
+        release(landing)  # its findings' repair: it lands after its checks, a second round only if asked for
     if landing is None or landing.status == LandingStatus.MERGED:
         landing = Landing(project_id=repo.project_id, repository_id=repo.id, branch=branch)
         session.add(landing)
@@ -183,8 +223,12 @@ async def hand_over(
     # together with the branches it failed with.
     if landing.status not in (LandingStatus.TRAIN, LandingStatus.BACK):
         landing.status, landing.train_id, landing.group_no = LandingStatus.WAITING, None, None
+    if review is not None:
+        review_service.hold(landing, review, utcnow())
+    elif upcoming is not None:
+        landing.review = review_service.upcoming(landing.review, upcoming, head_sha)
     await session.commit()
-    return landing
+    return landing, picked
 
 
 async def running_train(session: AsyncSession, repository_id: int, direct: bool | None = None) -> Train | None:
@@ -378,3 +422,17 @@ async def busy(session: AsyncSession, repository_id: int, now: datetime) -> Busy
     resolving = [landing for landing in await session.scalars(q.order_by(Landing.id)) if landing.conflict_files]
     files = tuple(sorted({name for landing in resolving for name in landing.conflict_files}))
     return Busy(files, tuple((landing.id, landing.conflict_at.isoformat()) for landing in resolving))
+
+
+async def land_without_approval(session: AsyncSession, train_id: int, by: str) -> Train:
+    """Let a train that waits for its required approvers (#28) land without them: the user's call, like approving a review."""
+    from .errors import NotFound, ServiceError
+
+    train = await session.get(Train, train_id)
+    if train is None:
+        raise NotFound("Train not found")
+    if train.status != TrainStatus.CHECKING or train.approval_waits is None:
+        raise ServiceError("This train does not wait for an approval (any more).", 409)
+    train.approval_skipped_by = truncate(by or "the user", 200)
+    await session.commit()
+    return train

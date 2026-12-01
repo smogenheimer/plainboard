@@ -1,4 +1,4 @@
-"""The project's ideas, for the manager: read them, and mark which went into a ticket or were left out."""
+"""The project's ideas: the manager reads them and marks which went into a ticket or were left out; every member may suggest one."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from ..services import board as board_service
 from ..services import ideas as idea_service
+from ..models import Assignment
 from .registry import MANAGER, ToolContext, tool
 
 
@@ -66,3 +67,20 @@ async def ticket_to_idea(ctx: ToolContext, args: TicketRef) -> str:
     ideas = await idea_service.from_ticket(ctx.session, task, ctx.agent.name, by_manager=True)
     ctx.runs.ideas.sort_soon(ctx.project.id)
     return f"#{task.number} archived; back in the ideas as {', '.join(f'i{i.id}' for i in ideas)}."
+
+
+class SuggestIdeaArgs(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    text: str = Field(min_length=1, max_length=4000, description="What and why, a few sentences")
+
+
+@tool("suggest_idea", "Add an idea to the project's Ideas for the user (marked with your name and ticket). Starts no work.", SuggestIdeaArgs)
+async def suggest_idea(ctx: ToolContext, args: SuggestIdeaArgs) -> str:
+    ticket = since = None
+    if ctx.run.task_id is not None:
+        ticket = (await board_service.get_task(ctx.session, ctx.run.task_id)).number
+    if ctx.run.assignment_id is not None and (assignment := await ctx.session.get(Assignment, ctx.run.assignment_id)) is not None:
+        since = assignment.created_at
+    idea = await idea_service.suggest(ctx.session, ctx.project.id, args.title, args.text, ctx.agent.name, ticket=ticket, since=since)
+    ctx.runs.ideas.sort_soon(ctx.project.id)
+    return f"Added as i{idea.id}. Nothing starts from it: the user hands ideas over."

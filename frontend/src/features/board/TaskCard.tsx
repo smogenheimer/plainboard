@@ -2,16 +2,17 @@ import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import clsx from "clsx";
 import { Clock, Globe, MessageSquare, Paperclip, Pause } from "lucide-react";
-import { memo, type CSSProperties, type ReactNode } from "react";
+import { createContext, memo, useContext, type CSSProperties, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { Priority, Task } from "../../api/types";
 import { AgentSquare } from "../../components/ui";
 import { questionKinds, requestLine } from "../../lib/requests";
 import { useDuration, useWorkSeconds } from "../../lib/time";
 import { useShell } from "../layout/shell-context";
+import { EpicTag } from "./Epics";
 
 /** A tag on a ticket row: one outlined mark of fixed height, so tags read as a set. */
-const TAG = "inline-flex h-5 max-w-full items-center gap-1.5 rounded-sm px-1.5 ring-1 ring-inset";
+export const TAG = "inline-flex h-5 max-w-full items-center gap-1.5 rounded-sm px-1.5 ring-1 ring-inset";
 
 /** Priority is rank, so it is told by weight, case and reversal, not by colour. It is always the
  * first tag of a row; medium is not shown. */
@@ -22,16 +23,20 @@ export const priorityStyle: Record<Priority, string> = {
   urgent: "plate caps font-extrabold ring-fg",
 };
 
+/** On the board, a click on a card's label adds it to the label filter (#38); elsewhere cards have none. */
+export const LabelFilterContext = createContext<((label: string) => void) | null>(null);
+
 /** OKLCH hue per label colour; lightness and chroma come from the theme (`--sq-l`, `--sq-c`). */
 const labelHues: Record<string, number> = { red: 25, orange: 50, amber: 80, green: 150, teal: 190, blue: 250, indigo: 275, purple: 305, pink: 350 };
 
 /** A label: its name, led by a small square in its colour if it has one. */
-export function Label({ colors, label, className, tag }: { colors: Record<string, string>; label: string; className?: string; tag?: boolean }) {
+export function Label({ colors, label, className, tag, children }: { colors: Record<string, string>; label: string; className?: string; tag?: boolean; children?: ReactNode }) {
   const hue = labelHues[colors[label]];
   return (
     <span data-part={tag ? "tag" : undefined} data-hue={hue} style={hue === undefined ? undefined : ({ "--h": hue } as CSSProperties)} className={clsx("inline-flex min-w-0 items-center gap-1.5", className)}>
       {hue !== undefined && <span className="sq-hue size-[7px] shrink-0 rounded-[1px]" />}
       <span className="truncate">{label}</span>
+      {children}
     </span>
   );
 }
@@ -47,6 +52,7 @@ export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: 
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: `t-${task.id}`, disabled: overlay || !canWrite });
   const duration = useDuration();
   const seconds = useWorkSeconds(task);
+  const addLabel = useContext(LabelFilterContext);
 
   const working = task.active_agent_ids.map((id) => agentById(id)).filter((a) => a !== undefined);
   const forYou = !!task.user_action || task.open_decisions > 0;
@@ -61,8 +67,11 @@ export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: 
   const state = ticking ? null : (waits ?? (!active ? null : working.length ? t("board.queued") : t("shell.planning")));
   const timer = ticking || waits || active ? [seconds > 0 || ticking ? duration(seconds) : "", state].filter(Boolean).join(" · ") : "";
   const timerHint = [working.map((a) => a.name).join(", ") || (task.manager_active ? t("board.managerPlanning") : ""), task.waiting_job, task.landing && t(`board.landing.${task.landing}`)].filter(Boolean).join("\n");
-  const hasCounts = task.comment_count > 0 || task.attachment_count > 0 || !!task.customer_title || !!paused || later > 0;
-  const hasTags = task.priority !== "medium" || task.labels.length > 0;
+  // The member it should go to when it starts (#30), until work on it has started (also once that work ended).
+  const started = working.length > 0 || ticking || task.work_seconds > 0 || !!task.landing;
+  const preferred = task.preferred_agent_id && !started && !done ? agentById(task.preferred_agent_id) : undefined;
+  const hasCounts = task.comment_count > 0 || task.attachment_count > 0 || !!task.customer_title || !!paused || later > 0 || !!preferred;
+  const hasTags = task.priority !== "medium" || task.labels.length > 0 || !!task.epic_id;
 
   return (
     <article
@@ -102,9 +111,25 @@ export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: 
         {(hasTags || hasCounts || timer) && (
           <div className="mt-1.5 flex flex-wrap items-center gap-1">
             {task.priority !== "medium" && <span data-part="tag" data-priority={task.priority} className={clsx(TAG, priorityStyle[task.priority])}>{t(`priority.${task.priority}`)}</span>}
-            {task.labels.map((label) => (
-              <Label key={label} tag colors={project.label_colors} label={label} className={clsx(TAG, "text-fg-2 ring-line")} />
-            ))}
+            {task.epic_id && <EpicTag epicId={task.epic_id} className={clsx(TAG, "text-fg-2 ring-line")} />}
+            {task.labels.map((label) =>
+              addLabel && !overlay ? (
+                <button
+                  key={label}
+                  type="button"
+                  className="min-w-0 rounded-sm hover:text-fg"
+                  title={t("board.labelFilter.add", { label })}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    addLabel(label);
+                  }}
+                >
+                  <Label tag colors={project.label_colors} label={label} className={clsx(TAG, "text-fg-2 ring-line")} />
+                </button>
+              ) : (
+                <Label key={label} tag colors={project.label_colors} label={label} className={clsx(TAG, "text-fg-2 ring-line")} />
+              ),
+            )}
             {(hasCounts || timer) && (
               <span data-part="facts" className="ml-auto inline-flex min-h-5 max-w-full flex-wrap items-center justify-end gap-x-2.5 gap-y-1 pl-1.5 whitespace-nowrap text-fg-3">
                 {task.comment_count > 0 && (
@@ -134,6 +159,12 @@ export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: 
                 {task.customer_title && (
                   <span className="inline-flex" title={task.customer_title}>
                     <Globe className="size-3.5" />
+                  </span>
+                )}
+                {preferred && (
+                  <span data-part="preferred" className="inline-flex items-center gap-1" title={t("board.preferred", { name: preferred.name })}>
+                    <AgentSquare agent={preferred} className="opacity-60" />
+                    {preferred.name}
                   </span>
                 )}
                 {timer && (

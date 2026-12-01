@@ -149,16 +149,20 @@
     var(--shadow-lg);
 }
 /* The column dots are the colours of the site's gradient. */
-[data-design="slop2gether"] [data-status="todo"] > [data-part="column-head"] h2::before {
+[data-design="slop2gether"] [data-status="todo"] > [data-part="column-head"] h2::before,
+[data-design="slop2gether"] [data-part="status-dot"][data-status="todo"] {
   background: #8b5cff;
 }
-[data-design="slop2gether"] [data-status="in_progress"] > [data-part="column-head"] h2::before {
+[data-design="slop2gether"] [data-status="in_progress"] > [data-part="column-head"] h2::before,
+[data-design="slop2gether"] [data-part="status-dot"][data-status="in_progress"] {
   background: #ff3d8b;
 }
-[data-design="slop2gether"] [data-status="review"] > [data-part="column-head"] h2::before {
+[data-design="slop2gether"] [data-status="review"] > [data-part="column-head"] h2::before,
+[data-design="slop2gether"] [data-part="status-dot"][data-status="review"] {
   background: #ff6d3d;
 }
-[data-design="slop2gether"] [data-status="done"] > [data-part="column-head"] h2::before {
+[data-design="slop2gether"] [data-status="done"] > [data-part="column-head"] h2::before,
+[data-design="slop2gether"] [data-part="status-dot"][data-status="done"] {
   background: var(--ok);
 }
 [data-design="slop2gether"] [data-part="msg"][data-role="user"] [data-part="bubble"],

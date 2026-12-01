@@ -32,7 +32,7 @@ export interface Project {
   /** Plain Budget (#24): its own share of each usage window (by name), which lowers its subscriptions'. */
   budgets?: Record<string, number> | null;
   /** Limit-paused by a Plain Budget rather than by the limit itself: which window and share. */
-  limit_budget?: { window: string; budget: number } | null;
+  limit_budget?: { account?: string; window: string; budget: number } | null;
   parallel_agents: number | null;
   /** The subscription the project's agents run on; null: the one with the most room. */
   account_id: number | null;
@@ -110,6 +110,8 @@ export interface Repository {
   quick_check_command: string;
   land_first: boolean;
   review_gate?: boolean;
+  /** GitHub logins whose approval a green train waits for (#28); empty: none. */
+  required_approvers?: string[];
   /** The branch the base branch is promoted to on request (#129); empty: no promotion step. */
   release_branch: string;
   check_target_seconds?: number;
@@ -182,6 +184,9 @@ export interface Agent {
   all_repos: boolean;
   repository_ids: number[];
   account_id: number | null;
+  /** Area reviewer (#29): path globs of its area, and of them those that make a branch wait for its review. */
+  reviews?: string[];
+  reviews_risky?: string[];
   status: "idle" | "queued" | "running" | "background";
   running_jobs: number;
   job_commands: string[];
@@ -194,6 +199,36 @@ export interface Agent {
   total_cost_usd: number;
   total_input_tokens: number;
   total_output_tokens: number;
+}
+
+/** A project's own board column inside one of the five statuses (#26). */
+/** A larger goal that holds tickets (#47). */
+export interface Epic {
+  id: number;
+  number: number;
+  /** E<number> */
+  ref: string;
+  title: string;
+  description: string;
+  /** The statuses of tickets. */
+  status: TaskStatus;
+  priority: Priority;
+  /** Its place in the epics table. */
+  position: number;
+  archived_at: string | null;
+  /** Its tickets in done, archived ones too. */
+  done: number;
+  /** Its tickets on the board and its archived done ones. */
+  total: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BoardColumn {
+  id: number;
+  status: TaskStatus;
+  name: string;
+  position: number;
 }
 
 export interface Task {
@@ -211,7 +246,19 @@ export interface Task {
   priority: Priority;
   labels: string[];
   user_action: string;
+  /** A custom column of its status (#26); null: the status's plain part. */
+  column_id?: number | null;
+  /** #34: a "before" and an "after" picture belong to it (named before…/after…). */
+  needs_visual_proof?: boolean;
+  /** #32: markdown list, how to test it. */
+  test_steps?: string;
+  /** The member it should go to when it starts (#30): a wish for the manager. */
+  preferred_agent_id?: number | null;
+  /** The epic it belongs to (#47). */
+  epic_id?: number | null;
   archived_at: string | null;
+  /** When it last moved to done; null outside done. */
+  done_at?: string | null;
   created_by_agent_id: number | null;
   created_at: string;
   updated_at: string;
@@ -223,7 +270,7 @@ export interface Task {
   /** Kinds of its open requests, each once (the action among them is user_action). */
   open_kinds?: ("decision" | "review" | "action")[];
   /** Work is finished and only waits to land: its branch waits for a train, is checked, or is repaired. */
-  landing: "waiting" | "checking" | "repairing" | "held" | null;
+  landing: "waiting" | "checking" | "approval" | "review" | "repairing" | "held" | null;
   /** Who it waits on (#19), derived on the server; with the pause or the landing phase as reason. */
   waiting_on?: "you" | "agent" | "check" | "landing" | "paused" | null;
   waiting_reason?: string;
@@ -242,8 +289,13 @@ export interface Comment {
   task_id: number;
   author_kind: "user" | "agent" | "system";
   author_agent_id: number | null;
+  author_name: string | null;
+  /** The person who wrote it; null for agents, the system and older comments. */
+  author_user_id: number | null;
   body: string;
   created_at: string;
+  edited_at: string | null;
+  edited_by: string | null;
 }
 
 /** A team member's own note: always in that member's prompt. */
@@ -1070,8 +1122,10 @@ export interface FlowBranch {
   merged_at: string | null;
   conflict_files: string[];
   /** It does not land until its author hands it over again ("message") or the manager releases it ("manager"). */
-  held: "message" | "manager" | null;
+  held: "message" | "manager" | "review" | null;
   held_reason: string;
+  /** Risky: waits for the area review of these members (#29). */
+  review_waits?: string[];
 }
 export interface FlowTrain {
   id: number;
@@ -1088,6 +1142,10 @@ export interface FlowTrain {
   repaired_group: boolean;
   escalated: boolean;
   branches: string[];
+  /** Its pull request, if it has one. */
+  url?: string;
+  /** Passed its checks, waits for these required approvers on GitHub (#28). */
+  approval_waits?: string[];
 }
 export interface FlowLive {
   now: string;

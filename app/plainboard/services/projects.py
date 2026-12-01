@@ -156,7 +156,7 @@ async def update(session: AsyncSession, project: Project, data: ProjectUpdate) -
     if "language" in fields:
         fields["language"] = (fields["language"] or "").strip()
     if "budgets" in fields:
-        fields["budgets"] = account_service.clean_budgets(fields["budgets"])
+        fields["budgets"] = account_service.clean_budgets(fields["budgets"]) or None
     changed = []
     if fields.get("customer_languages") is not None:
         # Removing a language keeps its texts (customer_texts): they come back with the language.

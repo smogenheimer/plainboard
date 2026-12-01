@@ -355,7 +355,8 @@
   min-width: 1ch;
   padding-left: 4px;
 }
-:is([data-design="classic"], [data-design="slop2gether"]) [data-part="column-head"] h2::before {
+:is([data-design="classic"], [data-design="slop2gether"]) [data-part="column-head"] h2::before,
+:is([data-design="classic"], [data-design="slop2gether"]) [data-part="status-dot"] {
   content: "";
   display: inline-block;
   width: 8px;
@@ -364,17 +365,25 @@
   border-radius: 50%;
   background: #a1a1aa;
 }
-:is([data-design="classic"], [data-design="slop2gether"]) [data-status="todo"] > [data-part="column-head"] h2::before {
+:is([data-design="classic"], [data-design="slop2gether"]) [data-status="todo"] > [data-part="column-head"] h2::before,
+:is([data-design="classic"], [data-design="slop2gether"]) [data-part="status-dot"][data-status="todo"] {
   background: #0ea5e9;
 }
-:is([data-design="classic"], [data-design="slop2gether"]) [data-status="in_progress"] > [data-part="column-head"] h2::before {
+:is([data-design="classic"], [data-design="slop2gether"]) [data-status="in_progress"] > [data-part="column-head"] h2::before,
+:is([data-design="classic"], [data-design="slop2gether"]) [data-part="status-dot"][data-status="in_progress"] {
   background: #6366f1;
 }
-:is([data-design="classic"], [data-design="slop2gether"]) [data-status="review"] > [data-part="column-head"] h2::before {
+:is([data-design="classic"], [data-design="slop2gether"]) [data-status="review"] > [data-part="column-head"] h2::before,
+:is([data-design="classic"], [data-design="slop2gether"]) [data-part="status-dot"][data-status="review"] {
   background: #f59e0b;
 }
-:is([data-design="classic"], [data-design="slop2gether"]) [data-status="done"] > [data-part="column-head"] h2::before {
+:is([data-design="classic"], [data-design="slop2gether"]) [data-status="done"] > [data-part="column-head"] h2::before,
+:is([data-design="classic"], [data-design="slop2gether"]) [data-part="status-dot"][data-status="done"] {
   background: #10b981;
+}
+:is([data-design="classic"], [data-design="slop2gether"]) [data-part="status-dot"] {
+  flex: none;
+  margin-right: 0;
 }
 :is([data-design="classic"], [data-design="slop2gether"]) [data-part="column-body"] {
   /* A card's outline is drawn outside of it (up to 2px for one that waits for you), and the body

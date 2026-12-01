@@ -114,6 +114,8 @@ class FakeRunner:
         self.notice_keys: list[tuple[int, str]] = []  # notices whose reading a turn reports (READ)
         self.limit_windows: list[LimitWindow] = []
         self.limit_calls: list = []
+        self.limits_fail = False  # reading the limits fails (the runner is down)
+        self.limits_hang = 0.0  # seconds a reading of the limits takes (a frozen runner)
         self.limit_plans: dict[str, tuple[str, float | None]] = {}  # by token: the plan the provider names
         self.limit_models: dict[str, list[ModelInfo]] = {}  # Codex, by codex_auth_mode: what the subscription may use
         self.unavailable = 0  # how many starts of a turn fail because the runner is not up yet
@@ -136,6 +138,7 @@ class FakeRunner:
         self.reruns: list[list[int]] = []  # workflow runs whose failed jobs were run once more
         self.job_timings_of: dict[str, list] = {}  # commit -> how long its jobs of Actions took
         self.on_base: set[str] = set()  # branches the base branch already contains
+        self.ignores_reviewed = False  # a runner from before TrainSpec.reviewed: merges whatever head it finds
         self.train_specs: list = []
         self.breaks = 0  # how many streams broke (BREAK, BREAK_ONCE)
         self.emptied: set[str] = set()  # runs whose turn ended without a step once
@@ -151,8 +154,13 @@ class FakeRunner:
         self.promotion_plans: list = []
         self.promotion_pushes: list = []
         self.pulls: dict[tuple[str, int], PullRequestState] = {}  # GitHub: the trains' pull requests
+        self.pull_reads: list[tuple[int, bool]] = []  # (number, with its reviews) per read of a pull request
+        self.pull_comments: dict[int, list] = {}  # pull request number -> its inline review comments (#28)
         self.merged: list[tuple[str, int, dict]] = []
         self.closed: list[int] = []
+        self.ready_fails = 0  # how many calls to mark a pull request ready get lost
+        self.readied: list[tuple[int, int]] = []  # (draft pull request marked ready, how many trains were pushed by then)
+        self.check_error = ""  # the runner refuses to start a train's check command
         self.merge_error = ""
         self.pull_error = ""  # the git host does not let the pull requests be read
         self.hold_reads: asyncio.Event | None = None  # a train's state is answered only once this is set ...
@@ -257,8 +265,12 @@ class FakeRunner:
     async def cancel(self, run_id: int) -> None:
         pass
 
-    async def limits(self, provider, credentials) -> LimitsEvent:
+    async def limits(self, provider, credentials, *, strict: bool = False) -> LimitsEvent:
         self.limit_calls.append((provider, credentials))
+        if self.limits_hang:
+            await asyncio.sleep(self.limits_hang)
+        if self.limits_fail and strict:
+            raise RunnerError("runner down")
         plan, size = self.limit_plans.get(credentials.claude_oauth_token or "", (None, None))
         if provider == "codex":
             windows = [w for w in self.limit_windows if w.name.startswith("codex_")]
@@ -330,6 +342,8 @@ class FakeRunner:
                 result.missing.append(branch)
             elif spec.skip_unchanged.get(branch) == self.branches[branch]:
                 result.unchanged.append(branch)
+            elif not self.ignores_reviewed and spec.reviewed.get(branch, self.branches[branch]) != self.branches[branch]:
+                result.moved[branch] = self.branches[branch]
             elif branch in self.on_base:
                 result.landed.append(branch)
             elif set(spec.busy_files) & self.touches.get(branch, set()):
@@ -347,7 +361,7 @@ class FakeRunner:
         if spec.github and result.merged:
             result.number, result.url = 100 + len(self.train_specs), f"https://github.com/{spec.github}/pull/{100 + len(self.train_specs)}"
             self.pulls[(spec.github, result.number)] = PullRequestState(
-                state="open", mergeable="yes", head_sha=result.head_sha, url=result.url, checks=[PullRequestCheck(name="ci / test", state="pending", link="https://ci/run/1")]
+                state="open", mergeable="yes", head_sha=result.head_sha, url=result.url, draft=spec.draft, checks=[PullRequestCheck(name="ci / test", state="pending", link="https://ci/run/1")]
             )
         self.train_results.append(result)
         return result
@@ -365,6 +379,8 @@ class FakeRunner:
         return len(run_ids)
 
     async def check_train(self, spec) -> JobState:
+        if self.check_error:
+            raise RunnerError(self.check_error)
         self.check_specs.append(spec)
         self.jobs[spec.id] = JobState(running=True, log_path=f"/jobs/{spec.id}.log")
         return self.jobs[spec.id]
@@ -387,13 +403,18 @@ class FakeRunner:
         self.land_specs.append(spec)
         return CheckResult(ok=not self.land_error, detail=self.land_error or "pushed")
 
-    async def pull_request(self, credentials, repo: str, number: int) -> PullRequestState:
+    async def pull_request(self, credentials, repo: str, number: int, reviews: bool = False) -> PullRequestState:
         if self.pull_error:
             raise RunnerError(self.pull_error)
         if (repo, number) not in self.pulls:
             raise RunnerError("no such pull request")
         await self._held()
-        return self.pulls[(repo, number)]
+        self.pull_reads.append((number, reviews))
+        state = self.pulls[(repo, number)]
+        return state if reviews else state.model_copy(update={"reviews": []})
+
+    async def review_comments(self, credentials, repo: str, number: int) -> list:
+        return list(self.pull_comments.get(number, []))
 
     async def merge_pull_request(self, credentials, repo: str, number: int, **options) -> CheckResult:
         if self.merge_error:
@@ -404,6 +425,14 @@ class FakeRunner:
 
     async def close_pull_request(self, credentials, repo: str, number: int) -> None:
         self.closed.append(number)
+
+    async def ready_pull_request(self, credentials, repo: str, number: int) -> None:
+        self.readied.append((number, len(self.land_specs)))
+        if self.ready_fails:
+            self.ready_fails -= 1  # lost on the way, like the real call that swallows a transport error
+            return
+        if (key := (repo, number)) in self.pulls:
+            self.pulls[key] = self.pulls[key].model_copy(update={"draft": False})
 
     async def upstream(self, credentials, repository: str, branch: str, commit: str, version: str = ""):
         self.upstream_calls.append((repository, branch, commit))
@@ -634,6 +663,40 @@ for _name, _method in list(vars(FakeRunner).items()):
 ADMIN_PASSWORD = "admin-password"
 
 
+def _cached_ssl_context():
+    """Every app a test starts makes HTTP clients, and each loaded the CA certificates again (about 80 ms of
+    CPU, twice per test). The context they get is the same; it is made once per test process."""
+    import httpx._transports.default as transports
+
+    made: dict = {}
+    create = transports.create_ssl_context
+
+    def create_ssl_context(verify=True, cert=None, trust_env=True):  # noqa: ANN001, ANN202
+        if not isinstance(verify, bool) or cert is not None:
+            return create(verify=verify, cert=cert, trust_env=trust_env)
+        key = (verify, trust_env, os.environ.get("SSL_CERT_FILE"), os.environ.get("SSL_CERT_DIR"))
+        if key not in made:
+            made[key] = create(verify=verify, cert=cert, trust_env=trust_env)
+        return made[key]
+
+    transports.create_ssl_context = create_ssl_context
+
+
+_cached_ssl_context()
+
+
+def _cheap_password_hashes():
+    """scrypt's work factor is what makes a password slow to guess, and so slow to hash: about 100 ms of CPU
+    for the admin every test sets up. Tests hash with a small one; the parameters are stored with every hash
+    and read back from it, so everything else about hashing and checking passwords stays as it is."""
+    from plainboard import security
+
+    security.SCRYPT_N = 2**8
+
+
+_cheap_password_hashes()
+
+
 POSTGRES = bool(os.environ.get("PLAINBOARD_DATABASE"))  # the whole suite runs against PostgreSQL
 
 
@@ -717,6 +780,37 @@ def open_transactions() -> list:
     return [(state, query) for state, query, _ in rows if state != "idle"]
 
 
+def _migrated_sqlite(target: Path) -> Path:
+    """The SQLite file of a new installation, migrated once per test run: the workers of pytest -n share it
+    (each migrating for itself took them seconds at once, all at the start). Returns the file to copy;
+    the target, the first test's database, is a copy of it."""
+    from plainboard import migrate
+
+    run = os.environ.get("PYTEST_XDIST_TESTRUNUID")
+    try:
+        import fcntl
+    except ImportError:  # Windows
+        run = None
+    if not run:
+        migrate.upgrade()
+        made = Path(tempfile.mkdtemp(prefix="plainboard-tests-")) / "plainboard.db"
+        shutil.copyfile(target, made)
+        return made
+    shared = Path(tempfile.gettempdir()) / f"plainboard-tests-{run}"
+    shared.mkdir(exist_ok=True)
+    made = shared / "plainboard.db"
+    with open(shared / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not made.exists():
+            migrate.upgrade()
+            shutil.copyfile(target, shared / "partial.db")
+            os.replace(shared / "partial.db", made)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        shutil.copyfile(made, target)
+    return made
+
+
 def new_installation(monkeypatch) -> None:
     """The database of a new installation, for the app the test is about to start. The migrations run
     for the first test only: run for each, they were most of a test's time (1.6 of about 2 seconds).
@@ -742,9 +836,7 @@ def new_installation(monkeypatch) -> None:
         migrate.upgrade()
         _made["postgres"] = True
     elif _made["sqlite"] is None:
-        migrate.upgrade()
-        _made["sqlite"] = Path(tempfile.mkdtemp(prefix="plainboard-tests-")) / "plainboard.db"
-        shutil.copyfile(cfg.data_dir / "plainboard.db", _made["sqlite"])
+        _made["sqlite"] = _migrated_sqlite(cfg.data_dir / "plainboard.db")
     else:
         cfg.data_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(_made["sqlite"], cfg.data_dir / "plainboard.db")

@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+from datetime import UTC
+
 from plainboard_protocol import ProviderInfo
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..events import bus
-from ..models import ACTIVE_RUN_STATUSES, Agent, Assignment, AssignmentStatus, Attachment, Conversation, Job, JobStatus, McpServer, Message, Repository, Run, RunStatus
+from ..models import ACTIVE_RUN_STATUSES, Agent, Assignment, AssignmentStatus, Attachment, Conversation, Job, JobStatus, McpServer, Message, Project, Repository, Run, RunStatus, Task
 from ..schemas import AgentCreate, AgentOut, AgentUpdate, MessageOut
 from . import accounts as account_service
 from . import settings as settings_service
 from . import own_notes as own_note_service
+from . import reviews as review_service
 from . import todos as todo_service
 from .errors import NotFound, ServiceError
 from .util import slugify
@@ -92,6 +95,8 @@ async def create(
         all_repos=data.all_repos,
         account_id=data.account_id,
         doc_site_id=doc_site_id,
+        reviews=review_service.clean(data.reviews),
+        reviews_risky=review_service.clean(data.reviews_risky),
     )
     agent.mcp_servers = []
     agent.repositories = []
@@ -142,6 +147,9 @@ async def update(session: AsyncSession, agent: Agent, data: AgentUpdate, catalog
             fields["account_id"] = None  # the pinned account belongs to the old provider
     if fields.get("account_id") is not None:
         await account_service.check_pin(session, fields["account_id"], fields.get("provider") or agent.provider, agent.project_id)
+    for key in ("reviews", "reviews_risky"):
+        if fields.get(key) is not None:
+            fields[key] = review_service.clean(fields[key])
     mcp_ids = fields.pop("mcp_server_ids", None)
     repo_ids = fields.pop("repository_ids", None)
     if "name" in fields and fields["name"] != agent.name:
@@ -166,10 +174,18 @@ async def update(session: AsyncSession, agent: Agent, data: AgentUpdate, catalog
 async def delete(session: AsyncSession, agent: Agent) -> None:
     if agent.is_manager:
         raise ServiceError("The manager agent cannot be deleted")
+    from . import board as board_service
+
     project_id, agent_id = agent.project_id, agent.id
+    # Its tickets lose the wish (#30); said here as well as by the foreign key, so the board hears of it.
+    preferred = list(await session.scalars(select(Task).where(Task.preferred_agent_id == agent_id)))
+    for task in preferred:
+        task.preferred_agent_id = None
     await session.delete(agent)
     await session.commit()
     bus.publish(project_id, "agent.deleted", {"id": agent_id})
+    for task in preferred:
+        await board_service.publish_task(session, task)
 
 
 async def get(session: AsyncSession, agent_id: int) -> Agent:
@@ -268,6 +284,16 @@ async def to_out(session: AsyncSession, agents: list[Agent]) -> list[AgentOut]:
     for agent_id, wait in (await session.execute(select(Assignment.agent_id, Assignment.limit_wait).where(Assignment.agent_id.in_(ids), Assignment.status.in_(open_)))).all():
         if wait and not wait.get("resumed"):
             waits[agent_id] = wait
+    # A project paused before its limits (services/limit_pause.py) starts no turn of a queued assignment: it waits
+    # for that pause, with its reason (a Plain Budget, #24) and expected end. Unknown end: nothing to show.
+    paused = {p.id: p for p in await session.scalars(select(Project).where(Project.id.in_({a.project_id for a in agents}), Project.limit_paused_at.is_not(None), Project.limit_resumes_at.is_not(None)))}
+    if paused:
+        queued = select(Assignment.agent_id, Agent.project_id).join(Agent, Agent.id == Assignment.agent_id).where(Assignment.agent_id.in_(ids), Assignment.status == AssignmentStatus.QUEUED)
+        for agent_id, project_id in (await session.execute(queued)).all():
+            if (project := paused.get(project_id)) and agent_id not in waits:
+                held = project.limit_budget or {}
+                until = int(project.limit_resumes_at.replace(tzinfo=UTC).timestamp())  # type: ignore[union-attr]
+                waits[agent_id] = {"reason": held.get("window") or "limit", "account": held.get("account"), "until": until} | ({"budget": held["budget"]} if held.get("budget") else {})
     todos = await todo_service.open_counts(session, ids)
     own_notes = await own_note_service.counts(session, ids)
     convs = {c.agent_id: c for c in (await session.scalars(select(Conversation).where(Conversation.agent_id.in_(ids)))).all()}

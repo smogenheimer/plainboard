@@ -107,8 +107,10 @@ export function IconButton({ label, className, ...rest }: ButtonHTMLAttributes<H
 }
 
 // text-base on phones prevents iOS from zooming into focused inputs.
-const fieldBase =
-  "w-full rounded-sm bg-transparent px-2.5 text-fg ring-1 ring-inset ring-line-2 placeholder:text-fg-3 focus:outline-none focus:ring-2 focus:ring-fg disabled:opacity-60";
+/** A field's look without its width, for a control sized by its content (the board's label filter). */
+export const fieldLook =
+  "rounded-sm bg-transparent px-2.5 text-fg ring-1 ring-inset ring-line-2 placeholder:text-fg-3 focus:outline-none focus:ring-2 focus:ring-fg disabled:opacity-60";
+const fieldBase = clsx("w-full", fieldLook);
 
 export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement>>(function Input({ className, ...rest }, ref) {
   return <input ref={ref} data-part="field" className={clsx(fieldBase, "h-8 touch:h-11", className)} {...rest} />;
@@ -141,6 +143,7 @@ const LIST_GUTTER = 8;
 const LIST_GAP = 4;
 const LIST_MAX_HEIGHT = 288;
 const LIST_MIN_WIDTH = 160;
+const LIST_MAX_WIDTH = 384;
 
 interface SelectOption {
   value: string;
@@ -200,10 +203,18 @@ export function Select({
       const below = window.innerHeight - rect.bottom - LIST_GUTTER - LIST_GAP;
       const above = rect.top - LIST_GUTTER - LIST_GAP;
       const up = list.scrollHeight > below && above > below;
-      const width = Math.min(Math.max(rect.width, LIST_MIN_WIDTH), window.innerWidth - 2 * LIST_GUTTER);
+      // At least as wide as the field, wider for long options (up to LIST_MAX_WIDTH), never wider than the screen.
+      const room = window.innerWidth - 2 * LIST_GUTTER;
+      const minWidth = Math.min(Math.max(rect.width, LIST_MIN_WIDTH), room);
+      const maxWidth = Math.max(Math.min(LIST_MAX_WIDTH, room), minWidth);
+      // Measured under these bounds, not the previous ones (the screen may have grown or shrunk since).
+      Object.assign(list.style, { width: "max-content", minWidth: `${minWidth}px`, maxWidth: `${maxWidth}px` });
+      const width = Math.min(Math.max(list.offsetWidth, minWidth), maxWidth);
       setPosition({
         left: Math.max(LIST_GUTTER, Math.min(rect.left, window.innerWidth - width - LIST_GUTTER)),
-        width,
+        width: "max-content",
+        minWidth,
+        maxWidth,
         maxHeight: Math.min(up ? above : below, LIST_MAX_HEIGHT),
         ...(up ? { bottom: window.innerHeight - rect.top + LIST_GAP } : { top: rect.bottom + LIST_GAP }),
       });

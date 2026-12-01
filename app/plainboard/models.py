@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
-from sqlalchemy import JSON, BigInteger, Boolean, Column, Computed, DateTime, Float, ForeignKey, Index, Integer, LargeBinary, String, Table, Text, UniqueConstraint, cast, false, text, true
+from sqlalchemy import JSON, BigInteger, Boolean, Column, Computed, DateTime, Float, ForeignKey, Index, Integer, LargeBinary, String, Table, Text, UniqueConstraint, cast, false, func, text, true
 from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, validates
 from sqlalchemy.types import UserDefinedType
@@ -235,6 +235,7 @@ class Project(Timestamps, Base):
     system: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     __table_args__ = (Index("uq_projects_system", "system", unique=True, sqlite_where=text("system"), postgresql_where=text("system")),)
     task_counter: Mapped[int] = mapped_column(Integer, default=0)
+    epic_counter: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # the last epic's number (#47)
     label_colors: Mapped[dict[str, str]] = mapped_column(JSON, default=dict)  # label name -> color name
     auto_archive_days: Mapped[int] = mapped_column(Integer, default=14)  # done tickets leave the board after this; 0 = never
     review_days: Mapped[int] = mapped_column(Integer, default=3)  # tickets left in review go to the manager after this; 0 = never
@@ -343,6 +344,15 @@ class McpCall(Base):
     error: Mapped[str] = mapped_column(String(300), default="")
 
 
+class UsedNonce(Base):
+    """A one-time signed address that was used (services/file_links.py): it can't be used again. Kept as long
+    as the address would be valid. Not project data."""
+
+    __tablename__ = "used_nonces"
+    nonce: Mapped[str] = mapped_column(String(64), primary_key=True)
+    used_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+
+
 class UserSession(Base):
     """A signed-in browser. The login cookie names one; signing out deletes it, so a copied cookie is
     of no use afterwards. Not project data: moving a project takes none along."""
@@ -396,6 +406,8 @@ class Repository(Timestamps, Base):
     land_first: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     # A train that passed its checks waits for the user's review before it lands (#31); not with land_first.
     review_gate: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    # GitHub logins whose approving review a green train needs on its head commit before it lands (#28); empty: none.
+    required_approvers: Mapped[list[str] | None] = mapped_column(JSON, default=list)
     # Remove branches whose content is all on the base branch already, every hour (orchestration/tidy.py).
     tidy_branches: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     tidied_at: Mapped[datetime | None] = mapped_column(DateTime)
@@ -468,6 +480,10 @@ class Agent(Timestamps, Base):
     doc_site_id: Mapped[int | None] = mapped_column(ForeignKey("doc_sites.id", ondelete="CASCADE"), index=True)
     # The supervisor (#27): the agent of the system project, which reads every project and only proposes changes.
     supervisor: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    # Area reviewer (#29, services/reviews.py): path globs of its area, and those of them that make a branch risky. A risky
+    # branch (these paths, or an assignment delegated as risky that touches its area) waits for its review before it lands.
+    reviews: Mapped[list[str] | None] = mapped_column(JSON, default=list)
+    reviews_risky: Mapped[list[str] | None] = mapped_column(JSON, default=list)
 
     project: Mapped[Project] = relationship(back_populates="agents")
     repositories: Mapped[list[Repository]] = relationship(secondary=agent_repositories, lazy="selectin")
@@ -479,7 +495,7 @@ class Agent(Timestamps, Base):
 
 class Task(Timestamps, Base):
     """A ticket on the board. Tickets are never assigned to agents directly: the manager
-    reads them and delegates clear work orders (assignments)."""
+    reads them and delegates clear work orders (assignments). A preferred member is only a wish."""
 
     __tablename__ = "tasks"
     __table_args__ = (UniqueConstraint("project_id", "number"),)
@@ -503,6 +519,61 @@ class Task(Timestamps, Base):
     # When it last went to the manager for lying in review unchanged (projects.review_days).
     review_handed_at: Mapped[datetime | None] = mapped_column(DateTime)
     created_by_agent_id: Mapped[int | None] = mapped_column(ForeignKey("agents.id", ondelete="SET NULL"))
+    # A custom column of its status (#26, services/columns.py); None: the status's plain part. A status change clears it.
+    column_id: Mapped[int | None] = mapped_column(ForeignKey("board_columns.id", ondelete="SET NULL"), index=True)
+    # Visual proof (#34): the member attaches a "before" and an "after" picture (services/board.proof_pair).
+    needs_visual_proof: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    # How to test it (#32): a markdown list from the design or the acceptance criteria, read by the Tester.
+    test_steps: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # The member it should go to when it starts (#30): a wish for the manager, never a start by itself.
+    preferred_agent_id: Mapped[int | None] = mapped_column(ForeignKey("agents.id", ondelete="SET NULL"))
+    # The epic it belongs to (#47, services/epics.py); None: none. Deleting the epic leaves the ticket without one.
+    epic_id: Mapped[int | None] = mapped_column(ForeignKey("epics.id", ondelete="SET NULL"), index=True)
+
+
+class Epic(Timestamps, Base):
+    """A larger goal that holds tickets (#47), referred to as E<number>, with the statuses and priorities of tickets and
+    its own order. Its progress is its tickets done of all; only the manager or a person moves it (services/epics.py)."""
+
+    __tablename__ = "epics"
+    __table_args__ = (UniqueConstraint("project_id", "number"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    number: Mapped[int] = mapped_column(Integer)
+    title: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(20), default=TaskStatus.BACKLOG)
+    priority: Mapped[str] = mapped_column(String(10), default="medium")
+    position: Mapped[float] = mapped_column(Float, default=0.0)  # the order of the epics table
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class BoardColumn(Base):
+    """A project's own column inside one of the five statuses (#26), e.g. "Testing" under in_progress. Only the
+    statuses drive agents, landing and automation; a column only sorts tickets of its status on the board."""
+
+    __tablename__ = "board_columns"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    status: Mapped[str] = mapped_column(String(20))
+    name: Mapped[str] = mapped_column(String(60))
+    # The name whatever the case, set with it (name_key): unique in the project. Python's casefold, not SQL's lower(),
+    # which on SQLite folds only ASCII ("Ä" and "ä" would both pass).
+    name_key: Mapped[str] = mapped_column(String(240), default="", server_default="")
+    position: Mapped[int] = mapped_column(Integer, default=0)
+
+    @validates("name")
+    def _keep_key(self, _key: str, value: str) -> str:
+        self.name_key = name_key(value)
+        return value
+
+
+def name_key(name: str) -> str:
+    """What makes two board column names the same (BoardColumn.name_key)."""
+    return (name or "").casefold()
+
+
+Index("uq_board_columns_project_name_key", BoardColumn.project_id, BoardColumn.name_key, unique=True)
 
 
 class IdeaStatus(StrEnum):
@@ -630,8 +701,13 @@ class Comment(Base):
     author_kind: Mapped[str] = mapped_column(String(10), default="user")  # user | agent | system
     author_name: Mapped[str | None] = mapped_column(String(100))  # which person, where a project has several
     author_agent_id: Mapped[int | None] = mapped_column(ForeignKey("agents.id", ondelete="SET NULL"))
+    # The person who wrote it (#35): they may edit it. Empty for agents, the system and comments from before.
+    author_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     body: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    # Its last edit (#35): when, and by whom (a person's name).
+    edited_at: Mapped[datetime | None] = mapped_column(DateTime)
+    edited_by: Mapped[str | None] = mapped_column(String(100))
 
 
 class Attachment(Base):
@@ -963,6 +1039,8 @@ class Decision(Timestamps, Base):
     answered_at: Mapped[datetime | None] = mapped_column(DateTime)
     # A train's review (#31): one request per ticket on it, answered together (services/decisions.answer).
     train_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    # The manager's proposal of board column changes (#26, services/columns.CHANGE): applied when the user accepts.
+    column_changes: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON)
 
 
 class Proposal(Timestamps, Base):
@@ -1007,6 +1085,8 @@ class Assignment(Timestamps, Base):
     # While a usage limit or an overload holds it (#5): why ("five_hour", ..., "overload"), the subscription,
     # until when (unix seconds), its one notice in the chat and whether the turn went on ("resumed").
     limit_wait: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
+    # Delegated as risky (#29): its branch waits for the review of its area's reviewer before it lands.
+    risky: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
 
 class Landing(Timestamps, Base):
@@ -1047,6 +1127,9 @@ class Landing(Timestamps, Base):
     hold_told_at: Mapped[datetime | None] = mapped_column(DateTime)  # the manager heard it has been held for long
     # Closed because a repair branch carries it (landings.carry): that landing's id. Its ticket shows that one's way.
     carried_by: Mapped[int | None] = mapped_column(Integer, index=True)
+    # Its area review (#29, services/reviews.py): state, why it is risky, the reviewers with their assignments and verdicts.
+    # None: never found risky. While it waits, ``hold`` is "review".
+    review: Mapped[dict[str, Any] | None] = mapped_column(JSON)
 
 
 class Train(Timestamps, Base):
@@ -1076,6 +1159,9 @@ class Train(Timestamps, Base):
     escalated: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())  # the manager was told the base stays red
     rerun_at: Mapped[datetime | None] = mapped_column(DateTime)  # a look at the base branch (size 0): its failed jobs were run once more
     review_decision_id: Mapped[int | None] = mapped_column(Integer)  # the user's review it waits for (#31, Repository.review_gate)
+    # Passed its checks and waits for these required approvers on GitHub (#28, Repository.required_approvers); None: not waiting.
+    approval_waits: Mapped[list[str] | None] = mapped_column(JSON)
+    approval_skipped_by: Mapped[str] = mapped_column(String(200), default="", server_default="")  # who let it land without them
     # Per branch on it what it adds (BranchSummary: files with line counts, commit subjects), shown in its review (#31).
     summary: Mapped[dict[str, Any] | None] = mapped_column(JSON, default=dict)
 

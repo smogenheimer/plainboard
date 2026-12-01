@@ -12,6 +12,8 @@ import { useShell } from "../layout/shell-context";
 import { allowedAccounts, useUsableAccounts } from "../projects/ProjectAccounts";
 
 const CUSTOM = "__custom__";
+/** Path globs of an area reviewer (#29), one per line or separated by spaces. Not by commas: a glob may hold one. */
+const globs = (text: string) => text.split(/\s+/).filter(Boolean);
 
 export function ModelSelect({ provider, value, onChange }: { provider?: ProviderInfo; value: string; onChange: (v: string) => void }) {
   const { t } = useTranslation();
@@ -75,6 +77,8 @@ export function AgentEditor({ agent, onClose }: { agent?: Agent; onClose: () => 
     all_repos: agent?.all_repos ?? true,
     repository_ids: agent?.repository_ids ?? [],
     account_id: agent?.account_id ?? null,
+    reviews: (agent?.reviews ?? []).join("\n"),
+    reviews_risky: (agent?.reviews_risky ?? []).join("\n"),
   }));
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
@@ -96,6 +100,8 @@ export function AgentEditor({ agent, onClose }: { agent?: Agent; onClose: () => 
       context_limit_tokens: Number(form.context_limit_tokens),
       keep_recent_messages: Number(form.keep_recent_messages),
       color: form.color || null,
+      reviews: globs(form.reviews),
+      reviews_risky: globs(form.reviews_risky),
     };
     try {
       if (agent) await api.patch(`/agents/${agent.id}`, body);
@@ -162,6 +168,17 @@ export function AgentEditor({ agent, onClose }: { agent?: Agent; onClose: () => 
         <Field label={t("team.instructions")} hint={t("team.instructionsHint")}>
           <Textarea rows={4} value={form.instructions} onChange={(e) => set({ instructions: e.target.value })} className="font-mono" />
         </Field>
+
+        {!agent?.is_manager && (
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label={t("team.reviews")} hint={t("team.reviewsHint")}>
+              <Textarea rows={2} value={form.reviews} onChange={(e) => set({ reviews: e.target.value })} className="font-mono" />
+            </Field>
+            <Field label={t("team.reviewsRisky")} hint={t("team.reviewsRiskyHint")}>
+              <Textarea rows={2} value={form.reviews_risky} onChange={(e) => set({ reviews_risky: e.target.value })} className="font-mono" />
+            </Field>
+          </div>
+        )}
 
         <div className="grid gap-4 sm:grid-cols-2">
           {(meta.data?.providers.length ?? 0) > 1 && (

@@ -13,6 +13,7 @@ from ..schemas import (
     AttachmentOut,
     CommentCreate,
     CommentOut,
+    CommentUpdate,
     DecisionAnswer,
     DecisionOut,
     FlowFinding,
@@ -106,7 +107,7 @@ async def start_task(task_id: int, session: Session, runs: Runs, who: Who) -> Ru
 async def user_action_done(task_id: int, body: UserActionDone, session: Session, runs: Runs, who: Who) -> TaskOut:
     task = await board_service.get_task(session, task_id)
     author = await user_service.author(session, who.user, task.project_id)
-    action = await board_service.finish_user_action(session, task, body.note, author, attachment_ids=body.attachment_ids)
+    action = await board_service.finish_user_action(session, task, body.note, author, attachment_ids=body.attachment_ids, user=who.user)
     await runs.user_action_done(session, task, action.question, body.note, author)
     (out,) = await board_service.task_outs(session, [task])
     return out
@@ -186,6 +187,15 @@ async def add_comment(task_id: int, body: CommentCreate, session: Session, runs:
     return out
 
 
+@router.patch("/tasks/{task_id}/comments/{comment_id}", response_model=CommentOut)
+async def edit_comment(task_id: int, comment_id: int, body: CommentUpdate, session: Session, who: Who) -> CommentOut:
+    """Its author, or an owner of the project, changes a comment's text (#35; board.may_edit_comment)."""
+    task = await board_service.get_task(session, task_id)
+    if who.user is None:
+        raise ServiceError("Only a person can edit a comment.", 403)
+    return CommentOut.model_validate(await board_service.edit_comment(session, task, comment_id, body.body, by=who.user))
+
+
 @router.post("/tasks/{task_id}/attachments", response_model=list[AttachmentOut], status_code=201)
 async def upload(task_id: int, session: Session, files: list[UploadFile] = File(...)) -> list[AttachmentOut]:
     task = await board_service.get_task(session, task_id)
@@ -200,7 +210,7 @@ async def upload(task_id: int, session: Session, files: list[UploadFile] = File(
 async def answer_decision(decision_id: int, body: DecisionAnswer, session: Session, runs: Runs, who: Who) -> DecisionOut:
     decision = await decision_service.get(session, decision_id)
     author = await user_service.author(session, who.user, decision.project_id)
-    await decision_service.respond(session, runs, decision, option_index=body.option_index, text=body.text, author=author, attachment_ids=body.attachment_ids)
+    await decision_service.respond(session, runs, decision, option_index=body.option_index, text=body.text, author=author, attachment_ids=body.attachment_ids, user=who.user)
     return DecisionOut.model_validate(decision)
 
 

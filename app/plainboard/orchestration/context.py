@@ -31,6 +31,7 @@ from ..services import accounts as account_service
 from ..services import settings as settings_service
 from ..services import todos as todo_service
 from ..services import scratchpad as scratchpad_service
+from ..services import columns as column_service
 from ..services.util import truncate
 from . import prompts
 
@@ -106,6 +107,7 @@ class ContextManager:
         # and within a session only when it changed since the agent last saw it.
         todo_items, todo_total = await todo_service.page(session, project.id, agent_id=agent.id, limit=prompts.TODO_PREVIEW)
         todos = prompts.todo_block(todo_items, todo_total)
+        board_columns = column_service.briefing_line(await column_service.list_columns(session, project.id)) if agent.is_manager else ""
 
         def sections() -> dict[str, str]:
             if agent.supervisor:
@@ -123,6 +125,7 @@ class ContextManager:
                 secrets=secrets,
                 own_notes=own_notes,
                 people=people,
+                board_columns=board_columns,
             )
 
         if conv.provider_session_id and not conv.system_prompt:

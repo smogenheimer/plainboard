@@ -1002,8 +1002,10 @@ def test_the_repair_goes_to_an_author_who_is_free(client, project):
     assert fake.train_specs[-1].members == ["feat-a", "feat-b", "feat-x"]
     finish_check(client, fake, every=True)
     # It would wait behind that work, and nothing of the train lands until it is repaired: Dev2 starts at once.
+    # (A turn's end is stored before its assignment is done: the project is idle a moment before that.)
     (repair,) = repairs(client, pid)
-    assert repair["agent_id"] == dev2["id"] and repair["status"] == "done"
+    assert repair["agent_id"] == dev2["id"]
+    wait_for(lambda: repairs(client, pid)[0]["status"] == "done")
 
 
 def test_trains_get_shorter_while_they_fail_and_longer_again_when_they_pass(client, project):
@@ -2222,3 +2224,79 @@ def test_a_ticket_shows_the_real_work_of_all_its_turns(client, project):
     assert busy.work_seconds == 900 and busy.working_since == [ago(7)] and busy.waiting_job is None
     assert (waiting.work_seconds, waiting.working_since, waiting.waiting_job) == (900 + 300, [], "make test")
     assert (between.work_seconds, between.working_since, between.waiting_job) == (900 + 360, [], "make test")
+
+
+@pytest.mark.parametrize("land_first", [False, True])
+def test_a_branch_handed_over_again_while_its_train_is_assembled_keeps_its_newer_commit(client, project, land_first):
+    """Its older commit is in that assembly: nothing of it goes on, and the next one takes the newer commit along."""
+    from sqlalchemy import select, update
+
+    from plainboard.db import sessionmaker
+    from plainboard.models import Landing, LandingStatus
+    from test_mcp_server import db
+
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a", "feat-b"], land_first=land_first, check_command="" if land_first else "./ci.sh")
+    assemble = fake.assemble_train
+
+    async def handed_over_meanwhile(spec):
+        result = await assemble(spec)
+        fake.branches["feat-a"] = "sha-newer"
+        async with sessionmaker()() as s:
+            await s.execute(update(Landing).where(Landing.branch == "feat-a").values(head_sha="sha-newer", status=LandingStatus.WAITING))
+            await s.commit()
+        return result
+
+    async def rows(s):
+        return {b: (st, h, t) for b, st, h, t in (await s.execute(select(Landing.branch, Landing.status, Landing.head_sha, Landing.train_id))).all()}
+
+    fake.assemble_train = handed_over_meanwhile
+    land_tick(client)
+    wait_for(lambda: idle(client, pid))
+    states = db(rows)
+    assert states["feat-a"] == ("open", "sha-newer", None) and states["feat-b"] == ("open", "sha-feat-b", None)
+    assert fake.land_specs == []  # nothing was pushed
+
+    fake.assemble_train = assemble
+    land_tick(client)
+    wait_for(lambda: idle(client, pid))
+    states = db(rows)
+    on = "merged" if land_first else "train"
+    assert states["feat-a"][:2] == (on, "sha-newer") and states["feat-b"][:2] == (on, "sha-feat-b")
+    assert states["feat-a"][2] == states["feat-b"][2] is not None  # one train, and it holds both of them
+
+
+def test_a_branch_held_while_its_land_first_assembly_is_made_is_not_pushed(client, project):
+    from datetime import datetime
+
+    from sqlalchemy import select, update
+
+    from plainboard.db import sessionmaker
+    from plainboard.models import Landing, LandingStatus
+    from test_mcp_server import db
+
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a", "feat-b"], land_first=True, check_command="")
+    assemble = fake.assemble_train
+
+    async def held_meanwhile(spec):
+        result = await assemble(spec)
+        async with sessionmaker()() as s:
+            await s.execute(update(Landing).where(Landing.branch == "feat-a").values(hold="manager", held_at=datetime(2026, 1, 1), hold_reason="wait"))
+            await s.commit()
+        return result
+
+    fake.assemble_train = held_meanwhile
+    land_tick(client)
+    wait_for(lambda: idle(client, pid))
+    assert fake.land_specs == []  # nothing pushed: the held branch was in the assembly
+
+    async def statuses(s):
+        return dict((await s.execute(select(Landing.branch, Landing.status))).all())
+
+    assert db(statuses) == {"feat-a": LandingStatus.WAITING, "feat-b": LandingStatus.WAITING}
+    fake.assemble_train = assemble
+    land_tick(client)
+    wait_for(lambda: idle(client, pid))
+    (landed,) = fake.land_specs
+    assert set(landed.delete_branches) == {"feat-b"}  # the next one goes without the held branch

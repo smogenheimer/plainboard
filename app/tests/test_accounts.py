@@ -949,3 +949,72 @@ def test_reusing_limit_notice_records_a_cutoff_after_a_new_reply(client, project
             assert not await _limit_since_answer(s, conv.id)
 
     client.portal.call(run)
+
+
+def test_update_usage_limits_reports_a_failed_or_frozen_reading(client, monkeypatch):
+    """#27: the person's button answers with an error, not stale values after a long wait, and still reads at most once a minute."""
+    import time
+
+    from plainboard.api import system
+
+    fake, runs = runner(client), client.app_ref.state.runs
+    wait_for(lambda: not (runs._limits_task and not runs._limits_task.done()))
+    assert client.post("/api/limits/refresh").status_code == 200
+    calls = len(fake.limit_calls)
+    assert calls and client.post("/api/limits/refresh").status_code == 200 and len(fake.limit_calls) == calls  # once a minute
+
+    # A background refresh skips the accounts that just reported: it does not count as the person's reading.
+    runs._limits_read = 0.0
+
+    async def background():
+        runs.refresh_limits(force=True)
+
+    client.portal.call(background)
+    wait_for(lambda: runs._limits_task.done())
+    calls = len(fake.limit_calls)
+    assert client.post("/api/limits/refresh").status_code == 200 and len(fake.limit_calls) > calls
+
+    runs._limits_read = 0.0
+    fake.limits_fail = True
+    failed = client.post("/api/limits/refresh")
+    assert failed.status_code == 502 and "Could not read the usage limits now" in failed.text
+    assert client.post("/api/limits/refresh").status_code == 502  # again within the minute: the error, not the old values
+
+    fake.limits_fail, fake.limits_hang = False, 1.0
+    runs._limits_read = 0.0
+    monkeypatch.setattr(system, "READ_LIMITS_TIMEOUT", 0.2)
+    started = time.monotonic()
+    assert client.post("/api/limits/refresh").status_code == 502
+    assert time.monotonic() - started < 0.9
+    wait_for(lambda: runs._limits_task.done())
+    # The reading went on and succeeded: within the minute it is the answer, not the timeout.
+    fake.limits_hang, calls = 0.0, len(fake.limit_calls)
+    assert client.post("/api/limits/refresh").status_code == 200 and len(fake.limit_calls) == calls
+
+    # A reading without a timeout (the limit pause's) hides a failure: the button does not take it for its own.
+    runs._limits_read, fake.limits_fail = 0.0, True
+
+    async def unseen():
+        await runs.read_limits_now()
+
+    client.portal.call(unseen)
+    assert client.post("/api/limits/refresh").status_code == 502
+
+
+def test_update_usage_limits_waits_once_across_a_reading_already_going_on(client, monkeypatch):
+    """The button's waiting limit covers the reading it waits for first and its own: not each of them in turn."""
+    import asyncio
+
+    from plainboard.api import system
+
+    fake, runs = runner(client), client.app_ref.state.runs
+    wait_for(lambda: not (runs._limits_task and not runs._limits_task.done()))
+    monkeypatch.setattr(system, "READ_LIMITS_TIMEOUT", 1.0)
+    runs._limits_read, fake.limits_hang = 0.0, 0.6
+
+    async def going_on():  # a background reading that ends within the limit
+        runs._limits_task = asyncio.create_task(asyncio.sleep(0.6))
+
+    client.portal.call(going_on)
+    assert client.post("/api/limits/refresh").status_code == 502  # 0.6 + 0.6: past the one limit
+    wait_for(lambda: runs._limits_task.done())

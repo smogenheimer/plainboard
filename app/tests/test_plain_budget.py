@@ -62,6 +62,20 @@ def test_the_project_pauses_once_every_subscription_is_over_budget_and_goes_on_a
     body = client.get(f"/api/projects/{pid}").json()
     assert body["limit_paused_at"] and body["limit_resumes_at"]
     assert body["limit_budget"]["window"] == "five_hour" and body["limit_budget"]["budget"] in (0.5, 0.7)
+    # Its queued work shows the wait, with the budget, although no turn of it starts (#24).
+    dev = agents_by_slug(client, pid)["dev"]["id"]
+
+    async def queue():
+        from plainboard.db import sessionmaker
+        from plainboard.models import Assignment
+
+        async with sessionmaker()() as s:
+            s.add(Assignment(project_id=pid, agent_id=dev, title="Held", instructions="SAY done"))
+            await s.commit()
+
+    client.portal.call(queue)
+    wait = next(a for a in client.get(f"/api/projects/{pid}/agents").json() if a["id"] == dev)["limit_wait"]
+    assert wait["reason"] == "five_hour" and wait["budget"] in (0.5, 0.7) and wait["account"] in ("Claude", "Second") and wait["until"]
     wait_for(lambda: tick(client) == (0, 1), timeout=6)  # the windows reset: it goes on by itself
     body = client.get(f"/api/projects/{pid}").json()
     assert body["limit_paused_at"] is None and body["limit_budget"] is None
@@ -97,6 +111,13 @@ def test_a_queued_turn_says_which_budget_holds_it(client, project):
 
     assert call(client, pid, "dev", as_supervisor) is None
 
+    # PlainBoard's own background work (a summary, a cleanup) is held by the budget too; the raw reserve is not reached.
+    async def background(s, agent):
+        account = await service.pick(s, "claude_code", agent, fresh=True)
+        return await service.held_back(s, account, agent), service.kept_back(account, await service.limits_service.windows(s), agent)
+
+    assert call(client, pid, "dev", background) == (True, False)
+
 
 def test_a_projects_own_budget_lowers_the_subscriptions_never_raises_it(client, project):
     from plainboard.services import accounts as service
@@ -110,7 +131,7 @@ def test_a_projects_own_budget_lowers_the_subscriptions_never_raises_it(client, 
     assert client.patch(f"/api/projects/{pid}", json={"budgets": {"five_hour": 0.5}}).json()["budgets"] == {"five_hour": 0.5}
     assert tick(client) == (1, 0)  # this project only
     assert client.get(f"/api/projects/{other}").json()["limit_paused_at"] is None
-    assert client.get(f"/api/projects/{pid}").json()["limit_budget"] == {"window": "five_hour", "budget": 0.5}
+    assert client.get(f"/api/projects/{pid}").json()["limit_budget"] == {"account": "Claude", "window": "five_hour", "budget": 0.5}
 
     # A higher share than the subscription's does not raise it.
     budget(client, "Claude", five_hour=0.4)
@@ -134,5 +155,5 @@ def test_budgets_are_validated(client, project):
     # 1 or nothing: no budget.
     assert budget(client, "Claude", five_hour=1, seven_day=0.7, seven_day_opus=None)["budgets"] == {"seven_day": 0.7}
     assert client.patch(f"/api/projects/{pid}", json={"budgets": {"five_hour": 1.0, "seven_day": 0.25}}).json()["budgets"] == {"seven_day": 0.25}
-    assert client.patch(f"/api/projects/{pid}", json={"budgets": {}}).json()["budgets"] == {}
-    assert budget(client, "Claude")["budgets"] == {}
+    assert client.patch(f"/api/projects/{pid}", json={"budgets": {}}).json()["budgets"] is None
+    assert budget(client, "Claude")["budgets"] is None

@@ -7,6 +7,8 @@ Areas (a switcher at the top of the navigation) and groups (headings) of a doc s
 pages; a page at the top names its area and group. Without any, a site looks as before.
 """
 from alembic import op
+
+from plainboard.migrations.constraints import drop_foreign_keys
 import sqlalchemy as sa
 
 revision = "0099"
@@ -59,8 +61,8 @@ def downgrade() -> None:
     with op.batch_alter_table("doc_pages") as batch:
         batch.drop_index("ix_doc_pages_group_id")
         batch.drop_index("ix_doc_pages_area_id")
-        batch.drop_constraint("fk_doc_pages_group_id", type_="foreignkey")
-        batch.drop_constraint("fk_doc_pages_area_id", type_="foreignkey")
+        drop_foreign_keys(batch, "doc_pages", "group_id")
+        drop_foreign_keys(batch, "doc_pages", "area_id")
         batch.drop_column("group_id")
         batch.drop_column("area_id")
     op.drop_table("doc_groups")

@@ -14,10 +14,12 @@ import base64
 import functools
 import inspect
 import mimetypes
+import shlex
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal
 
@@ -31,8 +33,9 @@ from pydantic import Field
 from sqlalchemy import select
 from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
-from starlette.types import Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 
+from ..config import get_config
 from ..db import sessionmaker
 from ..models import Attachment, Decision, DecisionStatus, Project, Run, RunStatus, Task
 from ..schemas import CustomerTextIn, HealthOut
@@ -40,6 +43,7 @@ from ..services import access
 from ..services import agents as agent_service
 from ..services import board as board_service
 from ..services import decisions as decision_service
+from ..services import file_links
 from ..services import health as health_service
 from ..services import landings as landing_service
 from ..services import personal_tokens as token_service
@@ -51,17 +55,35 @@ from ..services.util import truncate
 from ..tools import board as board_tools
 from ..tools import team as team_tools
 from ..tools.registry import ToolError as AgentToolError
+from . import files as files_api
 from .guard import is_https
 
 PATH = "/mcp"
 WAIT_MAX = 50  # seconds a tool may wait: far below Cloudflare's 100 s
 TEXT_INLINE = 64 * 1024  # a text attachment up to this size comes back as text
-UPLOAD_MAX = 10 * 1024 * 1024
+# The SDK holds a whole /mcp request in memory before it parses it: kept at its 4 MB, not raised to the
+# upload limit. Inline files stay below it with base64 (4/3) and JSON; bigger ones go through upload_url.
+MCP_BODY = 4 * 1024 * 1024
+INLINE_MB = 2
+TOO_LARGE = "Request too large for /mcp (max {body} MB). upload_attachment takes at most {inline} MB inline: use upload_url for bigger files."
 INSTRUCTIONS = (
     "PlainBoard: a Kanban board with a team of AI agents per project. You act as the person whose token this is, with their rights. "
     "Start with list_projects; tickets are named by project and number (#12). The manager plans and delegates: talk to it with chat, "
-    "then wait_for_reply. Tickets, comments and decisions are read by the agents."
+    "then wait_for_reply. Tickets, comments and decisions are read by the agents. "
+    "Files: at most {mb} MB each. Attach one with upload_url (a curl command); upload_attachment inline only up to {inline} MB. "
+    "If you hold your token, the REST API works too, with the token as Bearer: POST multipart 'files' to "
+    "/api/tasks/<ticket id>/attachments (upload_url shows it), GET /api/attachments/<id>."
 )
+
+
+def upload_mb() -> int:
+    """The one size limit for a file, whichever way it comes (services/board.store_attachment)."""
+    return get_config().max_upload_mb
+
+
+def inline_mb() -> int:
+    """What upload_attachment takes inline: what fits into one /mcp request."""
+    return min(INLINE_MB, upload_mb())
 
 
 @dataclass(frozen=True)
@@ -526,7 +548,7 @@ async def mentions(unread_only: bool = True) -> str:
     ) or "No mentions."
 
 
-@tool("An attachment: text files come back as text, others as a download URL (send your token as Bearer).")
+@tool("An attachment: small text as text, else a curl command to download it.")
 async def get_attachment(attachment_id: int) -> str:
     async with sessionmaker()() as session:
         await check(session, "GET", "/api/attachments/{attachment_id}", attachment_id=attachment_id)
@@ -539,10 +561,33 @@ async def get_attachment(attachment_id: int) -> str:
     textual = (attachment.content_type or mimetypes.guess_type(attachment.filename)[0] or "").startswith(("text/", "application/json")) or attachment.filename.endswith((".md", ".txt", ".log", ".csv", ".json", ".yaml", ".yml"))
     if textual and attachment.size <= TEXT_INLINE and path.exists():
         return f"{head}:\n" + (await anyio.Path(path).read_bytes()).decode("utf-8", errors="replace")
-    return f"{head}: {attachment_url(attachment)}"
+    c = caller()
+    assert c.principal.token_id is not None
+    url = f"{c.base_url}{files_api.router.prefix}/download/{attachment.id}/{file_links.download_token(c.principal.token_id, attachment.id)}"
+    return f"{head}. Download within {file_links.MAX_AGE // 60} minutes:\ncurl -sSf -o {shlex.quote(attachment.filename)} '{url}'"
 
 
-@tool("Attach a file to a ticket: text, or base64 for binary files.", read=False)
+@tool("Attach a file to a ticket: a one-time curl command uploads it (max {mb} MB). Same name: a new version.", read=False)
+async def upload_url(
+    project: ProjectRef,
+    number: Number,
+    filename: Annotated[str, Field(min_length=1, max_length=200)],
+    replaces: Annotated[int | None, Field(description="Id of the version it replaces")] = None,
+) -> str:
+    c = caller()
+    async with sessionmaker()() as session:
+        task = await ticket_of(session, await project_of(session, project), number)
+        await check(session, "POST", "/api/tasks/{task_id}/attachments", task_id=task.id)
+    assert c.principal.token_id is not None
+    name = Path(filename).name or "file"
+    url = f"{c.base_url}{files_api.router.prefix}/upload/{task.id}/{file_links.upload_token(c.principal.token_id, task.id, name, replaces)}"
+    return (
+        f"Run within {file_links.MAX_AGE // 60} minutes, once (max {upload_mb()} MB), with the path of your file:\ncurl -sS -T <file> '{url}'\n"
+        f"Or with your token: curl -sS -H 'Authorization: Bearer <token>' -F files=@<file> '{c.base_url}/api/tasks/{task.id}/attachments'"
+    )
+
+
+@tool("Attach text, or base64 if you have no shell, inline (max {inline} MB). Bigger files: upload_url.", read=False)
 async def upload_attachment(
     project: ProjectRef,
     number: Number,
@@ -556,8 +601,8 @@ async def upload_attachment(
         data = text.encode() if text is not None else base64.b64decode(content_base64 or "", validate=True)
     except ValueError:
         raise ToolError("content_base64 is not valid base64.") from None
-    if len(data) > UPLOAD_MAX:
-        raise ToolError(f"At most {UPLOAD_MAX // (1024 * 1024)} MB.")
+    if len(data) > inline_mb() * 1024 * 1024:
+        raise ToolError(f"At most {inline_mb()} MB inline: use upload_url for bigger files (max {upload_mb()} MB).")
     async with sessionmaker()() as session:
         task = await ticket_of(session, await project_of(session, project), number)
     kind = mimetypes.guess_type(filename)[0] or ("text/plain" if text is not None else "application/octet-stream")
@@ -587,15 +632,18 @@ async def usage_limits(project: ProjectRef) -> str:
 
 
 def _untitled(node: Any) -> Any:
-    """A schema without the generated titles: they are sent to the client's model with every request."""
+    """A schema without the generated titles and ``"default": null`` (what is not required may be left out):
+    they are sent to the client's model with every request."""
     if isinstance(node, dict):
-        return {k: _untitled(v) for k, v in node.items() if not (k == "title" and isinstance(v, str))}
+        return {k: _untitled(v) for k, v in node.items() if not (k == "title" and isinstance(v, str)) and not (k == "default" and v is None)}
     return [_untitled(v) for v in node] if isinstance(node, list) else node
 
 
 def build() -> MCPServer:
-    server = MCPServer("plainboard", title="PlainBoard", instructions=INSTRUCTIONS)
+    mb, inline = upload_mb(), inline_mb()
+    server = MCPServer("plainboard", title="PlainBoard", instructions=INSTRUCTIONS.format(mb=mb, inline=inline))
     for fn, description, read in _TOOLS:
+        description = description.replace("{mb}", str(mb)).replace("{inline}", str(inline))
         hints = ToolAnnotations(read_only_hint=True) if read else ToolAnnotations(read_only_hint=False, destructive_hint=False)
         server.add_tool(fn, name=fn.__name__, description=description, annotations=hints, structured_output=False)
         registered = server._tool_manager.get_tool(fn.__name__)
@@ -616,7 +664,10 @@ class Endpoint:
         self.server = build()
         # Hosts are not checked here: PlainBoard runs under any name; the Guard refuses other sites' pages.
         self.server.streamable_http_app(
-            stateless_http=True, json_response=True, transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False)
+            stateless_http=True,
+            json_response=True,
+            max_request_body_size=MCP_BODY,
+            transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False)
         )
         self.limit = token_service.RateLimit()
 
@@ -642,8 +693,20 @@ class Endpoint:
             return
         principal = Principal(user=user, token_id=token.id, read_only=token.read_only)
         reset = _caller.set(Caller(self.app, principal, secret.strip(), _base_url(conn)))
+        too_large = False
+
+        async def send_explained(message: Message) -> None:
+            # The SDK's 413 says only "Request body too large": say the limits and the way around them.
+            nonlocal too_large
+            if message["type"] == "http.response.start" and message["status"] == 413:
+                too_large = True
+                detail = TOO_LARGE.format(body=MCP_BODY // (1024 * 1024), inline=inline_mb())
+                await JSONResponse({"detail": detail}, status_code=413)(scope, receive, send)
+            elif not too_large:
+                await send(message)
+
         try:
-            await self.server.session_manager.handle_request(scope, receive, send)
+            await self.server.session_manager.handle_request(scope, receive, send_explained)
         finally:
             _caller.reset(reset)
 
