@@ -674,7 +674,7 @@ async def github_merge(ref: MergeRequest) -> CheckResult:
             if ref.branch and await github.merged_soon(ref.credentials, ref.repo, ref.number):
                 await trains.delete_branches(ref.credentials, ref.remote, ref.key, {ref.branch: ref.head_sha})
             return CheckResult(ok=True, detail="fast-forward")
-    result = await github.merge(ref.credentials, ref.repo, ref.number, ref.methods)
+    result = await github.merge(ref.credentials, ref.repo, ref.number, ref.methods, ref.head_sha)
     if result.ok and ref.key and ref.remote and ref.delete_branches:
         await trains.delete_branches(ref.credentials, ref.remote, ref.key, ref.delete_branches)
     if result.ok and result.detail == "squash" and ref.key and ref.remote and ref.base and ref.head_sha and ref.restack:

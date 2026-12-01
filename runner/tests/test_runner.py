@@ -933,6 +933,17 @@ async def test_merge_tries_the_methods_a_repository_allows(monkeypatch):
     result = await github.merge(Credentials(github_token="t"), "acme/api", 7)
     assert not result.ok and "not mergeable" in result.detail and calls[5:] == ["x"]  # another method would fail the same way
 
+    # Only the commit that was checked and approved: a head pushed since makes GitHub refuse the merge.
+    seen = []
+
+    async def record(args, cwd, env, timeout=600):
+        seen.append(args)
+        return ""
+
+    monkeypatch.setattr(github, "run_cmd", record)
+    assert (await github.merge(Credentials(github_token="t"), "acme/api", 9, ["squash"], head_sha="abc123")).ok
+    assert seen[-1][-2:] == ["--match-head-commit", "abc123"]
+
 
 async def test_how_far_the_running_plainboard_is_behind_its_upstream():
     from plainboard_runner import github

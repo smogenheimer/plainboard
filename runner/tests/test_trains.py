@@ -156,7 +156,8 @@ class FakeGh:
             return "[false,true,true]"
         if args[:3] == ["gh", "pr", "view"]:
             return '{"state": "MERGED"}'
-        method = args[-2]
+        method = next(a for a in args if a in ("--merge", "--rebase", "--squash"))
+        assert args[args.index("--match-head-commit") + 1]  # only the train's checked commit is merged
         self.calls.append(method)
         if method == "--rebase":
             raise WorkspaceError("gh pr failed: GraphQL: This branch can't be rebased (mergePullRequest)")
