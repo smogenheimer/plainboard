@@ -10,7 +10,8 @@ its reviewers gets one assignment with the diff and the ticket. They give their 
 all approve, it lands. Findings: they go to the author as one repair, and the branch lands after it without a
 second review unless a reviewer asked for one. The project's owner can let it land without the review.
 A verdict is on one commit (``head``): another one, handed over or pushed, is reviewed by the same reviewers and whom its
-paths call for before it lands, and a train lands an approved branch only with the approved commit (TrainSpec.reviewed).
+paths call for before it lands, and a train lands an approved branch only with the approved commit (TrainSpec.reviewed);
+with area reviewers, any other branch only with the commit whose paths its hand-over read (pins).
 The orchestration (assignments, the repair) is in orchestration/reviews.py.
 """
 
@@ -156,6 +157,16 @@ def approved_head(landing: Landing) -> str:
     return review.get("head") or "" if review.get("state") == APPROVED else ""
 
 
+async def pins(session: AsyncSession, repo: Repository, landings: list[Landing]) -> dict[str, str]:
+    """The one commit each branch may land with (TrainSpec.reviewed): its approved one, and in a repository with area
+    reviewers every other branch's handed-over one, whose paths its hand-over read for them. Another one is left out
+    (TrainResult.moved, orchestration/reviews.moved)."""
+    approved = {p.branch: head for p in landings if (head := approved_head(p))}
+    if not await candidates(session, repo, None):
+        return approved
+    return {**{p.branch: p.head_sha for p in landings if p.head_sha}, **approved}
+
+
 @dataclass
 class Area:
     """What a hand-over found out for its area review before it took the branch's lock: the reviewers who may review the
@@ -173,7 +184,7 @@ def stays(known: Landing | None, head: str) -> bool:
     if again(review):
         return not repaired(known, head)  # the commit its findings are on: nothing to review again yet
     if review is None:
-        return bool(known and known.status in (LandingStatus.TRAIN, LandingStatus.BACK))  # on a train, or being repaired
+        return False  # also on a train or being repaired: the next train lands this commit (pins)
     if review.get("state") in (FINDINGS, SKIPPED):
         return True  # a repair is not reviewed again unless asked for; or the owner let it land without it
     return head in (review.get("head"), review.get("next_head")) or known.status == LandingStatus.TRAIN  # its train lands the approved commit
@@ -226,7 +237,10 @@ def diff_script(folder: str, branch: str, head: str, base: str, globs: list[str]
             f"git fetch -q origin {q(base)} 2>/dev/null" if base else "git fetch -q origin 2>/dev/null",
             f"git cat-file -e {head}^{{commit}} 2>/dev/null || git fetch -q origin {q(branch)} || exit 97",
             f"from=$(git merge-base {q(base_ref)} {head}) || exit 97",
-            f'files=$(git -c core.quotepath=off diff --name-only "$from" {head}) || exit 97',
+            # -z: each path as it is, not C-quoted (a name with a quote, a backslash or a control character); NUL becomes a line.
+            "out=$(mktemp) || exit 97",
+            f'git diff -z --name-only "$from" {head} >"$out" || {{ rm -f "$out"; exit 97; }}',
+            r'files=$(tr "\000" "\n" <"$out"); rm -f "$out"',
             matched(CHANGED_LIMIT),
             matched(1),
             f"echo {CHANGED_MARK}",

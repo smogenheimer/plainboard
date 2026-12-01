@@ -974,6 +974,14 @@ def held_for_message(branches: list[str]) -> str:
     )
 
 
+def pushed_after_hand_over(branch: str, head: str) -> str:
+    """To the author of a branch that was pushed to after its hand-over, in a repository with area reviewers (#29, reviews.moved)."""
+    return (
+        f"Commit {head[:10]} was pushed to your branch {branch} after you handed it over. PlainBoard holds it: it does not land until you hand it over "
+        "again with merge_when_green, once it has what should land."
+    )
+
+
 def given_back_while_busy(branch: str, what: str) -> str:
     """To the author of a branch that came back from a check run while it works (#202)."""
     return (

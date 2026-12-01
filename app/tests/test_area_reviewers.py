@@ -94,6 +94,32 @@ def test_paths_are_limited_per_glob_so_that_every_reviewer_keeps_its_evidence():
     assert [(agent, files) for agent, files, _ in review_service.chosen([a, z], out, False)][1] == (z, ["z/one.py"])
 
 
+def test_paths_are_read_as_they_are_not_as_git_quotes_them(tmp_path):
+    import os
+    import subprocess
+
+    # A git that, like the real one, C-quotes a name with a quote or a backslash in --name-only, unless -z.
+    names = ['db/migrations/a"b.sql', "db/migrations/c\\d.sql", "readme.md"]
+    fake = tmp_path / "bin" / "git"
+    fake.parent.mkdir()
+    fake.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  *merge-base*) echo base0 ;;\n'
+        '  *" diff "*|diff*) [ -n "$FAIL" ] && exit 1\n'
+        '    case "$*" in *-z*) printf \'%s\\0\' ' + " ".join(f"'{n}'" for n in names) + " ;;\n"
+        "    *) printf '%s\\n' '\"db/migrations/a\\\"b.sql\"' '\"db/migrations/c\\\\d.sql\"' readme.md ;; esac ;;\n"
+        "esac\n"
+    )
+    fake.chmod(0o755)
+    (tmp_path / "api").mkdir()
+    script = review_service.diff_script("api", "feat-a", "abc1234def", "main", ["db/migrations/**"])
+    env = {**os.environ, "PATH": f"{fake.parent}:{os.environ['PATH']}"}
+    run = lambda **extra: subprocess.run(["sh", "-c", script], cwd=tmp_path, env={**env, **extra}, capture_output=True, text=True)  # noqa: E731
+    assert sorted(review_service.read_changed(run().stdout)) == names[:2]
+    assert run(FAIL="1").returncode == 97  # the commits could not be read: not "no path matches"
+
+
 def test_without_a_risky_path_or_reviewer_nothing_changes(client, project):
     pid = project["id"]
     dev, rev = setup(client, pid, area=["app/**"])
@@ -460,6 +486,50 @@ def test_a_branch_lands_only_with_the_commit_its_review_approved(client, project
     assert "Approved" in verdict(client, pid, rev, approve=True)
     land_tick(client)
     assert fake.train_specs[-1].reviewed == {"feat-a": "bbb2222bbb"} and list(fake.train_results[-1].merged) == ["feat-a"]
+
+
+def test_a_commit_pushed_after_a_hand_over_that_needed_no_review_waits_for_a_hand_over_that_reads_it(client, project):
+    pid = project["id"]
+    dev, rev = setup(client, pid)
+    fake = runner(client)
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), ["app/x.py"])  # abc1234def: no risky path
+    fake.branches["feat-a"] = "bbb2222bbb"  # pushed after it, not handed over: it may touch one
+    land_tick(client)
+    wait_for(lambda: idle(client, pid))
+    assert fake.train_specs[-1].reviewed == {"feat-a": "abc1234def"} and not fake.train_results[-1].merged
+    assert flow_branch(client, pid)["held"] == "message" and reviews_of(client, pid, rev) == []
+    assert any("bbb2222bbb was pushed to your branch feat-a after you handed it over" in s.prompt for s in fake.specs)  # its author was woken
+    land_tick(client)
+    assert len(fake.train_specs) == 1  # held: no train
+    # Handed over again, its paths are read: a risky one waits for the reviewer.
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), [MIGRATION])
+    assert flow_branch(client, pid)["held"] == "review" and len(reviews_of(client, pid, rev)) == 1
+    assert "Approved" in verdict(client, pid, rev, approve=True)
+    land_tick(client)
+    assert fake.train_specs[-1].reviewed == {"feat-a": "bbb2222bbb"} and list(fake.train_results[-1].merged) == ["feat-a"]
+
+
+def test_without_area_reviewers_a_branch_lands_with_what_is_pushed(client, project):
+    pid = project["id"]
+    dev, rev = setup(client, pid, risky=[])
+    fake = runner(client)
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), None)
+    fake.branches["feat-a"] = "bbb2222bbb"
+    land_tick(client)
+    assert fake.train_specs[-1].reviewed == {} and list(fake.train_results[-1].merged) == ["feat-a"]
+
+
+def test_a_repair_after_a_failed_check_has_its_paths_read(client, project):
+    pid = project["id"]
+    dev, rev = setup(client, pid)
+    fake = runner(client)
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), ["app/x.py"])
+    land_tick(client)
+    finish_check(client, fake, every=True)
+    assert flow_branch(client, pid)["status"] == "repairing"
+    fake.branches["feat-a"] = "bbb2222bbb"
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), [MIGRATION])
+    assert flow_branch(client, pid)["held"] == "review" and len(reviews_of(client, pid, rev)) == 1
 
 
 @pytest.mark.parametrize("land_first", [False, True])

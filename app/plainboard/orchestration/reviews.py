@@ -9,9 +9,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import Agent, Assignment, AssignmentStatus, Landing, LandingStatus, Project, Repository, Task, utcnow
 from ..services import flow_log
+from ..services import landings as landing_service
 from ..services import reviews as review_service
 from ..services.util import truncate
-from . import prompts
+from . import inbox, prompts
 from .run_manager import RunManager
 
 FINDINGS_CHARS = 6000  # of one reviewer's findings, in the repair
@@ -131,26 +132,64 @@ async def _verdict(
 
 
 async def moved(s: AsyncSession, runs: RunManager, project: Project, repo: Repository, landing: Landing, head: str) -> None:
-    """A train left the branch out: its head is not the commit its review approved (pushed after it without a hand-over, or
-    handed over by the manager). Its reviewers review that one before it lands, with each reviewer its paths may call for
-    (they are not read here, as when its diff cannot be read)."""
+    """A train left the branch out: its head is not the commit it is pinned to (reviews.pins), pushed after it without a
+    hand-over (or, after an approval, handed over by the manager). Approved: its reviewers review that one before it lands,
+    with each reviewer its paths may call for (they are not read here, as when its diff cannot be read). Else see _pushed."""
     async with _lock(landing.id):
         await s.refresh(landing)
         review = dict(landing.review or {})
-        if review.get("state") != review_service.APPROVED or review.get("head") == head:
+        if review.get("state") != review_service.APPROVED:
+            if not head or head == landing.head_sha or landing_service.held(landing):
+                return
+            _pushed(landing, head)
+            await s.commit()
+        elif review.get("head") == head:
             return
-        assignment = await s.get(Assignment, landing.assignment_id) if landing.assignment_id else None
-        found = await review_service.candidates(s, repo, landing.agent_id)
-        picked = review_service.joined(await review_service.reviewers_of(s, review), review_service.chosen(found, None, bool(assignment and assignment.risky)))
-        landing.head_sha = head
-        if picked:
-            review_service.hold(landing, review_service.opened(picked, int(review.get("round", 1)), head, review), utcnow())
         else:
-            landing.review = {**review, "head": head}  # nobody left who reviews it: it lands as any other branch
-        await s.commit()
+            picked = await _moved(s, repo, landing, review, head)
+    if review.get("state") != review_service.APPROVED:
+        await _tell_author(s, runs, project, landing, head)
+        return
     await flow_log.record(s, project.id, "landing.review_moved", landing_id=landing.id, branch=landing.branch, head=head, reviewers=[a.id for a, _, _ in picked])
     if picked:
         await start(s, runs, project, repo, landing, picked)
+
+
+async def _moved(s: AsyncSession, repo: Repository, landing: Landing, review: dict, head: str) -> list[review_service.Picked]:
+    """An approved branch with another head: whom it is held for."""
+    assignment = await s.get(Assignment, landing.assignment_id) if landing.assignment_id else None
+    found = await review_service.candidates(s, repo, landing.agent_id)
+    picked = review_service.joined(await review_service.reviewers_of(s, review), review_service.chosen(found, None, bool(assignment and assignment.risky)))
+    landing.head_sha = head
+    if picked:
+        review_service.hold(landing, review_service.opened(picked, int(review.get("round", 1)), head, review), utcnow())
+    else:
+        landing.review = {**review, "head": head}  # nobody left who reviews it: it lands as any other branch
+    await s.commit()
+    return picked
+
+
+def _pushed(landing: Landing, head: str) -> None:
+    """A commit pushed after the hand-over of a branch its area review did not bind: what its paths call for was read for the
+    handed-over one only. Held until its author hands it over again (that reads them: flow._area_review), as after a message
+    (landings.MESSAGE); the manager's release_branch lets it land with this commit."""
+    landing.head_sha = head
+    landing_service.hold(landing, landing_service.MESSAGE, f"{head[:10]} was pushed after its hand-over", utcnow())
+
+
+async def _tell_author(s: AsyncSession, runs: RunManager, project: Project, landing: Landing, head: str) -> None:
+    from .landing import can_repair, label, tell_manager  # it imports this module's callers
+
+    author = await s.get(Agent, landing.agent_id) if landing.agent_id else None
+    await flow_log.record(s, project.id, "landing.pushed_after_hand_over", landing_id=landing.id, branch=landing.branch, head=head, agent_id=landing.agent_id)
+    if author is not None and not author.is_manager and can_repair(author):
+        await inbox.push(s, author.id, prompts.pushed_after_hand_over(landing.branch, head))
+        await runs.request_wake(s, author.id)
+        return
+    await tell_manager(
+        s, runs, project,
+        f"{await label(s, landing)}: {head[:10]} was pushed after it was handed over, so it does not land. Hand it over again (merge_when_green) or let it land as it is (release_branch).",
+    )  # fmt: skip
 
 
 async def missed(s: AsyncSession, runs: RunManager, now: datetime | None = None) -> None:

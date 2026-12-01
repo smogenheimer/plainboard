@@ -149,11 +149,6 @@ REVIEW_FILES_NAMED = 10  # changed files named per branch in a review; the rest 
 REVIEW_SUBJECTS = 5  # commit subjects named per branch in a review
 
 
-def approved_heads(pick: list[Landing]) -> dict[str, str]:
-    """Branches whose area review approved a commit (#29): they land with that one only, not with what is pushed after it."""
-    return {p.branch: head for p in pick if (head := review_service.approved_head(p))}
-
-
 def review_summary(summary: dict | None) -> str:
     """One branch's diff summary for its review (#31), compact: totals, the first files with +/- counts, commit subjects."""
     if not summary:
@@ -869,7 +864,7 @@ class LandingWatcher:
             members=[p.branch for p in pick],
             # A group failed together: a branch of it that needed no change still belongs on the train.
             skip_unchanged={p.branch: p.failed_sha for p in pick if p.failed_sha} if group is None else {},
-            reviewed=approved_heads(pick),
+            reviewed=await review_service.pins(s, r.repo, pick),
             busy_files=list(busy.files),
             # Required approvers (#28) review a pull request: a train checked by its command gets one too, from the start, so
             # the reviewers work while the check runs. It lands by the push of its checked commit; GitHub marks the pull request merged.
@@ -911,9 +906,9 @@ class LandingWatcher:
         await self._left_out(s, r, result, by_branch, tickets, now, busy)
 
     async def _pinned(self, r: Repo, spec: TrainSpec, result: TrainResult) -> TrainResult:
-        """The assembly, if every approved branch on it is at the commit its area review approved (#29). A runner from
+        """The assembly, if every branch on it is at the commit it is pinned to (#29, reviews.pins). A runner from
         before TrainSpec.reviewed merges whatever head it finds: then nothing of this assembly goes on (its pull request
-        is closed), those branches are reviewed again (TrainResult.moved), and the others go on the next train."""
+        is closed), those branches go to reviews.moved (TrainResult.moved), and the others go on the next train."""
         moved = {b: head for b, head in result.merged.items() if b in spec.reviewed and head != spec.reviewed[b]}
         if not moved:
             return result
@@ -1029,7 +1024,7 @@ class LandingWatcher:
             await s.commit()
             await flow_log.record(s, r.project.id, "landing.stuck", landing_id=landing.id, task_id=landing.task_id, branch=branch, why=why)
             await self._tell_manager(s, r, f"Not landed in {r.repo.name}: {await self._label(s, landing)} {why}. Read the report on its ticket and decide how to go on; merge_when_green puts it on a train again.")
-        for branch, head in result.moved.items():  # its head is not the commit its area review approved
+        for branch, head in result.moved.items():  # its head is not the commit it is pinned to (reviews.pins)
             await review_flow.moved(s, self._runs, r.project, r.repo, by_branch[branch], head)
 
     # ------------------------------------------------------------------ land first, check after
@@ -1051,7 +1046,7 @@ class LandingWatcher:
             branch=f"plainboard/land-{secrets.token_hex(4)}",
             members=[p.branch for p in pick],
             skip_unchanged={p.branch: p.failed_sha for p in pick if p.failed_sha},
-            reviewed=approved_heads(pick),
+            reviewed=await review_service.pins(s, r.repo, pick),
             busy_files=list(busy.files),
         )
         await s.commit()  # nothing of the database is held while the runner merges and pushes (see _depart)
