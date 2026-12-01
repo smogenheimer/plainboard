@@ -146,12 +146,16 @@ class ResolveDecisionArgs(BaseModel):
     attachment_ids: list[int] = Field(default_factory=list, description="Attachment version IDs the user was shown")
 
 
-def ticket_line(task: Task, action: str = "", columns: dict[int, str] | None = None, names: dict[int, str] | None = None, epics: dict[int, str] | None = None) -> str:
+def ticket_line(
+    task: Task, action: str = "", columns: dict[int, str] | None = None, names: dict[int, str] | None = None, epics: dict[int, str] | None = None,
+    statuses: dict[str, str] | None = None,
+) -> str:
     """``action``: what the user has to do for it (board.open_actions). ``columns``: the project's custom column names (#26).
-    ``names``: agent names, for its preferred member (#30). ``epics``: epic references (#47)."""
+    ``names``: agent names, for its preferred member (#30). ``epics``: epic references (#47). ``statuses``: the board's
+    names of the statuses (#51)."""
     labels = f" {{{', '.join(task.labels)}}}" if task.labels else ""
     waiting = f" (user to do: {action})" if action else ""
-    where = column_service.label(task.status, (columns or {}).get(task.column_id) if task.column_id else None)
+    where = column_service.label(task.status, (columns or {}).get(task.column_id) if task.column_id else None, (statuses or {}).get(task.status, ""))
     preferred = f" (preferred: {(names or {}).get(task.preferred_agent_id, '?')})" if task.preferred_agent_id else ""
     epic = f" <{(epics or {}).get(task.epic_id, '?')}>" if task.epic_id else ""
     return f"#{task.number} [{where}{', archived' if task.archived_at else ''}] ({task.priority}) {task.title}{epic}{labels}{preferred}{waiting}"
@@ -186,7 +190,8 @@ async def list_tasks(ctx: ToolContext, args: ListTasksArgs) -> str:
     columns = await column_service.names(ctx.session, ctx.project.id)
     names = await board_service.agent_names(ctx.session, ctx.project.id)
     epics = await epic_service.refs(ctx.session, ctx.project.id)
-    text = "\n".join(ticket_line(t, actions.get(t.id, ""), columns, names, epics) for t in page)
+    statuses = column_service.status_names(ctx.project)
+    text = "\n".join(ticket_line(t, actions.get(t.id, ""), columns, names, epics, statuses) for t in page)
     if len(page) < len(tasks):
         text += f"\n(showing {args.offset + 1}-{args.offset + len(page)} of {len(tasks)})"
     return text
@@ -195,7 +200,8 @@ async def list_tasks(ctx: ToolContext, args: ListTasksArgs) -> str:
 @tool("get_board_summary", "Ticket counts per status plus all open tickets.")
 async def get_board_summary(ctx: ToolContext, _args) -> str:
     on_board = select(Task.status, func.count()).where(Task.project_id == ctx.project.id, Task.archived_at.is_(None)).group_by(Task.status)
-    counts = ", ".join(f"{status}: {n}" for status, n in (await ctx.session.execute(on_board)).all()) or "empty board"
+    statuses = column_service.status_names(ctx.project)
+    counts = ", ".join(f"{column_service.label(status, None, statuses.get(status, ''))}: {n}" for status, n in (await ctx.session.execute(on_board)).all()) or "empty board"
     archived = await ctx.session.scalar(select(func.count()).select_from(Task).where(Task.project_id == ctx.project.id, Task.archived_at.is_not(None)))
     counts += f", archived: {archived}" if archived else ""
     open_tasks = [t for t in await board_service.list_tasks(ctx.session, ctx.project.id) if t.status != "done"]
@@ -207,7 +213,7 @@ async def get_board_summary(ctx: ToolContext, _args) -> str:
     if columns:
         per_column = select(Task.column_id, func.count()).where(Task.project_id == ctx.project.id, Task.archived_at.is_(None), Task.column_id.is_not(None)).group_by(Task.column_id)
         in_column = dict((await ctx.session.execute(per_column)).all())
-        counts += "\nColumns: " + ", ".join(f"{column_service.label(c.status, c.name)}: {in_column.get(c.id, 0)}" for c in columns)
+        counts += "\nColumns: " + ", ".join(f"{column_service.label(c.status, c.name, statuses.get(c.status, ''))}: {in_column.get(c.id, 0)}" for c in columns)
     agents = await board_service.agent_names(ctx.session, ctx.project.id)
     epics = await epic_service.refs(ctx.session, ctx.project.id)
     open_epics = await epic_service.on_board(ctx.session, ctx.project.id)
@@ -215,7 +221,7 @@ async def get_board_summary(ctx: ToolContext, _args) -> str:
         f"Counts: {counts}\n"
         + (f"Label colors: {colors}\n" if colors else "")
         + ("Open epics: " + "; ".join(open_epics) + "\n" if open_epics else "")
-        + "\n".join(ticket_line(t, actions.get(t.id, ""), names, agents, epics) for t in open_tasks[:40])
+        + "\n".join(ticket_line(t, actions.get(t.id, ""), names, agents, epics, statuses) for t in open_tasks[:40])
         + more
     )
 
@@ -274,7 +280,7 @@ async def update_task(ctx: ToolContext, args: UpdateTaskArgs) -> str:
     action = (await board_service.open_actions(ctx.session, [task.id])).get(task.id, "")
     columns = await column_service.names(ctx.session, ctx.project.id)
     names, epics = await board_service.agent_names(ctx.session, ctx.project.id), await epic_service.refs(ctx.session, ctx.project.id)
-    return f"Updated: {ticket_line(task, action, columns, names, epics)}" + (REVIEW_HINT if unmarked else "")
+    return f"Updated: {ticket_line(task, action, columns, names, epics, column_service.status_names(ctx.project))}" + (REVIEW_HINT if unmarked else "")
 
 
 @tool("set_test_steps", "Write a ticket's test steps (the Tester follows them).", SetTestStepsArgs)
@@ -383,10 +389,10 @@ async def resolve_decision(ctx: ToolContext, args: ResolveDecisionArgs) -> str:
 
 
 class ColumnChange(BaseModel):
-    action: Literal["add", "rename", "remove"]
-    name: str = Field(min_length=1, max_length=60, description="The column (for add: the new one)")
-    status: Status | None = Field(default=None, description="add: the status it goes into")
-    new_name: str = Field(default="", max_length=60, description="rename: its new name")
+    action: Literal["add", "rename", "remove", "rename_status"]
+    name: str = Field(default="", max_length=60, description="The column (for add: the new one); not for rename_status")
+    status: Status | None = Field(default=None, description="add: the status it goes into; rename_status: the status")
+    new_name: str = Field(default="", max_length=60, description="rename: its new name; rename_status: the board's name of the status (empty = built-in)")
     reason: str = Field(default="", max_length=300)
 
 
@@ -398,7 +404,7 @@ class ProposeColumnsArgs(BaseModel):
 
 @tool(
     "propose_board_columns",
-    "Propose custom board columns inside the statuses (add/rename/remove). The user applies or declines it with one click; you never change columns yourself.",
+    "Propose custom board columns inside the statuses (add/rename/remove) or board names of the statuses (rename_status). The user applies or declines it with one click; you never change columns yourself.",
     ProposeColumnsArgs,
     roles=(MANAGER,),
 )
@@ -406,8 +412,10 @@ async def propose_board_columns(ctx: ToolContext, args: ProposeColumnsArgs) -> s
     task = await board_service.get_task_by_number(ctx.session, ctx.project.id, args.task_number)
     changes = [c.model_dump(exclude_defaults=True) | {"action": c.action, "name": c.name} for c in args.changes]
     for change in changes:
-        if change["action"] == "add" and not change.get("status"):
-            raise ToolError(f'Adding "{change["name"]}" needs its status.')
+        if change["action"] in ("add", "rename_status") and not change.get("status"):
+            raise ToolError(f'{change["action"]} "{change["name"]}" needs its status.')
+        if change["action"] != "rename_status" and not change["name"].strip():
+            raise ToolError(f"{change['action']} needs the column's name.")
         if change["action"] == "rename" and not change.get("new_name"):
             raise ToolError(f'Renaming "{change["name"]}" needs new_name.')
     await column_service.validate_changes(ctx.session, ctx.project.id, changes)
