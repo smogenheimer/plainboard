@@ -249,3 +249,17 @@ def test_a_train_whose_push_finds_the_base_moved_closes_its_pull_request_before_
     fake.land_error = ""
     land_tick(client)
     assert len(fake.train_specs) == 2 and fake.train_specs[-1].members == ["feat-a"]
+
+
+def test_a_train_whose_push_is_refused_closes_its_pull_request(client, project):
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a"], url=GITHUB)
+    with_token(client, pid)
+    assert require(client, pid, ["octocat"]).status_code == 200
+    land_tick(client)
+    number = fake.train_results[-1].number
+    finish_check(client, fake)
+    review(fake, number, "octocat", "APPROVED")
+    fake.land_error = "protected branch hook declined"
+    land_tick(client)
+    assert number in fake.closed  # the train is over: its pull request does not stay open on GitHub

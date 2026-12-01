@@ -383,6 +383,7 @@ class LandingWatcher:
             await self._close_pull_request(r, train)  # its approvals belong to this train, not the next one
             await self._abort(s, r, train, members, now)  # assembled and checked again on the new base
         else:
+            await self._close_pull_request(r, train)
             await self._stuck(s, r, train, members, f"passed the check but could not be pushed to {train.base}: {truncate(landed.detail, 300)}")
         return True
 
