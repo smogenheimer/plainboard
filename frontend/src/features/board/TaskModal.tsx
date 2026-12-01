@@ -16,6 +16,7 @@ import { PROOF_KINDS, proofPair } from "../../lib/proof";
 import { formatDateTime, timeAgo } from "../../lib/format";
 import { useDuration, useWorkSeconds } from "../../lib/time";
 import { useDraft } from "../../lib/drafts";
+import { useAutoGrow } from "../../lib/hooks";
 import { limitWaitText, waitOf } from "../../lib/limitWait";
 import { useShell } from "../layout/shell-context";
 import { STATUSES } from "./Board";
@@ -134,8 +135,8 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
       onClose={onClose}
       width="max-w-4xl"
       title={
-        <div className="flex items-center gap-2">
-          <span className="font-normal text-fg-3">#{data.number}</span>
+        <div className="flex items-start gap-2">
+          <span className="py-0.5 font-normal text-fg-3">#{data.number}</span>
           <TitleEditor value={data.title} onSave={(title) => patch({ title })} canWrite={canWrite} />
         </div>
       }
@@ -304,15 +305,24 @@ function SectionTitle({ children, right }: { children: ReactNode; right?: ReactN
 
 function TitleEditor({ value, onSave, canWrite }: { value: string; onSave: (v: string) => void; canWrite: boolean }) {
   const [draft, setDraft] = useState(value);
+  const ref = useRef<HTMLTextAreaElement>(null);
   useEffect(() => setDraft(value), [value]);
-  if (!canWrite) return <span className="min-w-0 flex-1 px-1 py-0.5">{value}</span>;
+  // A long title wraps instead of being cut off (on a phone most are long): one line that grows.
+  useAutoGrow(ref, canWrite && draft);
+  if (!canWrite) return <span className="min-w-0 flex-1 px-1 py-0.5 break-words">{value}</span>;
   return (
-    <input
+    <textarea
+      ref={ref}
+      rows={1}
       value={draft}
-      onChange={(e) => setDraft(e.target.value)}
+      onChange={(e) => setDraft(e.target.value.replace(/\n/g, " "))}
       onBlur={() => draft.trim() && draft !== value && onSave(draft.trim())}
-      onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
-      className="min-w-0 flex-1 rounded-sm bg-transparent px-1 py-0.5 outline-none hover:bg-sunk focus:bg-sunk"
+      onKeyDown={(e) => {
+        if (e.key !== "Enter") return;
+        e.preventDefault();
+        e.currentTarget.blur();
+      }}
+      className="min-w-0 flex-1 resize-none rounded-sm bg-transparent px-1 py-0.5 break-words outline-none hover:bg-sunk focus:bg-sunk"
     />
   );
 }

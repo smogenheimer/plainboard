@@ -64,23 +64,25 @@ export function BudgetFields({ windows, budgets, onSave }: { windows: LimitWindo
     <div className="space-y-1.5" data-part="plain-budget">
       {[...known.values()].map((window) => (
         <label key={window.name} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-3">
-          <span className="truncate">{limitName(t, window)}</span>
+          <span className="break-words">{limitName(t, window)}</span>
           <span className="flex items-center gap-1">
+            {/* The field's own w-full would win over a width here: the span sizes it. */}
+            <span className="w-20">
             <Input
               type="number"
               min="1"
               max="100"
               step="any"
-              className="w-20"
               aria-label={t("budget.field", { window: limitName(t, window) })}
               placeholder="100"
               value={draft[window.name] ?? ""}
               onChange={(e) => setDraft({ ...draft, [window.name]: e.target.value })}
               onBlur={save}
             />
+            </span>
             %
           </span>
-          <span className="w-24 text-right text-fg-3">{window.utilization >= 0 ? t("budget.now", { percent: Math.round(window.utilization * 100) }) : ""}</span>
+          <span className="min-w-16 text-right whitespace-nowrap text-fg-3">{window.utilization >= 0 ? t("budget.now", { percent: Math.round(window.utilization * 100) }) : ""}</span>
         </label>
       ))}
       {invalid && <p className="text-you-fg">{t("budget.invalid")}</p>}

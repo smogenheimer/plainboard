@@ -96,7 +96,8 @@ function OpenDecision({ decision, attachments, onView }: { decision: Decision; a
       </div>
       <Thumbs ids={decision.attachment_ids} attachments={attachments} onView={onView} />
       {decision.options.length > 0 && (
-        <div className={clsx("grid gap-2", visual && "sm:grid-cols-2")}>
+        // grid-cols-1: a long link or name in an option wraps instead of widening the column past the card and its button.
+        <div className={clsx("grid grid-cols-1 gap-2", visual && "sm:grid-cols-2")}>
           {decision.options.map((option, index) => (
             <div key={index} className="flex flex-col gap-2 rounded-sm bg-bg p-2 ring-1 ring-line">
               <Thumbs ids={option.attachment_ids} attachments={attachments} onView={onView} />

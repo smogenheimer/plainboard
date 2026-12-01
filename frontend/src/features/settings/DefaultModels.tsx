@@ -22,11 +22,12 @@ export function DefaultModels({ provider, values, set }: { provider?: ProviderIn
         const efforts = [...(provider?.efforts ?? []), ...(effort && !provider?.efforts.includes(effort) ? [effort] : [])];
         return (
           <Field key={role.model} group label={t(role.label)} hint={t(role.hint)}>
-            <div className="flex items-start gap-2">
-              <div className="min-w-0 flex-1">
+            {/* Side by side where there is room; on a phone the effort gets its own line instead of being cut to "Effort: m…". */}
+            <div className="flex flex-wrap items-start gap-2">
+              <div className="min-w-0 flex-1 basis-48">
                 <ModelSelect provider={provider} value={values[role.model] ?? ""} onChange={(v) => set({ [role.model]: v })} />
               </div>
-              <div className="w-32 shrink-0 sm:w-40">
+              <div className="w-full sm:w-40">
                 <Select aria-label={t("settings.defaultEffort")} value={effort} onChange={(e) => set({ [role.effort]: e.target.value || null })}>
                   <option value="">{t("settings.effortOwn")}</option>
                   {efforts.map((e) => (
