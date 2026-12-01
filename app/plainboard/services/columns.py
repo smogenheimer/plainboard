@@ -15,7 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..events import bus
-from ..models import BoardColumn, Task, TaskStatus
+from ..models import BoardColumn, Task, TaskStatus, name_key
 from ..schemas import BoardColumnOut
 from .errors import NotFound, ServiceError
 
@@ -60,7 +60,7 @@ def _status(status: str) -> str:
 
 async def _check_free(session: AsyncSession, project_id: int, name: str, except_id: int | None = None) -> None:
     for column in await list_columns(session, project_id):
-        if column.id != except_id and column.name.lower() == name.lower():
+        if column.id != except_id and column.name_key == name_key(name):
             raise ServiceError(f'There is a column "{column.name}" already ({column.status})', 409)
 
 
@@ -70,7 +70,7 @@ async def publish(session: AsyncSession, project_id: int) -> None:
 
 
 async def _changed(session: AsyncSession, project_id: int, commit: bool, name: str = "") -> None:
-    """``name``: the column's new name, which another request may have just taken (uq_board_columns_project_name)."""
+    """``name``: the column's new name, which another request may have just taken (uq_board_columns_project_name_key)."""
     try:
         if commit:
             await session.commit()
@@ -139,7 +139,7 @@ async def resolve(session: AsyncSession, project_id: int, status: str, name: str
         return None
     of_status = [c for c in await list_columns(session, project_id) if c.status == status]
     for column in of_status:
-        if column.name.lower() == name.lower():
+        if column.name_key == name_key(name):
             return column.id
     known = ", ".join(c.name for c in of_status) or "none"
     raise ServiceError(f'No column "{name}" in {status} (its columns: {known})')
@@ -175,23 +175,23 @@ def briefing_line(columns: list[BoardColumn]) -> str:
 
 async def validate_changes(session: AsyncSession, project_id: int, changes: list[dict[str, Any]]) -> None:
     """Fails with what is wrong, before anything is proposed or applied (on a copy of the columns)."""
-    columns = {c.name.lower(): c.status for c in await list_columns(session, project_id)}
+    columns = {c.name_key: c.status for c in await list_columns(session, project_id)}
     for change in changes:
         action, name = change.get("action"), _clean(change.get("name", ""))
         if action == "add":
             _status(change.get("status", ""))
-            if name.lower() in columns:
+            if name_key(name) in columns:
                 raise ServiceError(f'There is a column "{name}" already')
-            columns[name.lower()] = change["status"]
+            columns[name_key(name)] = change["status"]
         elif action in ("rename", "remove"):
-            if name.lower() not in columns:
+            if name_key(name) not in columns:
                 raise ServiceError(f'No column "{name}"')
-            status = columns.pop(name.lower())
+            status = columns.pop(name_key(name))
             if action == "rename":
                 new = _clean(change.get("new_name", ""))
-                if new.lower() in columns:
+                if name_key(new) in columns:
                     raise ServiceError(f'There is a column "{new}" already')
-                columns[new.lower()] = status
+                columns[name_key(new)] = status
         else:
             raise ServiceError(f"Unknown change: {action}")
 
@@ -211,11 +211,11 @@ async def apply_changes(session: AsyncSession, project_id: int, changes: list[di
     await validate_changes(session, project_id, changes)
     moved: list[int] = []
     for change in changes:
-        by_name = {c.name.lower(): c for c in await list_columns(session, project_id)}
+        by_name = {c.name_key: c for c in await list_columns(session, project_id)}
         if change["action"] == "add":
             await create(session, project_id, change["status"], change["name"], commit=False)
         elif change["action"] == "rename":
-            await rename(session, by_name[_clean(change["name"]).lower()], change["new_name"], commit=False)
+            await rename(session, by_name[name_key(_clean(change["name"]))], change["new_name"], commit=False)
         else:
-            moved += await delete(session, by_name[_clean(change["name"]).lower()], commit=False)
+            moved += await delete(session, by_name[name_key(_clean(change["name"]))], commit=False)
     return moved

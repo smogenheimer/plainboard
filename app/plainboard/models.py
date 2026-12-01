@@ -556,11 +556,24 @@ class BoardColumn(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     status: Mapped[str] = mapped_column(String(20))
-    name: Mapped[str] = mapped_column(String(60))  # unique in the project, whatever the case (services/columns.py)
+    name: Mapped[str] = mapped_column(String(60))
+    # The name whatever the case, set with it (name_key): unique in the project. Python's casefold, not SQL's lower(),
+    # which on SQLite folds only ASCII ("Ä" and "ä" would both pass).
+    name_key: Mapped[str] = mapped_column(String(240), default="", server_default="")
     position: Mapped[int] = mapped_column(Integer, default=0)
 
+    @validates("name")
+    def _keep_key(self, _key: str, value: str) -> str:
+        self.name_key = name_key(value)
+        return value
 
-Index("uq_board_columns_project_name", BoardColumn.project_id, func.lower(BoardColumn.name), unique=True)
+
+def name_key(name: str) -> str:
+    """What makes two board column names the same (BoardColumn.name_key)."""
+    return (name or "").casefold()
+
+
+Index("uq_board_columns_project_name_key", BoardColumn.project_id, BoardColumn.name_key, unique=True)
 
 
 class IdeaStatus(StrEnum):

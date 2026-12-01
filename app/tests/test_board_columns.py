@@ -61,7 +61,10 @@ def test_a_name_two_requests_take_at_once_is_refused_by_the_database(client, pro
     taken = client.post(f"/api/projects/{pid}/columns", json={"status": "in_progress", "name": "testing"})
     assert taken.status_code == 409 and "already" in taken.text
     assert client.patch(f"/api/projects/{pid}/columns/{other['id']}", json={"name": "TESTING"}).status_code == 409
-    assert [c["name"] for c in client.get(f"/api/projects/{pid}/columns").json()] == ["Other", "Testing"]
+    # Beyond ASCII too, also on SQLite, whose lower() leaves "Ä" as it is.
+    column(client, pid, "todo", "Ärger")
+    assert client.post(f"/api/projects/{pid}/columns", json={"status": "done", "name": "ärger"}).status_code == 409
+    assert [c["name"] for c in client.get(f"/api/projects/{pid}/columns").json()] == ["Other", "Testing", "Ärger"]
 
 
 def test_owners_change_columns_and_members_move_tickets_into_them(client, project):
@@ -148,3 +151,20 @@ def test_the_migration_numbers_names_that_are_there_twice():
         conn.execute(text("INSERT INTO board_columns VALUES (:id, :p, :name)"), [{"id": i, "p": p, "name": n} for i, p, n in rows])
         migration.number_duplicates(conn)
         assert conn.execute(text("SELECT name FROM board_columns ORDER BY id")).scalars().all() == ["Testing", "testing 3", "Testing 2", "Testing", "TESTING 4"]
+
+
+def test_the_migration_keys_names_by_casefold_and_numbers_the_ones_that_are_the_same():
+    import importlib
+
+    from sqlalchemy import create_engine, text
+
+    migration = importlib.import_module("plainboard.migrations.versions.fork_0022_column_name_key")
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE board_columns (id INTEGER PRIMARY KEY, project_id INTEGER, name VARCHAR(60), name_key VARCHAR(240))"))
+        rows = [(1, 1, "Ärger"), (2, 1, "ärger"), (3, 2, "ärger"), (4, 1, "Done")]
+        conn.execute(text("INSERT INTO board_columns (id, project_id, name) VALUES (:id, :p, :name)"), [{"id": i, "p": p, "name": n} for i, p, n in rows])
+        migration.fill_keys(conn)
+        assert conn.execute(text("SELECT name, name_key FROM board_columns ORDER BY id")).all() == [
+            ("Ärger", "ärger"), ("ärger 2", "ärger 2"), ("ärger", "ärger"), ("Done", "done"),
+        ]
