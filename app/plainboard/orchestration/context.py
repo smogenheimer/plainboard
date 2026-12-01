@@ -107,7 +107,7 @@ class ContextManager:
         # and within a session only when it changed since the agent last saw it.
         todo_items, todo_total = await todo_service.page(session, project.id, agent_id=agent.id, limit=prompts.TODO_PREVIEW)
         todos = prompts.todo_block(todo_items, todo_total)
-        board_columns = column_service.briefing_line(await column_service.list_columns(session, project.id)) if agent.is_manager else ""
+        board_columns = column_service.briefing_line(await column_service.list_columns(session, project.id), column_service.status_names(project)) if agent.is_manager else ""
 
         def sections() -> dict[str, str]:
             if agent.supervisor:

@@ -15,8 +15,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..events import bus
-from ..models import BoardColumn, Task, TaskStatus, name_key
-from ..schemas import BoardColumnOut
+from ..models import BoardColumn, Project, Task, TaskStatus, name_key
+from ..schemas import BoardColumnOut, StatusNameOut
 from .errors import NotFound, ServiceError
 
 STATUSES = [s.value for s in TaskStatus]
@@ -75,7 +75,45 @@ async def _check_free(session: AsyncSession, project_id: int, name: str, except_
 
 async def publish(session: AsyncSession, project_id: int) -> None:
     columns = [BoardColumnOut.model_validate(c).model_dump(mode="json") for c in await list_columns(session, project_id)]
-    bus.publish(project_id, "columns.updated", {"columns": columns})
+    statuses = [s.model_dump(mode="json") for s in status_list(await session.get(Project, project_id))]
+    bus.publish(project_id, "columns.updated", {"columns": columns, "statuses": statuses})
+
+
+# --- the board's own names of the five statuses (#51): they only change what people read; agents, landing and
+# automation keep working with the statuses themselves.
+
+
+def status_names(project: Project | None) -> dict[str, str]:
+    """status -> the board's name of it, only where the project gave one."""
+    return {status: names["name"] for status, names in ((project and project.status_names) or {}).items() if names.get("name")}
+
+
+def status_list(project: Project | None) -> list[StatusNameOut]:
+    given = (project and project.status_names) or {}
+    return [StatusNameOut(status=s, name=given.get(s, {}).get("name", ""), plain_name=given.get(s, {}).get("plain", "")) for s in STATUSES]
+
+
+def _clean_optional(name: str) -> str:
+    name = " ".join((name or "").split())
+    if len(name) > NAME_MAX:
+        raise ServiceError(f"A column name has at most {NAME_MAX} characters")
+    return name
+
+
+async def set_status_name(session: AsyncSession, project_id: int, status: str, *, name: str | None = None, plain_name: str | None = None, commit: bool = True) -> None:
+    """``None``: unchanged; "": back to the built-in name."""
+    status = _status(status)
+    project = await session.get(Project, project_id)
+    if project is None:
+        raise NotFound("Project not found")
+    names = dict((project.status_names or {}).get(status, {}))
+    for key, value in (("name", name), ("plain", plain_name)):
+        if value is not None:
+            names[key] = _clean_optional(value)
+    names = {k: v for k, v in names.items() if v}
+    rest = {s: n for s, n in (project.status_names or {}).items() if s != status}
+    project.status_names = {**rest, **({status: names} if names else {})} or None  # a new dict: JSON columns see no mutation
+    await _changed(session, project_id, commit)
 
 
 async def _changed(session: AsyncSession, project_id: int, commit: bool, name: str = "") -> None:
@@ -160,23 +198,31 @@ async def check_for(session: AsyncSession, project_id: int, status: str, column_
         raise ServiceError(f'Column "{column.name}" belongs to {column.status}, not {status}')
 
 
-def label(status: str, column: str | None) -> str:
-    """How agents see where a ticket is: in_progress/Testing."""
-    return f"{status}/{column}" if column else status
+def label(status: str, column: str | None, shown: str = "") -> str:
+    """How agents see where a ticket is: in_progress/Testing, with the board's name of the status if it has one
+    (#51): in_progress "Doing"/Testing."""
+    where = f'{status} "{shown}"' if shown else status
+    return f"{where}/{column}" if column else where
 
 
-def briefing_line(columns: list[BoardColumn]) -> str:
-    """One line for the manager's briefing; "" without columns."""
-    if not columns:
-        return ""
-    by_status: dict[str, list[str]] = {}
-    for column in columns:
-        by_status.setdefault(column.status, []).append(column.name)
-    parts = "; ".join(f"{status}: {', '.join(names_)}" for status, names_ in by_status.items())
-    return (
-        f"Board columns inside the statuses ({parts}). They only sort tickets of their status (update_task column); "
-        "a status change takes a ticket out of its column. Changes to them: propose_board_columns, never otherwise."
-    )
+def briefing_line(columns: list[BoardColumn], shown: dict[str, str] | None = None) -> str:
+    """One line for the manager's briefing; "" without columns and status names."""
+    lines = []
+    if shown:
+        named = ", ".join(f'{status} "{name}"' for status, name in shown.items())
+        lines.append(f"The board shows statuses by the project's names ({named}): people may use them; update_task takes the statuses.")
+    if columns:
+        by_status: dict[str, list[str]] = {}
+        for column in columns:
+            by_status.setdefault(column.status, []).append(column.name)
+        parts = "; ".join(f"{status}: {', '.join(names_)}" for status, names_ in by_status.items())
+        lines.append(
+            f"Board columns inside the statuses ({parts}). They only sort tickets of their status (update_task column); "
+            "a status change takes a ticket out of its column."
+        )
+    if lines:
+        lines.append("Changes to columns or status names: propose_board_columns, never otherwise.")
+    return " ".join(lines)
 
 
 # --- proposals (the manager's propose_board_columns, carried out by the user's "Apply")
@@ -186,7 +232,12 @@ async def validate_changes(session: AsyncSession, project_id: int, changes: list
     """Fails with what is wrong, before anything is proposed or applied (on a copy of the columns)."""
     columns = {c.name_key: c.status for c in await list_columns(session, project_id)}
     for change in changes:
-        action, name = change.get("action"), _clean(change.get("name", ""))
+        action = change.get("action")
+        if action == "rename_status":  # a status's board name (#51); "" = the built-in one
+            _status(change.get("status", ""))
+            _clean_optional(change.get("new_name", ""))
+            continue
+        name = _clean(change.get("name", ""))
         if action == "add":
             _status(change.get("status", ""))
             if name_key(name) in columns:
@@ -206,7 +257,10 @@ async def validate_changes(session: AsyncSession, project_id: int, changes: list
 
 
 def change_text(change: dict[str, Any]) -> str:
-    if change["action"] == "add":
+    if change["action"] == "rename_status":
+        new = change.get("new_name", "")
+        text = f'Show the status {change["status"]} as "{new}"' if new else f"Show the status {change['status']} by its built-in name"
+    elif change["action"] == "add":
         text = f'Add "{change["name"]}" under {change["status"]}'
     elif change["action"] == "rename":
         text = f'Rename "{change["name"]}" to "{change["new_name"]}"'
@@ -221,7 +275,9 @@ async def apply_changes(session: AsyncSession, project_id: int, changes: list[di
     moved: list[int] = []
     for change in changes:
         by_name = {c.name_key: c for c in await list_columns(session, project_id)}
-        if change["action"] == "add":
+        if change["action"] == "rename_status":
+            await set_status_name(session, project_id, change["status"], name=change.get("new_name", ""), commit=False)
+        elif change["action"] == "add":
             await create(session, project_id, change["status"], change["name"], commit=False)
         elif change["action"] == "rename":
             await rename(session, by_name[name_key(_clean(change["name"]))], change["new_name"], commit=False)

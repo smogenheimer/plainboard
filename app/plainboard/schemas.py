@@ -864,6 +864,21 @@ class BoardColumnOrder(BaseModel):
     ids: list[int] = Field(max_length=100)  # all columns of the status, left to right
 
 
+class StatusNameOut(BaseModel):
+    """The board's name of a status and of its plain part (#51); "" = the built-in one."""
+
+    status: Status
+    name: str = ""
+    plain_name: str = ""
+
+
+class StatusNameUpdate(BaseModel):
+    """Only what is given changes; "" = back to the built-in name."""
+
+    name: str | None = Field(default=None, max_length=60)
+    plain_name: str | None = Field(default=None, max_length=60)
+
+
 class UserActionDone(BaseModel):
     note: str = ""
     attachment_ids: list[int] = Field(default_factory=list)

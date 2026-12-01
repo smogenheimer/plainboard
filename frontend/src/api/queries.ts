@@ -34,6 +34,7 @@ import type {
   IdeaVersion,
   Stats,
   BoardColumn,
+  StatusName,
   Epic,
   Task,
   TaskDetail,
@@ -59,6 +60,7 @@ export const qk = {
   agents: (pid: number) => ["agents", pid] as const,
   tasks: (pid: number) => ["tasks", pid] as const,
   columns: (pid: number) => ["columns", pid] as const,
+  statusNames: (pid: number) => ["status-names", pid] as const,
   epics: (pid: number) => ["epics", pid] as const,
   task: (id: number) => ["task", id] as const,
   todos: (agentId: number, state: TodoState) => ["todos", agentId, state] as const,
@@ -140,6 +142,8 @@ export const usePreviews = (pid: number, enabled: boolean) =>
   useQuery({ queryKey: qk.previews(pid), queryFn: () => api.get<Preview[]>(`/projects/${pid}/previews`), enabled, refetchInterval: 10_000 });
 export const useColumns = (pid: number) =>
   useQuery({ queryKey: qk.columns(pid), queryFn: () => api.get<BoardColumn[]>(`/projects/${pid}/columns`) });
+export const useStatusNames = (pid: number) =>
+  useQuery({ queryKey: qk.statusNames(pid), queryFn: () => api.get<StatusName[]>(`/projects/${pid}/columns/statuses`) });
 export const useEpics = (pid: number) => useQuery({ queryKey: qk.epics(pid), queryFn: () => api.get<Epic[]>(`/projects/${pid}/epics`) });
 // Shares the epics key, so every epic event refreshes it too.
 export const useArchivedEpics = (pid: number, enabled = true) =>

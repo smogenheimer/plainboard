@@ -626,7 +626,9 @@ def ticket_brief(
     column: str = "",
     epic: str = "",
 ) -> str:
-    lines = [f"Ticket #{task.number}: {task.title}", f"Status: {task.status}{f' (column: {column})' if column else ''}{' (archived)' if task.archived_at else ''} | Priority: {task.priority}" + (f" | Labels: {', '.join(task.labels)}" if task.labels else "")]
+    shown = ((project and project.status_names) or {}).get(task.status, {}).get("name", "")  # the board's name of it (#51)
+    status = f'{task.status} "{shown}"' if shown else task.status
+    lines = [f"Ticket #{task.number}: {task.title}", f"Status: {status}{f' (column: {column})' if column else ''}{' (archived)' if task.archived_at else ''} | Priority: {task.priority}" + (f" | Labels: {', '.join(task.labels)}" if task.labels else "")]
     if epic:
         lines.append(epic)
     if task.preferred_agent_id:

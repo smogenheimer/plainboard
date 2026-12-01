@@ -237,6 +237,9 @@ class Project(Timestamps, Base):
     task_counter: Mapped[int] = mapped_column(Integer, default=0)
     epic_counter: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # the last epic's number (#47)
     label_colors: Mapped[dict[str, str]] = mapped_column(JSON, default=dict)  # label name -> color name
+    # The board's names of the five statuses (#51), e.g. {"in_progress": {"name": "Doing", "plain": "Waiting"}}: "name"
+    # for the status, "plain" for its part outside the custom columns. Missing or empty: the built-in name.
+    status_names: Mapped[dict[str, dict[str, str]] | None] = mapped_column(JSON)
     auto_archive_days: Mapped[int] = mapped_column(Integer, default=14)  # done tickets leave the board after this; 0 = never
     review_days: Mapped[int] = mapped_column(Integer, default=3)  # tickets left in review go to the manager after this; 0 = never
     # Files of tickets done this long ago are deleted, their entries stay (services/retention.py); 0 = never.

@@ -13,6 +13,7 @@ import { Markdown } from "../../components/Markdown";
 import { Button, ChatPanelToggle, EmptyState, ErrorText, IconButton, Input, Modal, Segmented, Select, Spinner, Textarea } from "../../components/ui";
 import { STATUSES } from "../board/Board";
 import { EpicProgress } from "../board/Epics";
+import { useStatusLabels } from "../board/statusNames";
 import { Label, priorityStyle, TAG } from "../board/TaskCard";
 import { useShell } from "../layout/shell-context";
 
@@ -160,7 +161,8 @@ function EpicRow({
   onEdit: () => void;
 }) {
   const { t } = useTranslation();
-  const { canWrite } = useShell();
+  const { project, canWrite } = useShell();
+  const labels = useStatusLabels(project.id);
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: `e-${epic.id}`, disabled: !sortable });
   const choices = (wrap?: string) => (
     <>
@@ -169,11 +171,11 @@ function EpicRow({
         label={t("ticket.status")}
         value={epic.status}
         onChange={(v) => onPatch({ status: v as TaskStatus })}
-        options={STATUSES.map((s) => ({ value: s, label: t(`taskStatus.${s}`) }))}
+        options={STATUSES.map((s) => ({ value: s, label: labels.status(s) }))}
         chip={(s) => (
           <>
             <span data-part="status-dot" data-status={s} />
-            <span className="truncate">{t(`taskStatus.${s}`)}</span>
+            <span className="truncate">{labels.status(s as TaskStatus)}</span>
           </>
         )}
         chipClass={() => "text-fg-2 ring-line"}
@@ -248,6 +250,7 @@ function EpicRow({
 function EpicTickets({ epic }: { epic: Epic }) {
   const { t } = useTranslation();
   const { project, openTask } = useShell();
+  const labels = useStatusLabels(project.id);
   const tasks = useTasks(project.id);
   const archived = useArchivedTasks(project.id);
   const groups = useMemo(() => {
@@ -261,7 +264,7 @@ function EpicTickets({ epic }: { epic: Epic }) {
       {groups.map((g) => (
         <section key={g.status} data-part="epic-status">
           <h2 className="mb-1 font-semibold">
-            {t(`taskStatus.${g.status}`)} <span className="text-fg-3 tabular-nums">{g.tasks.length}</span>
+            {labels.status(g.status)} <span className="text-fg-3 tabular-nums">{g.tasks.length}</span>
           </h2>
           <ul className="border-t border-line">
             {g.tasks.map((task: Task) => (
@@ -269,6 +272,7 @@ function EpicTickets({ epic }: { epic: Epic }) {
                 <button type="button" onClick={() => openTask(task.id)} aria-haspopup="dialog" title={task.title} className="flex w-full items-center gap-2 border-b border-line px-1 py-1.5 text-left hover:bg-sunk">
                   <span className="shrink-0 text-fg-3 tabular-nums">#{task.number}</span>
                   <span className="min-w-0 flex-1 truncate">{task.title}</span>
+                  {labels.where(task) !== labels.status(task.status) && <span className="max-w-[40%] shrink-0 truncate text-fg-3">{labels.where(task)}</span>}
                   {(task.priority !== "medium" || task.labels.length > 0) && (
                     <span className="flex max-w-[45%] shrink-0 items-center gap-1 overflow-hidden">
                       {task.priority !== "medium" && <span data-part="tag" data-priority={task.priority} className={clsx(TAG, "shrink-0", priorityStyle[task.priority])}>{t(`priority.${task.priority}`)}</span>}

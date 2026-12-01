@@ -205,3 +205,55 @@ def test_going_back_numbers_names_the_databases_lower_makes_the_same():
         conn.execute(text("INSERT INTO board_columns VALUES (:id, :p, :name)"), [{"id": i, "p": p, "name": n} for i, p, n in rows])
         migration.number_for_lower(conn)
         assert conn.execute(text("SELECT name FROM board_columns ORDER BY id")).scalars().all() == ["Ärger", "ärger", "Done", "DONE 2"]
+
+
+def test_owners_rename_the_five_statuses_and_agents_see_both_names(client, project):
+    """#51: the board's names of the statuses; the statuses themselves stay what agents work with."""
+    pid = project["id"]
+    manager = agents_by_slug(client, pid)["manager"]
+    testing = column(client, pid, "in_progress", "Testing")
+    renamed = client.put(f"/api/projects/{pid}/columns/statuses/in_progress", json={"name": " Doing ", "plain_name": "Waiting"})
+    assert renamed.status_code == 200, renamed.text
+    assert {"status": "in_progress", "name": "Doing", "plain_name": "Waiting"} in renamed.json()
+    client.put(f"/api/projects/{pid}/columns/statuses/review", json={"name": "QA"})
+    client.put(f"/api/projects/{pid}/columns/statuses/review", json={"name": ""})  # back to the built-in name
+    names = client.get(f"/api/projects/{pid}/columns/statuses").json()
+    assert [n["status"] for n in names] == ["backlog", "todo", "in_progress", "review", "done"]
+    assert names[3] == {"status": "review", "name": "", "plain_name": ""}
+    assert client.put(f"/api/projects/{pid}/columns/statuses/nope", json={"name": "x"}).status_code == 422
+
+    # Agents read "<status> "<name>"/<column>" and still set the status by its value.
+    task = client.post(f"/api/projects/{pid}/tasks", json={"title": "Build it", "status": "in_progress"}).json()
+    client.patch(f"/api/tasks/{task['id']}", json={"column_id": testing["id"]})
+    for call in ("TOOL get_board_summary {}", 'TOOL list_tasks {}', 'TOOL get_task {"number": 1}', 'TOOL update_task {"number": 1, "priority": "high"}'):
+        chat(client, manager["id"], call)
+        wait_for(lambda: idle(client, pid))
+    texts = [m["content"] or "" for m in client.get(f"/api/agents/{manager['id']}/conversation").json()["messages"]]
+    assert sum('#1 [in_progress "Doing"/Testing]' in t for t in texts) >= 3
+    assert any('in_progress "Doing": 1' in t for t in texts)
+    assert any('Status: in_progress "Doing" (column: Testing)' in t for t in texts)
+
+    # The ticket picker's "In Progress · Testing" is one change of status and column.
+    client.patch(f"/api/tasks/{task['id']}", json={"status": "todo"})
+    both = client.patch(f"/api/tasks/{task['id']}", json={"status": "in_progress", "column_id": testing["id"]}).json()
+    assert (both["status"], both["column_id"]) == ("in_progress", testing["id"])
+
+
+def test_only_owners_rename_statuses_and_the_manager_proposes_it(client, project):
+    pid = project["id"]
+    manager = agents_by_slug(client, pid)["manager"]
+    task_id = client.post(f"/api/projects/{pid}/tasks", json={"title": "Board names"}).json()["id"]
+    chat(client, manager["id"], 'TOOL propose_board_columns {"task_number": 1, "changes": [{"action": "rename_status", "status": "review", "new_name": "QA"}], "reason": "Team says QA"}')
+    wait_for(lambda: idle(client, pid))
+    (proposal,) = [d for d in task_row(client, task_id)["decisions"] if d["status"] == "open"]
+    assert 'Show the status review as "QA"' in proposal["details"]
+    assert client.get(f"/api/projects/{pid}/columns/statuses").json()[3]["name"] == ""
+    assert client.post(f"/api/decisions/{proposal['id']}/answer", json={"option_index": 0}).status_code == 200
+    assert client.get(f"/api/projects/{pid}/columns/statuses").json()[3]["name"] == "QA"
+
+    member = new_user(client, "max")
+    client.put(f"/api/projects/{pid}/members/{member['id']}", json={"role": "member"})
+    sign_in(client, "max", "max-password")
+    assert client.get(f"/api/projects/{pid}/columns/statuses").status_code == 200
+    assert client.put(f"/api/projects/{pid}/columns/statuses/todo", json={"name": "Ready"}).status_code == 403
+    as_admin(client)

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from ..schemas import BoardColumnCreate, BoardColumnOrder, BoardColumnOut, BoardColumnUpdate
+from ..models import Project
+from ..schemas import BoardColumnCreate, BoardColumnOrder, BoardColumnOut, BoardColumnUpdate, Status, StatusNameOut, StatusNameUpdate
 from ..services import columns as column_service
 from .deps import Session
 
@@ -24,6 +25,18 @@ async def create_column(project_id: int, body: BoardColumnCreate, session: Sessi
 @router.put("/order", response_model=list[BoardColumnOut])
 async def reorder_columns(project_id: int, body: BoardColumnOrder, session: Session) -> list[BoardColumnOut]:
     return [BoardColumnOut.model_validate(c) for c in await column_service.reorder(session, project_id, body.status, body.ids)]
+
+
+@router.get("/statuses", response_model=list[StatusNameOut])
+async def status_names(project_id: int, session: Session) -> list[StatusNameOut]:
+    """The board's names of the five statuses and their plain parts (#51)."""
+    return column_service.status_list(await session.get(Project, project_id))
+
+
+@router.put("/statuses/{status}", response_model=list[StatusNameOut])
+async def set_status_name(project_id: int, status: Status, body: StatusNameUpdate, session: Session) -> list[StatusNameOut]:
+    await column_service.set_status_name(session, project_id, status, name=body.name, plain_name=body.plain_name)
+    return column_service.status_list(await session.get(Project, project_id))
 
 
 @router.patch("/{column_id}", response_model=BoardColumnOut)
