@@ -103,7 +103,7 @@ def test_the_manager_proposes_columns_and_only_the_users_apply_changes_them(clie
     chat(client, manager["id"], "TOOL propose_board_columns " + __import__("json").dumps({"task_number": 1, "changes": changes, "reason": "Make testing visible"}))
     wait_for(lambda: idle(client, pid))
     (proposal,) = [d for d in task_row(client, task["id"])["decisions"] if d["status"] == "open"]
-    assert [o["label"] for o in proposal["options"]] == ["Apply", "Decline"] and 'Add "Testing" under in_progress' in proposal["details"]
+    assert [o["label"] for o in proposal["options"]] == ["Apply", "Decline"] and 'Add "Testing" under In Progress' in proposal["details"]
     assert [c["name"] for c in client.get(f"/api/projects/{pid}/columns").json()] == ["Old"]  # nothing changed yet
 
     # The manager cannot accept it for the user.
@@ -246,7 +246,7 @@ def test_only_owners_rename_statuses_and_the_manager_proposes_it(client, project
     chat(client, manager["id"], 'TOOL propose_board_columns {"task_number": 1, "changes": [{"action": "rename_status", "status": "review", "new_name": "QA"}], "reason": "Team says QA"}')
     wait_for(lambda: idle(client, pid))
     (proposal,) = [d for d in task_row(client, task_id)["decisions"] if d["status"] == "open"]
-    assert 'Show the status review as "QA"' in proposal["details"]
+    assert 'Show the status "Review" as "QA"' in proposal["details"]
     assert client.get(f"/api/projects/{pid}/columns/statuses").json()[3]["name"] == ""
     assert client.post(f"/api/decisions/{proposal['id']}/answer", json={"option_index": 0}).status_code == 200
     assert client.get(f"/api/projects/{pid}/columns/statuses").json()[3]["name"] == "QA"

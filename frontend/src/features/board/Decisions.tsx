@@ -81,8 +81,9 @@ function OpenDecision({ decision, attachments, onView }: { decision: Decision; a
     }
   };
 
+  // wrap-anywhere (inherited): a long link or name anywhere in the card, an option label too, breaks instead of running out of it.
   return (
-    <div className="space-y-3 rounded-sm bg-you-bg p-3 ring-1 ring-you">
+    <div className="wrap-anywhere space-y-3 rounded-sm bg-you-bg p-3 ring-1 ring-you">
       <div>
         <div className="flex flex-wrap items-center gap-x-2 font-semibold text-you-fg">
           <span className="flex items-center gap-1">
@@ -153,7 +154,7 @@ function AnnouncedDecision({ decision }: { decision: Decision }) {
   const { agentById } = useShell();
   const by = agentById(decision.requested_by_agent_id);
   return (
-    <div className="flex items-start gap-2 rounded-sm border border-dashed border-line px-3 py-2 text-fg-2">
+    <div className="wrap-anywhere flex items-start gap-2 rounded-sm border border-dashed border-line px-3 py-2 text-fg-2">
       <Clock className="mt-px size-3.5 shrink-0 text-fg-3" />
       <div className="min-w-0 flex-1 space-y-1">
         <div className="caps text-fg-3">{t("decision.announced")}</div>
@@ -172,7 +173,7 @@ function ClosedDecision({ decision, attachments, onView }: { decision: Decision;
   const answer = [decision.kind === "action" ? t("decision.done") : chosen?.label, decision.answer_text].filter(Boolean).join(" — ");
   const recorder = decision.answered_by === "agent" ? agentById(decision.requested_by_agent_id) : undefined;
   return (
-    <div className="flex items-start gap-2 rounded-sm bg-sunk px-3 py-2 text-fg-3">
+    <div className="wrap-anywhere flex items-start gap-2 rounded-sm bg-sunk px-3 py-2 text-fg-3">
       {decision.status === "answered" ? <CircleCheck className="mt-px size-3.5 shrink-0 text-ok" /> : <CircleSlash className="mt-px size-3.5 shrink-0" />}
       <div className="min-w-0 flex-1 space-y-1">
         <div>

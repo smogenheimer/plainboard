@@ -256,12 +256,18 @@ async def validate_changes(session: AsyncSession, project_id: int, changes: list
             raise ServiceError(f"Unknown change: {action}")
 
 
-def change_text(change: dict[str, Any]) -> str:
+# The statuses' built-in board names (as the web UI shows them in English), for texts people read.
+BUILT_IN_NAMES = {"backlog": "Backlog", "todo": "To Do", "in_progress": "In Progress", "review": "Review", "done": "Done"}
+
+
+def change_text(change: dict[str, Any], names: dict[str, str] | None = None) -> str:
+    """One proposed change for people: statuses by their board names (``names``: the project's own, see status_names)."""
+    shown = lambda status: (names or {}).get(status) or BUILT_IN_NAMES.get(status, status)  # noqa: E731
     if change["action"] == "rename_status":
         new = change.get("new_name", "")
-        text = f'Show the status {change["status"]} as "{new}"' if new else f"Show the status {change['status']} by its built-in name"
+        text = f'Show the status "{shown(change["status"])}" as "{new}"' if new else f'Show the status "{shown(change["status"])}" by its built-in name "{BUILT_IN_NAMES.get(change["status"], change["status"])}"'
     elif change["action"] == "add":
-        text = f'Add "{change["name"]}" under {change["status"]}'
+        text = f'Add "{change["name"]}" under {shown(change["status"])}'
     elif change["action"] == "rename":
         text = f'Rename "{change["name"]}" to "{change["new_name"]}"'
     else:
