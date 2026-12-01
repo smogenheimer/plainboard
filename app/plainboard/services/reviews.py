@@ -92,12 +92,13 @@ def needs_diff(reviewers: list[Agent], flagged: bool) -> bool:
 
 def chosen(reviewers: list[Agent], files: list[str] | None, flagged: bool) -> list[tuple[Agent, list[str], str]]:
     """Who reviews the branch, the paths of their area it touches and why: "paths" (a risky path) or "flag" (delegated
-    as risky, touching their area). ``files`` None: its changes could not be read; delegated as risky, every reviewer then."""
+    as risky, touching their area). ``files`` None: its changes could not be read, so each reviewer it could need
+    reviews it ("unread"): delegated as risky every reviewer, else each one with risky paths. ``[]``: it touches none."""
     out = []
     for agent in reviewers:
         if files is None:
-            if flagged:
-                out.append((agent, [], "flag"))
+            if flagged or clean(agent.reviews_risky):
+                out.append((agent, [], "unread"))
             continue
         if risky := matches(clean(agent.reviews_risky), files):
             out.append((agent, risky[:20], "paths"))
@@ -108,7 +109,7 @@ def chosen(reviewers: list[Agent], files: list[str] | None, flagged: bool) -> li
 
 def opened(picked: list[tuple[Agent, list[str], str]], round_no: int, head: str) -> dict[str, Any]:
     """The review of a round that starts: who reviews which paths, and the commit they review (findings are on that one)."""
-    why = "paths" if any(w == "paths" for _, _, w in picked) else "flag"
+    why = next((w for w in ("paths", "unread") if any(w == reason for _, _, reason in picked)), "flag")
     return {"state": WAITING, "why": why, "round": round_no, "head": head, "reviewers": [{"id": a.id, "name": a.name, "files": files, "verdict": ""} for a, files, _ in picked]}
 
 

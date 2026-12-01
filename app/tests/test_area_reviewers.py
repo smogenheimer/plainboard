@@ -2,6 +2,7 @@
 
 import json
 
+import pytest
 from conftest import agents_by_slug, idle, wait_for
 from plainboard_protocol import JobState
 from test_own_accounts import inbox
@@ -11,6 +12,14 @@ from plainboard.services import reviews as review_service
 from sqlalchemy import select
 
 MIGRATION = "app/plainboard/migrations/versions/fork_0099_x.py"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_locks(monkeypatch):
+    """Each test has its own event loop: a branch's review lock (reviews._lock) from an earlier one is bound to that loop."""
+    from plainboard.orchestration import reviews as review_flow
+
+    monkeypatch.setattr(review_flow, "_locks", {})
 
 
 def setup(client, pid: int, *, risky: list[str] | None = None, area: list[str] | None = None) -> tuple[dict, dict]:
@@ -310,3 +319,97 @@ def test_verdicts_that_come_in_together_both_count(client, project):
 
     results = client.portal.call(together)
     assert any("Approved" in r for r in results) and flow_branch(client, pid)["held"] is None
+
+
+def test_a_diff_that_cannot_be_read_waits_for_each_reviewer_it_could_need(client, project):
+    pid = project["id"]
+    dev, rev = setup(client, pid)
+    fake = runner(client)
+    jobs = len(fake.job_specs)
+    chat(client, dev["id"], merge())
+    wait_for(lambda: len(fake.job_specs) > jobs and client.app_ref.state.runs._job_waiters)
+    (job,) = fake.job_specs[jobs:]
+    fake.jobs[job.id] = JobState(running=False, exit_code=97, log_path="/jobs/diff.log", tail="fatal: bad object")
+    job_tick(client)
+    wait_for(lambda: idle(client, pid))
+    assert "it waits for the review of Rev before it lands" in tool_results(client, dev["id"])[-1]
+    assert flow_branch(client, pid)["held"] == "review"
+    (review,) = reviews_of(client, pid, rev)
+    prompt = next(s.prompt for s in fake.specs if f"Assignment #{review['id']} " in s.prompt)
+    assert "could not read which paths it changes" in prompt
+    land_tick(client)
+    assert fake.train_specs == []
+
+
+def test_approval_of_a_commit_is_not_approval_of_one_handed_over_meanwhile(client, project):
+    pid = project["id"]
+    dev, rev = setup(client, pid)
+    fake = runner(client)
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), [MIGRATION])  # abc1234def is reviewed
+    fake.branches["feat-a"] = "bbb2222bbb"
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), None)  # handed over while the review waits
+    assert "waits for a review of that one" in verdict(client, pid, rev, approve=True)
+    assert flow_branch(client, pid)["held"] == "review" and len(reviews_of(client, pid, rev)) == 2
+    land_tick(client)
+    assert fake.train_specs == []
+    assert "Approved" in verdict(client, pid, rev, approve=True)  # the commit handed over is the one reviewed now
+    land_tick(client)
+    assert [t.members for t in fake.train_specs] == [["feat-a"]]
+
+
+def test_the_last_verdict_and_what_it_decides_are_written_together(client, project, monkeypatch):
+    from plainboard.orchestration import reviews as review_flow
+
+    pid = project["id"]
+    dev, rev = setup(client, pid)
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), [MIGRATION])
+    real = review_flow.flow_log.record
+
+    async def stops(s, project_id, kind, **data):  # a stop right after the verdict is written
+        if kind == "landing.review_verdict":
+            raise RuntimeError("stopped")
+        return await real(s, project_id, kind, **data)
+
+    monkeypatch.setattr(review_flow.flow_log, "record", stops)
+    verdict(client, pid, rev, approve=True)
+    monkeypatch.setattr(review_flow.flow_log, "record", real)
+    assert flow_branch(client, pid)["held"] is None  # approved, not a round with every verdict in that still waits
+
+
+def test_a_verdict_given_while_the_watcher_looks_at_the_review_stays(client, project):
+    import asyncio
+
+    from plainboard.db import sessionmaker
+    from plainboard.models import Agent, Assignment, AssignmentStatus, Landing, Project, Repository
+    from plainboard.orchestration import reviews as review_flow
+
+    pid = project["id"]
+    dev, rev = setup(client, pid)
+    other = make_member(client, pid, "Rev2")
+    assert client.patch(f"/api/agents/{other['id']}", json={"reviews_risky": ["**/migrations/**"]}).status_code == 200
+    hand_over(client, pid, lambda: chat(client, dev["id"], merge()), [MIGRATION])
+    runs, (gone,) = client.app_ref.state.runs, reviews_of(client, pid, other)
+
+    async def run() -> None:
+        async with sessionmaker()() as s, sessionmaker()() as other_s:
+            (await s.get(Assignment, gone["id"])).status = AssignmentStatus.DONE  # Rev2's review ended without a verdict
+            await s.commit()
+            landing = await other_s.scalar(select(Landing).where(Landing.branch == "feat-a"))
+            args = (other_s, runs, await other_s.get(Project, pid), await other_s.get(Repository, landing.repository_id), landing, await other_s.get(Agent, rev["id"]), True, "", False)
+            real, calls, given = s.scalars, [], []
+
+            async def scalars(statement, *a, **k):  # Rev's verdict comes in while the watcher reads the assignments
+                calls.append(statement)
+                if len(calls) == 2:
+                    given.append(asyncio.create_task(review_flow.verdict(*args)))
+                    await asyncio.wait(given, timeout=0.5)
+                return await real(statement, *a, **k)
+
+            s.scalars = scalars
+            await review_flow.missed(s, runs)
+            await given[0]
+        async with sessionmaker()() as s:
+            review = (await s.scalar(select(Landing).where(Landing.branch == "feat-a"))).review
+            assert review["told"] and [r["verdict"] for r in review["reviewers"] if r["id"] == rev["id"]] == ["approved"]
+
+    client.portal.call(run)

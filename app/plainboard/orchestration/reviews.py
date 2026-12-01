@@ -56,18 +56,24 @@ async def verdict(
     author as one repair, after which it lands without another round unless a reviewer asked for one."""
     async with _lock(landing.id):
         await s.refresh(landing)  # read behind the lock: another verdict may have come in since the tool read it
-        return await _verdict(s, runs, project, repo, landing, reviewer, approve, findings, again)
+        text, anew = await _verdict(s, runs, project, repo, landing, reviewer, approve, findings, again)
+    if anew:  # after the lock: start takes it for each assignment
+        await start(s, runs, project, repo, landing, anew)
+    return text
 
 
 async def _verdict(
     s: AsyncSession, runs: RunManager, project: Project, repo: Repository, landing: Landing, reviewer: Agent, approve: bool, findings: str, again: bool
-) -> str:
+) -> tuple[str, list[tuple[Agent, list[str], str]]]:
+    """The verdict and what it makes of the round, in one commit: a stop in between must not leave a round with every
+    verdict in that still waits. Returns the text, and the reviewers of a round to start: approved is the commit they
+    reviewed, not another one handed over meanwhile."""
     review = dict(landing.review or {})
     mine = next((r for r in review_service.pending(review) if r.get("id") == reviewer.id), None) if landing.hold == review_service.REVIEW else None
     if mine is None:
         state = review.get("state")
         if state == review_service.SKIPPED:
-            return f"{landing.branch} no longer waits for your review: {review.get('by') or 'the owner'} let it land without it. Finish and report."
+            return f"{landing.branch} no longer waits for your review: {review.get('by') or 'the owner'} let it land without it. Finish and report.", []
         raise ValueError(f"{landing.branch} does not wait for your review.")
     reviewers = [dict(r) for r in review.get("reviewers", [])]
     for r in reviewers:
@@ -75,25 +81,38 @@ async def _verdict(
             r.update(verdict=review_service.APPROVED if approve else review_service.FINDINGS, findings=truncate(findings.strip(), FINDINGS_CHARS), again=bool(again and not approve))
     review = {**review, "reviewers": reviewers}
     landing.review = review
-    await s.commit()
-    await flow_log.record(s, project.id, "landing.review_verdict", landing_id=landing.id, branch=landing.branch, agent_id=reviewer.id, approve=approve, again=bool(again and not approve))
+
+    async def recorded() -> None:
+        await s.commit()
+        await flow_log.record(s, project.id, "landing.review_verdict", landing_id=landing.id, branch=landing.branch, agent_id=reviewer.id, approve=approve, again=bool(again and not approve))
+
     if review_service.pending(review):
+        await recorded()
         others = ", ".join(r.get("name", "?") for r in review_service.pending(review))
-        return f"Your verdict on {landing.branch} is in. It still waits for {others}. Finish and report."
+        return f"Your verdict on {landing.branch} is in. It still waits for {others}. Finish and report.", []
     objections = [r for r in reviewers if r.get("verdict") == review_service.FINDINGS]
     if not objections:
+        reviewed = review.get("head")
+        # Another commit was handed over while the round waited: the same reviewers look at that one.
+        moved = bool(reviewed and landing.head_sha and landing.head_sha != reviewed)
+        anew = [(a, r.get("files", []), review.get("why") or "paths") for r in reviewers if (a := await s.get(Agent, r.get("id")))] if moved else []
+        if anew:
+            review_service.hold(landing, review_service.opened(anew, int(review.get("round", 1)), landing.head_sha), utcnow())
+            await recorded()
+            return f"Your verdict on {landing.branch} is in. Its author handed over another commit meanwhile: it waits for a review of that one. Finish and report.", anew
         landing.hold, landing.held_at, landing.hold_reason, landing.hold_told_at = "", None, "", None
         landing.review = {**review, "state": review_service.APPROVED}
-        await s.commit()
+        await recorded()
         runs.wake_landing(repo.id)
         await flow_log.record(s, project.id, "landing.review_approved", landing_id=landing.id, branch=landing.branch)
-        return f"Approved: {landing.branch} lands with the next train. Finish and report."
+        return f"Approved: {landing.branch} lands with the next train. Finish and report.", []
     # It stays held until a repaired commit is handed over (landings.hand_over): the reviewed one must not land.
     author = await s.get(Agent, landing.agent_id) if landing.agent_id else None
     # The commit the round reviewed (reviews.opened), not one handed over while it waited: only another one is its repair.
+    # A stop before the repair is delegated: the branch waits again (landing._ready) and the manager hears it (missed).
     landing.review = {**review, "state": review_service.FINDINGS, "head": review.get("head") or landing.head_sha or ""}
     landing.hold_reason = truncate(f"waits for the repair by {author.name if author else 'its author'}", 300)
-    await s.commit()
+    await recorded()
     asked = any(r.get("again") for r in objections)
     instructions = prompts.review_findings_instructions(landing.branch, [(r.get("name", "?"), r.get("findings") or "(no text)") for r in objections], asked)
     title = f"Repair {landing.branch} after its review"
@@ -101,13 +120,13 @@ async def _verdict(
 
     if author is None or not can_repair(author):
         await give_back(s, runs, repo, project, landing, "got findings in its area review", title, instructions, counts=False)
-        return f"Your findings on {landing.branch} are in. Its author cannot repair it: the manager decides. Finish and report."
+        return f"Your findings on {landing.branch} are in. Its author cannot repair it: the manager decides. Finish and report.", []
     landing.status, landing.train_id, landing.group_no = LandingStatus.BACK, None, None
     await s.commit()
     ticket = await s.get(Task, landing.task_id) if landing.task_id else None
     await runs.delegate(s, None, author, title, instructions, ticket, landing_id=landing.id)
     await flow_log.record(s, project.id, "landing.review_findings", landing_id=landing.id, branch=landing.branch, agent_id=author.id, again=asked)
-    return f"Your findings on {landing.branch} went to {author.name} as one repair." + (" You review it again afterwards." if asked else " It lands after that without another review.") + " Finish and report."
+    return f"Your findings on {landing.branch} went to {author.name} as one repair." + (" You review it again afterwards." if asked else " It lands after that without another review.") + " Finish and report.", []
 
 
 async def missed(s: AsyncSession, runs: RunManager, now: datetime | None = None) -> None:
@@ -116,32 +135,35 @@ async def missed(s: AsyncSession, runs: RunManager, now: datetime | None = None)
     from .landing import label, tell_manager
 
     now = now or utcnow()
-    for landing in await s.scalars(select(Landing).where(Landing.hold == review_service.REVIEW, Landing.status.in_((LandingStatus.WAITING, LandingStatus.BACK)))):
-        review = dict(landing.review or {})
-        if review.get("told"):
-            continue
-        if review.get("state") == review_service.FINDINGS:
-            await _unrepaired(s, runs, landing, review)
-            continue
-        ids = [r["assignment"] for r in review_service.pending(review) if r.get("assignment")]
-        ended = list(await s.scalars(select(Assignment).where(Assignment.id.in_(ids), Assignment.status.not_in((AssignmentStatus.QUEUED, AssignmentStatus.RUNNING))))) if ids else []
-        late = bool(landing.held_at and landing.held_at <= now - timedelta(seconds=UNDELEGATED_SECONDS))
-        never = [r.get("name", "?") for r in review_service.pending(review) if not r.get("assignment")] if late else []
-        if not ended and not never:
-            continue
-        landing.review = {**review, "told": True}
-        await s.commit()
-        project = await s.get(Project, landing.project_id)
-        if project is None:
-            continue
-        names = {a.id: a.name for a in await s.scalars(select(Agent).where(Agent.id.in_([e.agent_id for e in ended])))}
-        who = ", ".join([*(f"{names.get(e.agent_id, '?')} (assignment #{e.id}, {e.status})" for e in ended), *(f"{n} (its assignment was never made)" for n in never)])
-        await flow_log.record(s, project.id, "landing.review_missed", landing_id=landing.id, branch=landing.branch, assignments=[e.id for e in ended], never=never)
-        await tell_manager(
-            s, runs, project,
-            f"{await label(s, landing)} waits for its area review, but {who} gave no verdict (review_verdict). "
-            "Delegate the review to them again (they give it with review_verdict), or the project's owner lets it land anyway in Flow.",
-        )  # fmt: skip
+    statuses = (LandingStatus.WAITING, LandingStatus.BACK)
+    for landing in list(await s.scalars(select(Landing).where(Landing.hold == review_service.REVIEW, Landing.status.in_(statuses)))):
+        async with _lock(landing.id):  # read behind the lock: what it writes must not undo a verdict that came in meanwhile
+            await s.refresh(landing)
+            review = dict(landing.review or {})
+            if landing.hold != review_service.REVIEW or landing.status not in statuses or review.get("told"):
+                continue
+            if review.get("state") == review_service.FINDINGS:
+                await _unrepaired(s, runs, landing, review)
+                continue
+            ids = [r["assignment"] for r in review_service.pending(review) if r.get("assignment")]
+            ended = list(await s.scalars(select(Assignment).where(Assignment.id.in_(ids), Assignment.status.not_in((AssignmentStatus.QUEUED, AssignmentStatus.RUNNING))))) if ids else []
+            late = bool(landing.held_at and landing.held_at <= now - timedelta(seconds=UNDELEGATED_SECONDS))
+            never = [r.get("name", "?") for r in review_service.pending(review) if not r.get("assignment")] if late else []
+            if not ended and not never:
+                continue
+            landing.review = {**review, "told": True}
+            await s.commit()
+            project = await s.get(Project, landing.project_id)
+            if project is None:
+                continue
+            names = {a.id: a.name for a in await s.scalars(select(Agent).where(Agent.id.in_([e.agent_id for e in ended])))}
+            who = ", ".join([*(f"{names.get(e.agent_id, '?')} (assignment #{e.id}, {e.status})" for e in ended), *(f"{n} (its assignment was never made)" for n in never)])
+            await flow_log.record(s, project.id, "landing.review_missed", landing_id=landing.id, branch=landing.branch, assignments=[e.id for e in ended], never=never)
+            await tell_manager(
+                s, runs, project,
+                f"{await label(s, landing)} waits for its area review, but {who} gave no verdict (review_verdict). "
+                "Delegate the review to them again (they give it with review_verdict), or the project's owner lets it land anyway in Flow.",
+            )  # fmt: skip
 
 
 async def _unrepaired(s: AsyncSession, runs: RunManager, landing: Landing, review: dict) -> None:

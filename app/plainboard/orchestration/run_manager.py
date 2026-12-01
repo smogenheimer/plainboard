@@ -1271,6 +1271,7 @@ class RunManager:
         ``timeout``: seconds after which ``RunnerError`` is raised (the reading goes on in the background); with
         it a reading that fails raises too, also again within ``min_gap`` (the person learns it, not stale values)."""
         strict = timeout is not None
+        deadline = time.monotonic() + timeout if strict else None  # one wait in all, also across the reading it waits for first
         if self._limits_task and not self._limits_task.done():
             await asyncio.wait([self._limits_task], timeout=timeout)
             if not self._limits_task.done():
@@ -1285,7 +1286,7 @@ class RunManager:
         task = self._limits_task = asyncio.create_task(self._read_limits(strict), name="limits-read")
         task.add_done_callback(lambda t: t.cancelled() or t.exception())  # one given up on is not "never retrieved"
         try:
-            await asyncio.wait_for(asyncio.shield(task), timeout)
+            await asyncio.wait_for(asyncio.shield(task), None if deadline is None else max(0.0, deadline - time.monotonic()))
         except asyncio.TimeoutError:
             if not task.done():  # until the reading going on in the background ends (_read_limits)
                 self._limits_failed = "The runner did not answer in time"

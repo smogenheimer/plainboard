@@ -680,7 +680,19 @@ function mergeComments(a: Comment[], b: Comment[]) {
 }
 
 // Editing a comment in place: Save, Cancel or Escape (which leaves the ticket open).
-function CommentEditor({ taskId, comment, onSaved, onCancel }: { taskId: number; comment: Comment; onSaved: (c: Comment, close: boolean) => void; onCancel: () => void }) {
+function CommentEditor({
+  taskId,
+  comment,
+  onSaving,
+  onSaved,
+  onCancel,
+}: {
+  taskId: number;
+  comment: Comment;
+  onSaving: (saving: boolean) => void;
+  onSaved: (c: Comment, close: boolean) => void;
+  onCancel: () => void;
+}) {
   const { t } = useTranslation();
   const [text, setText] = useState(comment.body);
   const [saving, setSaving] = useState(false);
@@ -712,6 +724,7 @@ function CommentEditor({ taskId, comment, onSaved, onCancel }: { taskId: number;
     if (text === comment.body) return onCancel();
     busy.current = true;
     setSaving(true);
+    onSaving(true);
     setError(null);
     try {
       const saved = await api.patch<Comment>(`/tasks/${taskId}/comments/${comment.id}`, { body: text });
@@ -721,6 +734,7 @@ function CommentEditor({ taskId, comment, onSaved, onCancel }: { taskId: number;
     } finally {
       busy.current = false;
       setSaving(false);
+      onSaving(false);
     }
   };
 
@@ -758,6 +772,15 @@ function Comments({ taskId, comments, total, canWrite }: { taskId: number; comme
   const me = useMe();
   const qc = useQueryClient();
   const [editing, setEditing] = useState<number | null>(null);
+  // Comments with a save under way: no second editor opens on one, or an older save could land after a newer one.
+  const [savingIds, setSavingIds] = useState<ReadonlySet<number>>(new Set());
+  const markSaving = (id: number, on: boolean) =>
+    setSavingIds((prev) => {
+      const next = new Set(prev);
+      if (on) next.add(id);
+      else next.delete(id);
+      return next;
+    });
   const [body, setBody, clearBody] = useDraft(`comment:${taskId}`);
   const field = useRef<HTMLTextAreaElement>(null);
   const picker = useMentionPicker(project.id, body, setBody, field);
@@ -796,9 +819,9 @@ function Comments({ taskId, comments, total, canWrite }: { taskId: number; comme
   };
 
   // As board.may_edit_comment: its author, or an owner of the project (admins are owners of all).
+  // One without a stored author only an owner: a name names no one.
   const mayEdit = (c: Comment) =>
-    canWrite &&
-    (isOwner || (c.author_kind === "user" && !!me && (c.author_user_id != null ? c.author_user_id === me.id : !!c.author_name && c.author_name === me.name)));
+    canWrite && (isOwner || (c.author_kind === "user" && !!me && c.author_user_id != null && c.author_user_id === me.id));
 
   const saved = (c: Comment, close: boolean) => {
     setSeen((prev) => mergeComments(prev, [c]));
@@ -844,14 +867,20 @@ function Comments({ taskId, comments, total, canWrite }: { taskId: number; comme
                       <span title={t("ticket.editedBy", { name: c.edited_by ?? "", when: formatDateTime(c.edited_at) })}> · {t("ticket.edited")}</span>
                     )}
                   </span>
-                  {mayEdit(c) && editing !== c.id && (
+                  {mayEdit(c) && editing !== c.id && !savingIds.has(c.id) && (
                     <IconButton label={t("ticket.editComment")} onClick={() => setEditing(c.id)} className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100">
                       <Pencil className="size-3.5" />
                     </IconButton>
                   )}
                 </div>
                 {editing === c.id ? (
-                  <CommentEditor taskId={taskId} comment={c} onSaved={saved} onCancel={() => setEditing(null)} />
+                  <CommentEditor
+                    taskId={taskId}
+                    comment={c}
+                    onSaving={(on) => markSaving(c.id, on)}
+                    onSaved={saved}
+                    onCancel={() => setEditing(null)}
+                  />
                 ) : (
                   <Markdown>{c.body}</Markdown>
                 )}

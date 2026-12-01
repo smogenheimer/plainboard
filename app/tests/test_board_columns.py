@@ -1,5 +1,6 @@
 """Custom board columns inside the five statuses (#26), and the manager's proposals of column changes."""
 
+import pytest
 from conftest import agents_by_slug, idle, wait_for
 from test_orchestration import chat
 from test_users import as_admin, new_user, sign_in
@@ -168,3 +169,24 @@ def test_the_migration_keys_names_by_casefold_and_numbers_the_ones_that_are_the_
         assert conn.execute(text("SELECT name, name_key FROM board_columns ORDER BY id")).all() == [
             ("Ärger", "ärger"), ("ärger 2", "ärger 2"), ("ärger", "ärger"), ("Done", "done"),
         ]
+
+
+@pytest.mark.skipif(bool(__import__("os").environ.get("PLAINBOARD_DATABASE")), reason="the path from fork_0020 exists on SQLite only: PostgreSQL starts at today's tables")
+def test_the_name_key_migration_goes_back_with_the_old_index(tmp_path, monkeypatch):
+    from alembic import command
+    from plainboard import config, migrate
+    from sqlalchemy import create_engine, inspect
+
+    monkeypatch.setenv("PLAINBOARD_DATA_DIR", str(tmp_path / "data"))
+    config.get_config.cache_clear()
+    (tmp_path / "data").mkdir()
+    command.upgrade(migrate.alembic_config(), "fork_0022")
+    engine = create_engine(config.get_config().sync_database_url)
+    command.downgrade(migrate.alembic_config(), "fork_0021")
+    with engine.connect() as conn:  # an expression index, which SQLAlchemy's reflection leaves out
+        assert conn.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'uq_board_columns_project_name'").scalar() == 1
+    assert "name_key" not in {c["name"] for c in inspect(engine).get_columns("board_columns")}
+    command.downgrade(migrate.alembic_config(), "fork_0020")
+    command.upgrade(migrate.alembic_config(), "head")
+    engine.dispose()
+    config.get_config.cache_clear()

@@ -82,8 +82,9 @@ function ColumnName({ column, onRename }: { column: BoardColumn; onRename: (name
   const name = draft ?? column.name;
   const save = async () => {
     if (draft === null) return;
-    if (draft.trim() && draft.trim() !== column.name && !(await onRename(draft.trim()))) return; // a failed rename keeps the edit
-    setDraft(null);
+    const sent = draft;
+    if (sent.trim() && sent.trim() !== column.name && !(await onRename(sent.trim()))) return; // a failed rename keeps the edit
+    setDraft((d) => (d === sent ? null : d)); // typed on while it was saved: that edit stays
   };
   return (
     <Input
@@ -102,8 +103,10 @@ function NewColumn({ status, onAdd }: { status: TaskStatus; onAdd: (name: string
   const { t } = useTranslation();
   const [name, setName] = useState("");
   const add = async () => {
-    if (!name.trim()) return;
-    if (await onAdd(name.trim())) setName(""); // a failed one stays in the field to correct
+    const sent = name;
+    if (!sent.trim()) return;
+    // A failed one stays in the field to correct, and so does a name typed while this one was added.
+    if (await onAdd(sent.trim())) setName((n) => (n === sent ? "" : n));
   };
   return (
     <div className="mt-1 flex items-center gap-1">

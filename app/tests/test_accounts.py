@@ -999,3 +999,22 @@ def test_update_usage_limits_reports_a_failed_or_frozen_reading(client, monkeypa
 
     client.portal.call(unseen)
     assert client.post("/api/limits/refresh").status_code == 502
+
+
+def test_update_usage_limits_waits_once_across_a_reading_already_going_on(client, monkeypatch):
+    """The button's waiting limit covers the reading it waits for first and its own: not each of them in turn."""
+    import asyncio
+
+    from plainboard.api import system
+
+    fake, runs = runner(client), client.app_ref.state.runs
+    wait_for(lambda: not (runs._limits_task and not runs._limits_task.done()))
+    monkeypatch.setattr(system, "READ_LIMITS_TIMEOUT", 1.0)
+    runs._limits_read, fake.limits_hang = 0.0, 0.6
+
+    async def going_on():  # a background reading that ends within the limit
+        runs._limits_task = asyncio.create_task(asyncio.sleep(0.6))
+
+    client.portal.call(going_on)
+    assert client.post("/api/limits/refresh").status_code == 502  # 0.6 + 0.6: past the one limit
+    wait_for(lambda: runs._limits_task.done())

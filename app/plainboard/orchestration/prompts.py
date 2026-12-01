@@ -898,7 +898,10 @@ def returned_instructions(branch: str, by: str, reason: str, round_no: int, max_
 
 def area_review_instructions(repo: str, branch: str, base: str, author: str, why: str, files: list[str], round_no: int) -> str:
     """The assignment of an area reviewer (#29) for a risky branch."""
-    risky = "it touches risky paths of your area" if why == "paths" else "its assignment was delegated as risky and it touches your area"
+    risky = {
+        "paths": "it touches risky paths of your area",
+        "unread": "PlainBoard could not read which paths it changes, and it may touch your area. If it does not, approve",
+    }.get(why, "its assignment was delegated as risky and it touches your area")
     listed = f"\nPaths of your area it changes: {', '.join(files)}" if files else ""
     second = " This is the second look you asked for: check that the repair answers your findings." if round_no > 1 else ""
     return (

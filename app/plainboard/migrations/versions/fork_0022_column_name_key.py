@@ -42,6 +42,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_index("uq_board_columns_project_name_key", table_name="board_columns")
-    op.create_index("uq_board_columns_project_name", "board_columns", ["project_id", sa.text("lower(name)")], unique=True)
     with op.batch_alter_table("board_columns") as batch:
         batch.drop_column("name_key")
+    # After the batch: on SQLite it rebuilds the table, and reflection leaves an expression index out.
+    op.create_index("uq_board_columns_project_name", "board_columns", ["project_id", sa.text("lower(name)")], unique=True)
