@@ -5,6 +5,7 @@ import { useArchivedTasks } from "../../api/queries";
 import { ErrorText, Input, Modal, Spinner } from "../../components/ui";
 import { timeAgo } from "../../lib/format";
 import { useShell } from "../layout/shell-context";
+import { useStatusLabels } from "./statusNames";
 import { useTicketFilter } from "./ticketFilter";
 
 const SHOWN = 200;
@@ -13,6 +14,7 @@ const SHOWN = 200;
 export function ArchiveDialog({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation();
   const { project, openTask } = useShell();
+  const labels = useStatusLabels(project.id);
   const tasks = useArchivedTasks(project.id);
   const [filter, setFilter] = useState("");
 
@@ -45,7 +47,7 @@ export function ArchiveDialog({ onClose }: { onClose: () => void }) {
             >
               <span className="text-fg-3">#{task.number}</span>
               <span className="min-w-0 flex-1 truncate">{task.title}</span>
-              <span className="shrink-0 text-fg-3 max-sm:hidden">{t(`taskStatus.${task.status}`)}</span>
+              <span className="shrink-0 text-fg-3 max-sm:hidden">{labels.where(task)}</span>
               <span className="w-24 shrink-0 text-right text-fg-3">{timeAgo(task.archived_at)}</span>
             </button>
           </li>

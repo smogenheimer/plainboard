@@ -223,6 +223,7 @@ function handle(qc: QueryClient, pid: number, event: ServerEvent) {
       break;
     case "columns":
       qc.setQueryData(qk.columns(pid), data.columns);
+      if (data.statuses) qc.setQueryData(qk.statusNames(pid), data.statuses);
       break;
     case "epics":
       invalidateSoon(qc, qk.epics(pid));

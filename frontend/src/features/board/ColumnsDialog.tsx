@@ -3,18 +3,20 @@ import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../../api/client";
-import { qk } from "../../api/queries";
-import type { BoardColumn, TaskStatus } from "../../api/types";
+import { qk, useStatusNames } from "../../api/queries";
+import type { BoardColumn, StatusName, TaskStatus } from "../../api/types";
 import { Button, ErrorText, IconButton, Input, Modal } from "../../components/ui";
 import { useShell } from "../layout/shell-context";
 import { STATUSES } from "./Board";
 
-/** A project's own columns inside the five statuses (#26): add, rename, reorder, delete. Its owners only. */
+/** A project's own columns inside the five statuses (#26): add, rename, reorder, delete; and the board's names of the
+ * statuses and their plain parts (#51). Its owners only. */
 export function ColumnsDialog({ columns, onClose }: { columns: BoardColumn[]; onClose: () => void }) {
   const { t } = useTranslation();
   const { project } = useShell();
   const qc = useQueryClient();
   const [error, setError] = useState<unknown>(null);
+  const names = useStatusNames(project.id);
 
   // True when the call went through; resolves once the columns are fetched again.
   const run = async (call: () => Promise<unknown>) => {
@@ -27,6 +29,7 @@ export function ColumnsDialog({ columns, onClose }: { columns: BoardColumn[]; on
       ok = false;
     }
     qc.invalidateQueries({ queryKey: qk.tasks(project.id) });
+    qc.invalidateQueries({ queryKey: qk.statusNames(project.id) });
     await qc.invalidateQueries({ queryKey: qk.columns(project.id) });
     return ok;
   };
@@ -44,9 +47,28 @@ export function ColumnsDialog({ columns, onClose }: { columns: BoardColumn[]; on
       <div className="divide-y divide-line">
         {STATUSES.map((status) => {
           const list = columns.filter((c) => c.status === status).sort((a, b) => a.position - b.position || a.id - b.id);
+          const given = names.data?.find((n) => n.status === status);
+          const rename = (body: Partial<Pick<StatusName, "name" | "plain_name">>) => run(() => api.put(`${base}/statuses/${status}`, body));
           return (
             <section key={status} data-part="columns-status" data-status={status} className="py-3">
-              <h3 className="caps mb-2">{t(`taskStatus.${status}`)}</h3>
+              <h3 className="caps mb-2">{given?.name || t(`taskStatus.${status}`)}</h3>
+              {/* The status itself (#51): its name on the board and that of its part outside the columns; empty = built-in. */}
+              <div className="mb-2 grid gap-1 sm:grid-cols-2 sm:gap-2">
+                <NameField
+                  caption={t("board.columns.statusCaption")}
+                  value={given?.name ?? ""}
+                  placeholder={t(`taskStatus.${status}`)}
+                  label={t("board.columns.statusName", { status: t(`taskStatus.${status}`) })}
+                  onSave={(name) => rename({ name })}
+                />
+                <NameField
+                  caption={t("board.columns.plainCaption")}
+                  value={given?.plain_name ?? ""}
+                  placeholder={t("board.columns.plain")}
+                  label={t("board.columns.plainName", { status: t(`taskStatus.${status}`) })}
+                  onSave={(plain_name) => rename({ plain_name })}
+                />
+              </div>
               <ul className="space-y-1">
                 {list.map((column, index) => (
                   <li key={column.id} className="flex items-center gap-1">
@@ -66,7 +88,7 @@ export function ColumnsDialog({ columns, onClose }: { columns: BoardColumn[]; on
                   </li>
                 ))}
               </ul>
-              <NewColumn status={status} onAdd={(name) => run(() => api.post(base, { status, name }))} />
+              <NewColumn shown={given?.name || t(`taskStatus.${status}`)} onAdd={(name) => run(() => api.post(base, { status, name }))} />
             </section>
           );
         })}
@@ -99,7 +121,45 @@ function ColumnName({ column, onRename }: { column: BoardColumn; onRename: (name
   );
 }
 
-function NewColumn({ status, onAdd }: { status: TaskStatus; onAdd: (name: string) => Promise<boolean> }) {
+/** A status's own name or its plain part's: saved on leaving the field; empty = the built-in name (the placeholder). */
+function NameField({
+  caption,
+  value,
+  placeholder,
+  label,
+  onSave,
+}: {
+  caption: string;
+  value: string;
+  placeholder: string;
+  label: string;
+  onSave: (name: string) => Promise<boolean>;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const save = async () => {
+    if (draft === null) return;
+    const sent = draft;
+    if (sent.trim() !== value && !(await onSave(sent.trim()))) return;
+    setDraft((d) => (d === sent ? null : d));
+  };
+  return (
+    <label className="grid min-w-0 gap-0.5">
+      <span className="text-fg-3">{caption}</span>
+      <Input
+        aria-label={label}
+        title={label}
+        placeholder={placeholder}
+        maxLength={60}
+        value={draft ?? value}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={() => void save()}
+        onKeyDown={(e) => e.key === "Enter" && void save()}
+      />
+    </label>
+  );
+}
+
+function NewColumn({ shown, onAdd }: { shown: string; onAdd: (name: string) => Promise<boolean> }) {
   const { t } = useTranslation();
   const [name, setName] = useState("");
   const add = async () => {
@@ -112,8 +172,8 @@ function NewColumn({ status, onAdd }: { status: TaskStatus; onAdd: (name: string
     <div className="mt-1 flex items-center gap-1">
       <Input
         className="min-w-0 flex-1"
-        placeholder={t("board.columns.newPlaceholder", { status: t(`taskStatus.${status}`) })}
-        aria-label={t("board.columns.newPlaceholder", { status: t(`taskStatus.${status}`) })}
+        placeholder={t("board.columns.newPlaceholder", { status: shown })}
+        aria-label={t("board.columns.newPlaceholder", { status: shown })}
         maxLength={60}
         value={name}
         onChange={(e) => setName(e.target.value)}

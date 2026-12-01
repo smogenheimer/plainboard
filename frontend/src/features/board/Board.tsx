@@ -27,6 +27,7 @@ import { useAutoGrow, useMediaQuery, useStored } from "../../lib/hooks";
 import { useShell } from "../layout/shell-context";
 import { ArchiveDialog } from "./ArchiveDialog";
 import { ColumnsDialog } from "./ColumnsDialog";
+import { useStatusLabels } from "./statusNames";
 import { LabelFilterContext, TaskCard } from "./TaskCard";
 import { TicketRequestDialog } from "./TicketRequestDialog";
 import { PreferredMemberSelect } from "./PreferredMember";
@@ -276,6 +277,7 @@ function Column({
   const { t } = useTranslation();
   const { project, canWrite } = useShell();
   const count = lanes.reduce((n, lane) => n + lane.tasks.length, 0);
+  const labels = useStatusLabels(project.id);
   const split = lanes.length > 1;
   const qc = useQueryClient();
 
@@ -296,11 +298,11 @@ function Column({
       <header data-part="column-head" className="sticky top-0 z-10 flex h-11 shrink-0 items-center rule-b bg-bg pr-1 pl-4 md:static md:mx-2.5 md:h-[38px] md:px-0 md:touch:h-11">
         {foldable ? (
           <button type="button" onClick={onToggle} aria-expanded={!folded} className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left">
-            <h2 className="caps truncate">{t(`taskStatus.${status}`)}</h2>
+            <h2 className="caps truncate">{labels.status(status)}</h2>
             <ChevronDown className={clsx("size-4 shrink-0 text-fg-3 transition-transform", folded && "-rotate-90")} />
           </button>
         ) : (
-          <h2 className="caps min-w-0 flex-1 truncate">{t(`taskStatus.${status}`)}</h2>
+          <h2 className="caps min-w-0 flex-1 truncate">{labels.status(status)}</h2>
         )}
         {canWrite && status === "done" && count > 0 && (
           <IconButton label={t("archive.archiveDone")} onClick={archiveDone}>
@@ -330,7 +332,8 @@ function Column({
 
 /** The cards of one part of a status; with custom columns, each part has a small head with its name and count. */
 function LaneBody({ lane, split, adding, setAdding }: { lane: Lane; split: boolean; adding: boolean; setAdding: (on: boolean) => void }) {
-  const { t } = useTranslation();
+  const { project } = useShell();
+  const labels = useStatusLabels(project.id);
   const { setNodeRef, isOver } = useDroppable({ id: lane.key });
   const body = (
     <div
@@ -352,7 +355,7 @@ function LaneBody({ lane, split, adding, setAdding }: { lane: Lane; split: boole
   return (
     <div data-part="column-lane" className="flex min-w-0 flex-col md:min-h-0 md:flex-1 md:basis-0 md:border-l md:border-line md:first:border-l-0">
       <div data-part="lane-head" className="flex h-8 shrink-0 items-center gap-1.5 rule-b pr-4 pl-6 text-fg-2 md:mx-2.5 md:px-0">
-        <span className="min-w-0 flex-1 truncate">{lane.column ? lane.column.name : t("board.columns.plain")}</span>
+        <span className="min-w-0 flex-1 truncate">{lane.column ? lane.column.name : labels.plain(lane.status)}</span>
         <span className="w-7 shrink-0 text-right text-fg-3">{lane.tasks.length}</span>
       </div>
       {body}

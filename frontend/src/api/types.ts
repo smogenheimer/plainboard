@@ -231,6 +231,13 @@ export interface BoardColumn {
   position: number;
 }
 
+/** The board's own name of a status and of its plain part (#51); "" = the built-in one. */
+export interface StatusName {
+  status: TaskStatus;
+  name: string;
+  plain_name: string;
+}
+
 export interface Task {
   id: number;
   project_id: number;

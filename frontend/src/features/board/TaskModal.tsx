@@ -19,6 +19,7 @@ import { useDraft } from "../../lib/drafts";
 import { limitWaitText, waitOf } from "../../lib/limitWait";
 import { useShell } from "../layout/shell-context";
 import { STATUSES } from "./Board";
+import { useStatusLabels } from "./statusNames";
 import { Decisions, isMedia, reviewAttachmentIds } from "./Decisions";
 import { FlowTicket } from "../flow/Integrations";
 import { Label } from "./TaskCard";
@@ -36,6 +37,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
   const epics = useEpicsWith(task.data?.epic_id);
   const [error, setError] = useState<unknown>(null);
   const [viewing, setViewing] = useState<number | null>(null);
+  const labels = useStatusLabels(project.id);
 
   const patch = async (body: Omit<Partial<TaskDetail>, "customer_texts"> & { archived?: boolean; customer_texts?: CustomerBody["customer_texts"] }) => {
     setError(null);
@@ -201,15 +203,31 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
           )}
           <SideField label={t("ticket.status")}>
             {canWrite ? (
-              <Select value={data.status} onChange={(e) => patch({ status: e.target.value as TaskStatus })} aria-label={t("ticket.status")}>
-                {STATUSES.map((s) => (
+              // A status, or one of its custom columns (#51): "In Progress · Testing" sets both in one go.
+              <Select
+                value={labels.columns.some((c) => c.id === data.column_id && c.status === data.status) ? `${data.status}:${data.column_id}` : data.status}
+                onChange={(e) => {
+                  const [status, column] = e.target.value.split(":");
+                  patch({ status: status as TaskStatus, column_id: column ? Number(column) : null });
+                }}
+                aria-label={t("ticket.status")}
+              >
+                {STATUSES.flatMap((s) => [
                   <option key={s} value={s}>
-                    {t(`taskStatus.${s}`)}
-                  </option>
-                ))}
+                    {labels.status(s)}
+                  </option>,
+                  ...labels.columns
+                    .filter((c) => c.status === s)
+                    .sort((a, b) => a.position - b.position || a.id - b.id)
+                    .map((c) => (
+                      <option key={`${s}:${c.id}`} value={`${s}:${c.id}`}>
+                        {`${labels.status(s)} · ${c.name}`}
+                      </option>
+                    )),
+                ])}
               </Select>
             ) : (
-              <div>{t(`taskStatus.${data.status}`)}</div>
+              <div>{labels.where(data)}</div>
             )}
           </SideField>
           <SideField label={t("ticket.priority")}>
