@@ -338,6 +338,8 @@ class FakeRunner:
                 result.missing.append(branch)
             elif spec.skip_unchanged.get(branch) == self.branches[branch]:
                 result.unchanged.append(branch)
+            elif spec.reviewed.get(branch, self.branches[branch]) != self.branches[branch]:
+                result.moved[branch] = self.branches[branch]
             elif branch in self.on_base:
                 result.landed.append(branch)
             elif set(spec.busy_files) & self.touches.get(branch, set()):

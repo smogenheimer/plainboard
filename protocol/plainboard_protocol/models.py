@@ -641,6 +641,8 @@ class TrainSpec(BaseModel):
     members: list[str]  # branches, in the order they are merged
     # Leave a branch out while its head is still this commit: it failed like this before.
     skip_unchanged: dict[str, str] = Field(default_factory=dict)
+    # Lands only with this commit, the one its area review approved: with another head it is left out (TrainResult.moved).
+    reviewed: dict[str, str] = Field(default_factory=dict)
     # Files in which an author resolves a conflict right now. A member that changes one of them is
     # left out: landing it would undo that work before it is back.
     busy_files: list[str] = Field(default_factory=list)
@@ -686,6 +688,7 @@ class TrainResult(BaseModel):
     conflict_files: dict[str, list[str]] = Field(default_factory=dict)  # branch -> the files it conflicts in
     missing: list[str] = Field(default_factory=list)  # not on the remote
     unchanged: list[str] = Field(default_factory=list)  # left out: see TrainSpec.skip_unchanged
+    moved: dict[str, str] = Field(default_factory=dict)  # left out, branch -> its head: not the commit TrainSpec.reviewed names
     landed: list[str] = Field(default_factory=list)  # already contained in the base branch
     summaries: dict[str, BranchSummary] = Field(default_factory=dict)  # merged branch -> what it adds (#31)
 

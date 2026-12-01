@@ -40,9 +40,27 @@ def upgrade() -> None:
     op.create_index("uq_board_columns_project_name_key", "board_columns", ["project_id", "name_key"], unique=True)
 
 
+def number_for_lower(conn: sa.Connection) -> None:
+    """Names the database's lower() makes the same (on PostgreSQL by its locale, e.g. "İ" and "i") get a number, so
+    that fork_0021's index on lower(name) can be made again."""
+    lower = lambda name: conn.execute(sa.text("SELECT lower(:name)"), {"name": name}).scalar()  # noqa: E731
+    rows = conn.execute(sa.text("SELECT id, project_id, name, lower(name) FROM board_columns ORDER BY id")).all()
+    taken = {(project_id, low) for _, project_id, _, low in rows}
+    seen: set[tuple[int, str]] = set()
+    for column_id, project_id, name, low in rows:
+        if (project_id, low) in seen:
+            n = 2
+            while (project_id, low := lower(new := f"{name[: NAME_MAX - len(str(n)) - 1]} {n}")) in taken:
+                n += 1
+            taken.add((project_id, low))
+            conn.execute(sa.text("UPDATE board_columns SET name = :name WHERE id = :id"), {"name": new, "id": column_id})
+        seen.add((project_id, low))
+
+
 def downgrade() -> None:
     op.drop_index("uq_board_columns_project_name_key", table_name="board_columns")
     with op.batch_alter_table("board_columns") as batch:
         batch.drop_column("name_key")
+    number_for_lower(op.get_bind())
     # After the batch: on SQLite it rebuilds the table, and reflection leaves an expression index out.
     op.create_index("uq_board_columns_project_name", "board_columns", ["project_id", sa.text("lower(name)")], unique=True)

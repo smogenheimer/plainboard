@@ -9,11 +9,15 @@ When a risky branch is handed over and its quick check passed, it is held (``Lan
 its reviewers gets one assignment with the diff and the ticket. They give their verdict once (review_verdict):
 all approve, it lands. Findings: they go to the author as one repair, and the branch lands after it without a
 second review unless a reviewer asked for one. The project's owner can let it land without the review.
+A verdict is on one commit (``head``): another one, handed over or pushed, is reviewed by the same reviewers and whom its
+paths call for before it lands, and a train lands an approved branch only with the approved commit (TrainSpec.reviewed).
 The orchestration (assignments, the repair) is in orchestration/reviews.py.
 """
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -23,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..models import Agent, Landing, LandingStatus, Repository
 from . import repositories as repo_service
 from .landings import REVIEW  # Landing.hold while it waits for its review
+from .landings import repaired
 from .util import truncate
 
 WAITING, APPROVED, FINDINGS, SKIPPED = "waiting", "approved", "findings", "skipped"
@@ -30,6 +35,15 @@ CHANGED_MARK = "PLAINBOARD-CHANGED-FILES"
 CHANGED_LIMIT = 100  # matched paths read back from the diff, per glob: each reviewer's area keeps its own
 CHANGED_LINE = "+ "  # starts a matched path's line in the diff job's output
 _SPECIAL = set(".^$+(){}|\\[]")
+_locks: dict[int, asyncio.Lock] = {}  # per branch (Landing.id), see lock
+
+Picked = tuple[Agent, list[str], str]  # a reviewer, the paths of its area the commit touches, why it reviews (see chosen)
+
+
+def lock(landing_id: int) -> asyncio.Lock:
+    """One change of a branch's review or head at a time: a verdict and a hand-over that come in together each read
+    what the other wrote, so an approval never releases a commit handed over after the one it is on."""
+    return _locks.setdefault(landing_id, asyncio.Lock())
 
 
 def clean(globs: list[str] | None) -> list[str]:
@@ -107,10 +121,90 @@ def chosen(reviewers: list[Agent], files: list[str] | None, flagged: bool) -> li
     return out
 
 
-def opened(picked: list[tuple[Agent, list[str], str]], round_no: int, head: str) -> dict[str, Any]:
-    """The review of a round that starts: who reviews which paths, and the commit they review (findings are on that one)."""
+def opened(picked: list[Picked], round_no: int, head: str, before: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The review of a round that starts: who reviews which paths, and the commit they review (verdicts are on that one).
+    ``before``: the review of an earlier commit; its assignments give no verdict on this one (``earlier``)."""
     why = next((w for w in ("paths", "unread") if any(w == reason for _, _, reason in picked)), "flag")
-    return {"state": WAITING, "why": why, "round": round_no, "head": head, "reviewers": [{"id": a.id, "name": a.name, "files": files, "verdict": ""} for a, files, _ in picked]}
+    out = {"state": WAITING, "why": why, "round": round_no, "head": head, "reviewers": [{"id": a.id, "name": a.name, "files": files, "verdict": ""} for a, files, _ in picked]}
+    if earlier := assignments(before):
+        out["earlier"] = earlier
+    return out
+
+
+def assignments(review: dict[str, Any] | None) -> list[int]:
+    """The review assignments of a branch so far: of its current round and of the rounds before."""
+    review = review or {}
+    return [*review.get("earlier", []), *(r["assignment"] for r in review.get("reviewers", []) if r.get("assignment"))]
+
+
+def joined(before: list[Picked], fresh: list[Picked]) -> list[Picked]:
+    """The reviewers of the commit before (they review the one that replaces it) and whom that one's paths call for, each
+    once, with the paths it touches now."""
+    now = {a.id: (a, files, why) for a, files, why in fresh}
+    return [now.pop(a.id, (a, files, why)) for a, files, why in before] + list(now.values())
+
+
+async def reviewers_of(session: AsyncSession, review: dict[str, Any] | None, key: str = "reviewers") -> list[Picked]:
+    """The reviewers a review names (``key`` "next": those its next commit's paths call for, see plan), as chosen gives them."""
+    review = review or {}
+    return [(a, r.get("files", []), r.get("why") or review.get("why") or "paths") for r in review.get(key, []) if (a := await session.get(Agent, r.get("id")))]
+
+
+def approved_head(landing: Landing) -> str:
+    """The one commit a branch may land with after its area review approved it; "" if no review binds it."""
+    review = landing.review or {}
+    return review.get("head") or "" if review.get("state") == APPROVED else ""
+
+
+@dataclass
+class Area:
+    """What a hand-over found out for its area review before it took the branch's lock: the reviewers who may review the
+    branch, whether it was delegated as risky, and whom the paths its commit changes call for (None: not read)."""
+
+    found: list[Agent]
+    flagged: bool
+    chosen: list[Picked] | None = None
+
+
+def stays(known: Landing | None, head: str) -> bool:
+    """Whether handing over ``head`` leaves the branch's area review as it is, so its paths need not be read. ``known``:
+    the branch on the list (not landed)."""
+    review = known.review if known else None
+    if again(review):
+        return not repaired(known, head)  # the commit its findings are on: nothing to review again yet
+    if review is None:
+        return bool(known and known.status in (LandingStatus.TRAIN, LandingStatus.BACK))  # on a train, or being repaired
+    if review.get("state") in (FINDINGS, SKIPPED):
+        return True  # a repair is not reviewed again unless asked for; or the owner let it land without it
+    return head in (review.get("head"), review.get("next_head")) or known.status == LandingStatus.TRAIN  # its train lands the approved commit
+
+
+async def plan(session: AsyncSession, known: Landing | None, head: str, area: Area) -> tuple[list[Picked], dict[str, Any] | None, list[Picked] | None]:
+    """What handing over ``head`` makes of the branch's area review, from its state behind the lock: the reviewers of a
+    round to start and that round, or, while a round waits for its verdicts on another commit, whom this commit's paths
+    call for in addition (they review it with the round's reviewers once the round is over, reviews._verdict)."""
+    review = known.review if known else None
+    if second := again(review):
+        if not repaired(known, head):
+            return [], None, None
+        wanted = {r.get("id"): r.get("files", []) for r in second}
+        picked = [(a, wanted[a.id], "again") for a in area.found if a.id in wanted]
+        return picked, opened(picked, int(review.get("round", 1)) + 1, head, review) if picked else None, None
+    if stays(known, head):
+        return [], None, None
+    fresh = area.chosen if area.chosen is not None else chosen(area.found, None, area.flagged)
+    if review is None:
+        return fresh, opened(fresh, 1, head) if fresh else None, None
+    if review.get("state") == WAITING:
+        return [], None, fresh
+    # Approved, and another commit comes: its reviewers review that one too, with whom its paths call for.
+    picked = joined(await reviewers_of(session, review), fresh)
+    return picked, opened(picked, int(review.get("round", 1)), head, review) if picked else None, None
+
+
+def upcoming(review: dict[str, Any], picked: list[Picked], head: str) -> dict[str, Any]:
+    """The waiting review, with whom the commit handed over meanwhile calls for (see plan)."""
+    return {**review, "next_head": head, "next": [{"id": a.id, "name": a.name, "files": files, "why": why} for a, files, why in picked]}
 
 
 def diff_script(folder: str, branch: str, head: str, base: str, globs: list[str]) -> str:
@@ -183,13 +277,15 @@ async def land_anyway(session: AsyncSession, landing_id: int, by: str) -> Landin
     landing = await session.get(Landing, landing_id)
     if landing is None:
         raise NotFound("Branch not found")
-    if landing.hold != REVIEW or landing.status not in (LandingStatus.WAITING, LandingStatus.BACK, LandingStatus.TRAIN):
-        raise ServiceError("This branch does not wait for a review (any more).", 409)
-    review = dict(landing.review or {})
-    review.update(state=SKIPPED, by=truncate(by or "the owner", 200))
-    landing.review = review
-    landing.hold, landing.held_at, landing.hold_reason, landing.hold_told_at = "", None, "", None
-    await session.commit()
+    async with lock(landing.id):  # a verdict or a hand-over that comes in meanwhile is not undone
+        await session.refresh(landing)
+        if landing.hold != REVIEW or landing.status not in (LandingStatus.WAITING, LandingStatus.BACK, LandingStatus.TRAIN):
+            raise ServiceError("This branch does not wait for a review (any more).", 409)
+        review = dict(landing.review or {})
+        review.update(state=SKIPPED, by=truncate(by or "the owner", 200))
+        landing.review = review
+        landing.hold, landing.held_at, landing.hold_reason, landing.hold_told_at = "", None, "", None
+        await session.commit()
     return landing
 
 

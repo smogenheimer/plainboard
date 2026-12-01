@@ -30,6 +30,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from typing import Any
 
 from plainboard_protocol import RepoSpec
 from sqlalchemy import func, or_, select, update
@@ -161,13 +162,32 @@ async def held_long(session: AsyncSession, now: datetime, project_id: int | None
 
 async def hand_over(
     session: AsyncSession, repo: Repository, branch: str, head_sha: str, *, agent_id: int, task_id: int | None, fresh_start: bool, assignment_id: int | None = None,
-    releases: bool = False, review: dict | None = None,
-) -> Landing:
+    releases: bool = False, area: Any = None,
+) -> tuple[Landing, list]:
     """Put a branch on the list for the next train. ``fresh_start`` (the manager hands it over, or
     it comes with new commits after it had landed) forgets its failed rounds. ``releases``: a hold
     ends with this hand-over (see ``held``); on a train with another commit, it lands with the next one.
-    ``review``: the round of its area review (#29, reviews.opened) holds it in the same step, so it is never ready without it."""
+    ``area`` (reviews.Area): its area review (#29) is decided behind the branch's review lock, from its state there
+    (reviews.plan), and a round holds it in the same step, so it is never ready without it. Returns the branch and the
+    reviewers of a round that starts."""
+    from . import reviews as review_service  # it imports this module
+
     landing = await find(session, repo.id, branch)
+    if landing is None:
+        return await _hand_over(session, repo, branch, head_sha, None, agent_id, task_id, fresh_start, assignment_id, releases, area)
+    async with review_service.lock(landing.id):  # a verdict that comes in meanwhile reads this commit, or this hand-over reads it
+        await session.refresh(landing)
+        return await _hand_over(session, repo, branch, head_sha, landing, agent_id, task_id, fresh_start, assignment_id, releases, area)
+
+
+async def _hand_over(
+    session: AsyncSession, repo: Repository, branch: str, head_sha: str, landing: Landing | None, agent_id: int, task_id: int | None, fresh_start: bool,
+    assignment_id: int | None, releases: bool, area: Any,
+) -> tuple[Landing, list]:
+    from . import reviews as review_service  # it imports this module
+
+    known = landing if landing is not None and landing.status != LandingStatus.MERGED else None  # landed: handed over anew
+    picked, review, upcoming = await review_service.plan(session, known, head_sha, area) if area is not None else ([], None, None)
     # A held branch on a train keeps the commit that train checks (head_sha): released with another one, it
     # must not land with that train.
     checked = landing.head_sha if landing is not None and landing.status == LandingStatus.TRAIN and landing.hold else None
@@ -194,11 +214,11 @@ async def hand_over(
     if landing.status not in (LandingStatus.TRAIN, LandingStatus.BACK):
         landing.status, landing.train_id, landing.group_no = LandingStatus.WAITING, None, None
     if review is not None:
-        from .reviews import hold as hold_for_review  # it imports this module
-
-        hold_for_review(landing, review, utcnow())
+        review_service.hold(landing, review, utcnow())
+    elif upcoming is not None:
+        landing.review = review_service.upcoming(landing.review, upcoming, head_sha)
     await session.commit()
-    return landing
+    return landing, picked
 
 
 async def running_train(session: AsyncSession, repository_id: int, direct: bool | None = None) -> Train | None:

@@ -896,7 +896,7 @@ def returned_instructions(branch: str, by: str, reason: str, round_no: int, max_
     )
 
 
-def area_review_instructions(repo: str, branch: str, base: str, author: str, why: str, files: list[str], round_no: int) -> str:
+def area_review_instructions(repo: str, branch: str, base: str, head: str, author: str, why: str, files: list[str], round_no: int) -> str:
     """The assignment of an area reviewer (#29) for a risky branch."""
     risky = {
         "paths": "it touches risky paths of your area",
@@ -906,7 +906,8 @@ def area_review_instructions(repo: str, branch: str, base: str, author: str, why
     second = " This is the second look you asked for: check that the repair answers your findings." if round_no > 1 else ""
     return (
         f"Review branch {branch} of {repo} by {author} before it lands: {risky}.{second}{listed}\n"
-        f"The diff: in your clone of {repo}, git fetch origin && git diff origin/{base}...origin/{branch}. The ticket says what it is for.\n"
+        f"Your verdict is on commit {head}, not on later pushes. The diff: in your clone of {repo}, git fetch origin && git diff origin/{base}...{head}. "
+        "The ticket says what it is for.\n"
         "Look for what would hurt once it is on the base branch: bugs, security holes, data loss, migrations that break. Verify every finding against "
         "the code or by running it, and drop what you cannot confirm. Change nothing on the branch yourself.\n"
         f"Then give your verdict once, with all findings at once: review_verdict(repository={repo}, branch={branch}, approve=true), or approve=false with "

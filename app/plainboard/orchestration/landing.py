@@ -58,6 +58,7 @@ from ..services import flow_check as flow_check_service
 from ..services import flow_log
 from ..services import landings as landing_service
 from ..services import repositories as repo_service
+from ..services import reviews as review_service
 from ..services import permissions
 from ..services import promotions as promotion_service
 from ..services import secrets as secret_service
@@ -146,6 +147,11 @@ def base_moved(detail: str) -> bool:
 REVIEW_FILES = 8  # current attachments of a ticket shown with a train's review
 REVIEW_FILES_NAMED = 10  # changed files named per branch in a review; the rest is counted
 REVIEW_SUBJECTS = 5  # commit subjects named per branch in a review
+
+
+def approved_heads(pick: list[Landing]) -> dict[str, str]:
+    """Branches whose area review approved a commit (#29): they land with that one only, not with what is pushed after it."""
+    return {p.branch: head for p in pick if (head := review_service.approved_head(p))}
 
 
 def review_summary(summary: dict | None) -> str:
@@ -857,6 +863,7 @@ class LandingWatcher:
             members=[p.branch for p in pick],
             # A group failed together: a branch of it that needed no change still belongs on the train.
             skip_unchanged={p.branch: p.failed_sha for p in pick if p.failed_sha} if group is None else {},
+            reviewed=approved_heads(pick),
             busy_files=list(busy.files),
             # Required approvers (#28) review a pull request: a train checked by its command gets one too, from the start, so
             # the reviewers work while the check runs. It lands by the push of its checked commit; GitHub marks the pull request merged.
@@ -1005,6 +1012,8 @@ class LandingWatcher:
             await s.commit()
             await flow_log.record(s, r.project.id, "landing.stuck", landing_id=landing.id, task_id=landing.task_id, branch=branch, why=why)
             await self._tell_manager(s, r, f"Not landed in {r.repo.name}: {await self._label(s, landing)} {why}. Read the report on its ticket and decide how to go on; merge_when_green puts it on a train again.")
+        for branch, head in result.moved.items():  # its head is not the commit its area review approved
+            await review_flow.moved(s, self._runs, r.project, r.repo, by_branch[branch], head)
 
     # ------------------------------------------------------------------ land first, check after
 
@@ -1025,6 +1034,7 @@ class LandingWatcher:
             branch=f"plainboard/land-{secrets.token_hex(4)}",
             members=[p.branch for p in pick],
             skip_unchanged={p.branch: p.failed_sha for p in pick if p.failed_sha},
+            reviewed=approved_heads(pick),
             busy_files=list(busy.files),
         )
         await s.commit()  # nothing of the database is held while the runner merges and pushes (see _depart)

@@ -104,6 +104,10 @@ async def assemble(spec: TrainSpec) -> TrainResult:
                 members.append(branch)
         refs = [f"+refs/heads/{name}:refs/remotes/origin/{name}" for name in (base, *members)]
         await git("fetch", "-q", "--no-tags", "origin", *refs)
+        for branch in [m for m in members if m in spec.reviewed]:  # as fetched: a push after the look above counts too
+            if (tip := await git("rev-parse", f"refs/remotes/origin/{branch}")) != spec.reviewed[branch]:
+                members.remove(branch)
+                result.moved[branch] = tip  # its review approved another commit
         await git.ok("merge", "--abort")  # a half-finished merge of an earlier attempt
         await git("checkout", "-q", "-f", "-B", spec.branch, f"refs/remotes/origin/{base}")
         await git("clean", "-q", "-fdx")
@@ -123,7 +127,7 @@ async def assemble(spec: TrainSpec) -> TrainResult:
                 alone = before != base_sha and await git.ok("merge-tree", "--write-tree", "--no-messages", base_sha, ref)
                 (result.waits if alone else result.conflicts).append(branch)
             elif (after := await git("rev-parse", "HEAD")) != before or not await git.ok("merge-base", "--is-ancestor", ref, base_sha):
-                result.merged[branch] = heads[branch]  # also a branch that an earlier member already brought along
+                result.merged[branch] = await git("rev-parse", ref)  # as fetched; also a branch that an earlier member already brought along
                 if after != before:
                     result.summaries[branch] = await _summary(git, before, after)
             else:

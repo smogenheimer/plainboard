@@ -190,3 +190,18 @@ def test_the_name_key_migration_goes_back_with_the_old_index(tmp_path, monkeypat
     command.upgrade(migrate.alembic_config(), "head")
     engine.dispose()
     config.get_config.cache_clear()
+
+
+def test_going_back_numbers_names_the_databases_lower_makes_the_same():
+    import importlib
+
+    from sqlalchemy import create_engine, text
+
+    migration = importlib.import_module("plainboard.migrations.versions.fork_0022_column_name_key")
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE board_columns (id INTEGER PRIMARY KEY, project_id INTEGER, name VARCHAR(60))"))
+        rows = [(1, 1, "Ärger"), (2, 1, "ärger"), (3, 1, "Done"), (4, 1, "DONE")]  # SQLite's lower() folds only ASCII
+        conn.execute(text("INSERT INTO board_columns VALUES (:id, :p, :name)"), [{"id": i, "p": p, "name": n} for i, p, n in rows])
+        migration.number_for_lower(conn)
+        assert conn.execute(text("SELECT name FROM board_columns ORDER BY id")).scalars().all() == ["Ärger", "ärger", "Done", "DONE 2"]

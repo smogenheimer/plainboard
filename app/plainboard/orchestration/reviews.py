@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime, timedelta
 
 from sqlalchemy import select
@@ -17,12 +16,7 @@ from .run_manager import RunManager
 
 FINDINGS_CHARS = 6000  # of one reviewer's findings, in the repair
 UNDELEGATED_SECONDS = 600  # held for its review this long with a reviewer's assignment never made: the manager hears it
-_locks: dict[int, asyncio.Lock] = {}  # per branch (Landing.id), see _lock
-
-
-def _lock(landing_id: int) -> asyncio.Lock:
-    """One change of a branch's review at a time: verdicts that come in together each read what the other wrote."""
-    return _locks.setdefault(landing_id, asyncio.Lock())
+_lock = review_service.lock  # one change of a branch's review or head at a time (hand-overs take it too)
 
 
 async def start(s: AsyncSession, runs: RunManager, project: Project, repo: Repository, landing: Landing, picked: list[tuple[Agent, list[str], str]]) -> list[str]:
@@ -32,14 +26,17 @@ async def start(s: AsyncSession, runs: RunManager, project: Project, repo: Repos
     ticket = await s.get(Task, landing.task_id) if landing.task_id else None
     review = dict(landing.review or {})
     round_no, why = int(review.get("round", 1)), review.get("why", "")
-    base = repo.default_branch or "HEAD"
+    base, head = repo.default_branch or "HEAD", review.get("head") or f"origin/{landing.branch}"  # the commit the verdicts are on
     for agent, files, reason in picked:
-        instructions = prompts.area_review_instructions(repo.name, landing.branch, base, author.name if author else "its author", reason, files, round_no)
+        instructions = prompts.area_review_instructions(repo.name, landing.branch, base, head, author.name if author else "its author", reason, files, round_no)
         assignment = await runs.delegate(s, None, agent, truncate(f"Review {landing.branch} before it lands", 300), instructions, ticket, source="PlainBoard")
         async with _lock(landing.id):  # each as it is made: one never made (a restart in between) the manager hears of (missed)
             await s.refresh(landing)
             current = dict(landing.review or {})
-            current["reviewers"] = [{**r, "assignment": assignment.id} if r.get("id") == agent.id else dict(r) for r in current.get("reviewers", [])]
+            if current.get("head") == review.get("head"):
+                current["reviewers"] = [{**r, "assignment": assignment.id} if r.get("id") == agent.id else dict(r) for r in current.get("reviewers", [])]
+            else:  # another commit's round started meanwhile: this assignment gives no verdict on it
+                current["earlier"] = [*current.get("earlier", []), assignment.id]
             landing.review = current
             await s.commit()
     await flow_log.record(
@@ -50,12 +47,16 @@ async def start(s: AsyncSession, runs: RunManager, project: Project, repo: Repos
 
 
 async def verdict(
-    s: AsyncSession, runs: RunManager, project: Project, repo: Repository, landing: Landing, reviewer: Agent, approve: bool, findings: str, again: bool
+    s: AsyncSession, runs: RunManager, project: Project, repo: Repository, landing: Landing, reviewer: Agent, approve: bool, findings: str, again: bool,
+    assignment_id: int | None = None,
 ) -> str:
     """One reviewer's verdict. When the last one is in: all approved, the branch lands; else all findings go to the
-    author as one repair, after which it lands without another round unless a reviewer asked for one."""
+    author as one repair, after which it lands without another round unless a reviewer asked for one. ``assignment_id``:
+    the one it comes from; a review assignment of an earlier commit gives none on the current one."""
     async with _lock(landing.id):
-        await s.refresh(landing)  # read behind the lock: another verdict may have come in since the tool read it
+        await s.refresh(landing)  # read behind the lock: another verdict or a hand-over may have come in since the tool read it
+        if assignment_id is not None and assignment_id in (landing.review or {}).get("earlier", []):
+            return f"This assignment reviewed an earlier commit of {landing.branch}: no verdict here. The current one comes as its own assignment. Finish and report."
         text, anew = await _verdict(s, runs, project, repo, landing, reviewer, approve, findings, again)
     if anew:  # after the lock: start takes it for each assignment
         await start(s, runs, project, repo, landing, anew)
@@ -93,11 +94,11 @@ async def _verdict(
     objections = [r for r in reviewers if r.get("verdict") == review_service.FINDINGS]
     if not objections:
         reviewed = review.get("head")
-        # Another commit was handed over while the round waited: the same reviewers look at that one.
+        # Another commit was handed over while the round waited: the same reviewers look at that one, with whom its paths call for.
         moved = bool(reviewed and landing.head_sha and landing.head_sha != reviewed)
-        anew = [(a, r.get("files", []), review.get("why") or "paths") for r in reviewers if (a := await s.get(Agent, r.get("id")))] if moved else []
+        anew = review_service.joined(await review_service.reviewers_of(s, review), await review_service.reviewers_of(s, review, "next")) if moved else []
         if anew:
-            review_service.hold(landing, review_service.opened(anew, int(review.get("round", 1)), landing.head_sha), utcnow())
+            review_service.hold(landing, review_service.opened(anew, int(review.get("round", 1)), landing.head_sha, review), utcnow())
             await recorded()
             return f"Your verdict on {landing.branch} is in. Its author handed over another commit meanwhile: it waits for a review of that one. Finish and report.", anew
         landing.hold, landing.held_at, landing.hold_reason, landing.hold_told_at = "", None, "", None
@@ -127,6 +128,29 @@ async def _verdict(
     await runs.delegate(s, None, author, title, instructions, ticket, landing_id=landing.id)
     await flow_log.record(s, project.id, "landing.review_findings", landing_id=landing.id, branch=landing.branch, agent_id=author.id, again=asked)
     return f"Your findings on {landing.branch} went to {author.name} as one repair." + (" You review it again afterwards." if asked else " It lands after that without another review.") + " Finish and report.", []
+
+
+async def moved(s: AsyncSession, runs: RunManager, project: Project, repo: Repository, landing: Landing, head: str) -> None:
+    """A train left the branch out: its head is not the commit its review approved (pushed after it without a hand-over, or
+    handed over by the manager). Its reviewers review that one before it lands, with each reviewer its paths may call for
+    (they are not read here, as when its diff cannot be read)."""
+    async with _lock(landing.id):
+        await s.refresh(landing)
+        review = dict(landing.review or {})
+        if review.get("state") != review_service.APPROVED or review.get("head") == head:
+            return
+        assignment = await s.get(Assignment, landing.assignment_id) if landing.assignment_id else None
+        found = await review_service.candidates(s, repo, landing.agent_id)
+        picked = review_service.joined(await review_service.reviewers_of(s, review), review_service.chosen(found, None, bool(assignment and assignment.risky)))
+        landing.head_sha = head
+        if picked:
+            review_service.hold(landing, review_service.opened(picked, int(review.get("round", 1)), head, review), utcnow())
+        else:
+            landing.review = {**review, "head": head}  # nobody left who reviews it: it lands as any other branch
+        await s.commit()
+    await flow_log.record(s, project.id, "landing.review_moved", landing_id=landing.id, branch=landing.branch, head=head, reviewers=[a.id for a, _, _ in picked])
+    if picked:
+        await start(s, runs, project, repo, landing, picked)
 
 
 async def missed(s: AsyncSession, runs: RunManager, now: datetime | None = None) -> None:
