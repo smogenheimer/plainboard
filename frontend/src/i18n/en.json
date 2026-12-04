@@ -20,6 +20,27 @@
   "auth": {
     "password": "Password",
     "signIn": "Sign in",
+    "signInOidc": "Sign in with your identity provider",
+    "localAdminSignIn": "Local admin sign-in",
+    "linkOidc": "Link identity provider account",
+    "oidcLinked": "Linked to your identity provider account.",
+    "unlinkOidc": "Unlink",
+    "confirmUnlinkOidc": "Unlink your identity provider account? Browsers signed in with it are signed out.",
+    "oidcError": {
+      "cancelled": "Sign-in at the identity provider was cancelled.",
+      "expired": "The sign-in took too long or was started in another browser. Please try again.",
+      "groups": "Your identity provider groups do not permit sign-in to PlainBoard.",
+      "already_linked": "This identity provider account is already linked to another PlainBoard account.",
+      "wrong_account": "Sign in to the PlainBoard account you want to link, then try again.",
+      "not_linked": "This identity provider account is not linked to a PlainBoard account. Sign in with your password and link it under Account first.",
+      "no_account": "This identity provider account has no PlainBoard account. Ask an admin.",
+      "disabled": "This PlainBoard account is switched off.",
+      "retry": "The account changed during sign-in. Please try again.",
+      "no_refresh_token": "The identity provider issued no refresh token, which PlainBoard needs to keep checking your groups. Ask an admin to enable offline access or refresh tokens for PlainBoard.",
+      "unavailable": "The identity provider cannot be reached right now. Please try again later.",
+      "rejected": "The identity provider did not accept the sign-in.",
+      "failed": "Sign-in with the identity provider failed."
+    },
     "username": "User name",
     "usernameHint": "What you sign in with. Letters, digits, dot, dash or underscore.",
     "name": "Name",
@@ -52,7 +73,8 @@
     "views": "Views",
     "project": "Project settings",
     "flow": "Flow",
-    "docs": "Docs"
+    "docs": "Docs",
+    "actions": "Actions"
   },
   "browser": {
     "address": "Address, e.g. localhost:5173",
@@ -649,6 +671,9 @@
   },
   "chat": {
     "selectAgent": "Select agent",
+    "toEnd": "Jump to latest",
+    "toEndNew_one": "{{count}} new message – jump to latest",
+    "toEndNew_other": "{{count}} new messages – jump to latest",
     "toolTrimmed": "Details removed after {{days}} days.",
     "working": "{{name}} is working…",
     "copying": "{{name}} is working… Copying attachments to the runner: {{done}} of {{total}}",
@@ -1399,7 +1424,11 @@
     "newPassword": "Set a new password",
     "newPasswordPlaceholder": "New password, at least 8 characters",
     "delete": "Delete",
-    "confirmDelete": "Delete {{name}}? What they wrote stays."
+    "confirmDelete": "Delete {{name}}? What they wrote stays.",
+    "oidcLinked": "Identity provider",
+    "oidcAdmin": "Admin through their identity provider groups: it follows those groups at their next sign-in.",
+    "unlinkOidc": "Unlink identity provider account",
+    "confirmUnlinkOidc": "Unlink {{name}}'s identity provider account? Their browsers signed in with it are signed out."
   },
   "members": {
     "role": "Role",
@@ -3087,5 +3116,41 @@
     "cacheRead": "Cache read",
     "cacheWrite": "Cache write",
     "detailsHint": "Cache tokens are read again from the provider's prompt cache or written to it; they are cheaper and not counted in the tokens above."
+  },
+  "actions": {
+    "title": "Actions",
+    "subtitle": "Scripts the agents saved for you: they run with one click, without an AI model, so they cost no tokens. Options are passed to the script as environment variables.",
+    "empty": "No actions yet",
+    "emptyHint": "Ask the manager to save a procedure that always goes the same way (a release, a deploy) as an action.",
+    "run": "Run",
+    "stop": "Stop",
+    "runs": "Latest runs",
+    "command": "Command",
+    "commandAndHistory": "Command and history",
+    "workspaceOf": "Runs in the workspace of {{name}}",
+    "options": "Options: {{list}}",
+    "then": "Then: {{list}}",
+    "before": "Command before",
+    "change": {
+      "created": "Created by {{by}}",
+      "command": "Command changed by {{by}}",
+      "changed": "Changed by {{by}}: {{fields}}"
+    },
+    "status": {
+      "running": "Running",
+      "succeeded": "Succeeded",
+      "failed": "Failed",
+      "stopped": "Stopped",
+      "lost": "Lost"
+    },
+    "runNumber": "Run #{{id}}",
+    "noOutputYet": "Waiting for output…",
+    "noOutput": "No output.",
+    "exitCode": "Exit code {{code}}",
+    "chained": "after run #{{id}}",
+    "deleted": "Deleted action",
+    "missing": "This action no longer exists",
+    "viewerHint": "Only members who may change the project can run actions",
+    "confirmDelete": "Delete the action \"{{name}}\"?"
   }
 }

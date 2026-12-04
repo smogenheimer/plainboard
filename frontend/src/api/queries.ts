@@ -21,6 +21,7 @@ import type {
   Repository,
   Run,
   Schedule,
+  ActionsData,
   Secret,
   SettingsResponse,
   FlowFinding,
@@ -69,6 +70,7 @@ export const qk = {
   assignments: (pid: number) => ["assignments", pid] as const,
   notes: (pid: number) => ["notes", pid] as const,
   schedules: (pid: number) => ["schedules", pid] as const,
+  actions: (pid: number) => ["actions", pid] as const,
   mcp: (pid: number) => ["mcp", pid] as const,
   repos: (pid: number) => ["repos", pid] as const,
   previews: (pid: number) => ["previews", pid] as const,
@@ -86,6 +88,8 @@ export interface AuthStatus {
   /** No user yet: the first admin is created in the browser. */
   setup_required: boolean;
   setup_password_required: boolean;
+  oidc_mode?: "linked" | "native";
+  local_admin_fallback?: boolean;
   user: User | null;
 }
 
@@ -189,6 +193,8 @@ export const useNotes = (pid: number) =>
   useQuery({ queryKey: qk.notes(pid), queryFn: () => api.get<Note[]>(`/projects/${pid}/notes`) });
 export const useSchedules = (pid: number) =>
   useQuery({ queryKey: qk.schedules(pid), queryFn: () => api.get<Schedule[]>(`/projects/${pid}/schedules`) });
+export const useActions = (pid: number) =>
+  useQuery({ queryKey: qk.actions(pid), queryFn: () => api.get<ActionsData>(`/projects/${pid}/actions`) });
 export const useMcpServers = (pid: number) =>
   useQuery({ queryKey: qk.mcp(pid), queryFn: () => api.get<McpServer[]>(`/projects/${pid}/mcp-servers`) });
 

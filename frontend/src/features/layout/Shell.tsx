@@ -17,6 +17,7 @@ import {
   Settings,
   SlidersHorizontal,
   Users,
+  Zap,
 } from "lucide-react";
 import {
   lazy,
@@ -70,6 +71,7 @@ const BrowserView = lazy(() => import("../browser/BrowserView").then((m) => ({ d
 const NotesView = lazy(() => import("../notes/NotesView").then((m) => ({ default: m.NotesView })));
 const ProjectWizard = lazy(() => import("../onboarding/ProjectWizard").then((m) => ({ default: m.ProjectWizard })));
 const ProjectSettings = lazy(() => import("../projects/ProjectSettings").then((m) => ({ default: m.ProjectSettings })));
+const ActionsView = lazy(() => import("../actions/ActionsView").then((m) => ({ default: m.ActionsView })));
 const SchedulesView = lazy(() => import("../schedules/SchedulesView").then((m) => ({ default: m.SchedulesView })));
 const SettingsDialog = lazy(() => import("../settings/SettingsDialog").then((m) => ({ default: m.SettingsDialog })));
 const FlowView = lazy(() => import("../flow/FlowView").then((m) => ({ default: m.FlowView })));
@@ -88,6 +90,7 @@ export type View =
   | "notes"
   | "docs"
   | "schedules"
+  | "actions"
   | "browser"
   | "stats"
   | "flow"
@@ -103,6 +106,7 @@ const VIEWS: { id: View; icon: (cls: string) => ReactNode }[] = [
   { id: "notes", icon: (c) => <NotebookPen className={c} /> },
   { id: "docs", icon: (c) => <BookOpen className={c} /> },
   { id: "schedules", icon: (c) => <CalendarClock className={c} /> },
+  { id: "actions", icon: (c) => <Zap className={c} /> },
   { id: "browser", icon: (c) => <AppWindow className={c} /> },
   { id: "stats", icon: (c) => <BarChart3 className={c} /> },
   // The project's own settings, with its tools (MCP servers): for its owners; a member sees its own part.
@@ -113,7 +117,7 @@ const MAIN: View[] = ["board", "epics", "chat", "ideas", "flow", "team"];
 /** On phones the tabs have room for four views and the search: the team moves to the "…" menu. */
 const PHONE_MAIN: View[] = ["board", "chat", "ideas", "flow"];
 /** The rest: in the "…" menu at the project name and in the palette (Ctrl+K). */
-const RARE: View[] = ["notes", "docs", "schedules", "browser", "stats", "project"];
+const RARE: View[] = ["notes", "docs", "schedules", "actions", "browser", "stats", "project"];
 
 /** A link from outside (Telegram, #25): ?project=<id>&task=<id> opens that project and that ticket once. */
 const linked = (() => {
@@ -733,6 +737,7 @@ function ProjectWorkspace({
                 {view === "notes" && <NotesView key={noteRequest.n} initial={noteRequest.id} />}
                 {view === "docs" && <DocsView focus={docRequest} />}
                 {view === "schedules" && <SchedulesView />}
+                {view === "actions" && <ActionsView />}
                 {view === "browser" && <BrowserView request={browserRequest} />}
                 {view === "stats" && <StatsView />}
                 {view === "flow" && <FlowView />}
