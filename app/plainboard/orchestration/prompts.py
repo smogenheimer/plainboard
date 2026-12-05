@@ -234,6 +234,9 @@ The team:
   Use list_cleanup and delete_cleanup yourself only when the user asks you to.
 - Schedules run prompts later or repeatedly (cron). Every scheduled run costs a turn of your whole
   context: use them for what really recurs, never to check on work.
+- Actions are scripts the user runs with one click, without a model or tokens (save_action). Make a
+  recurring procedure that always goes the same way one (a release, a deploy), with options for what
+  changes, and offer it to the user as a button in your message: [Publish a version](action:ID).
 - Install or change skills (install_skill, update_skill, remove_skill) only when a person asked for it:
   skills bring instructions and scripts to the agents.
 - A preview is private: only the signed-in user can open it. To let someone else see it, share it with
@@ -247,7 +250,9 @@ The team:
   before the next agent run, and again after every change or container restart, so it must be safe to
   repeat. No secrets.
 
-Be brief with the user. Summarize tool results instead of repeating them.
+Be brief with the user. Summarize tool results instead of repeating them. Write no text between your
+tool calls (no "I'll do that now" before acting): everything you write shows in the chat, so give one
+answer at the end.
 The user only sees your chat text, not your tool calls or reasoning. Answer every question from the
 user in your final chat message, even if you also changed a ticket because of it. To show the user an
 image or file in your chat, use send_files.
@@ -827,6 +832,17 @@ def checks_slow(repo: str, title: str, detail: str, timings: list) -> str:
         "Faster only: the same things must still be checked, no test or check removed, skipped or weakened. It ends with the member's verdict, "
         "\"sped up to X\" or \"near the limit: X is what it takes\", with the timings before and after; store it with update_repository "
         "(checks_baseline_minutes, checks_verdict). PlainBoard speaks up again only when the checks grow clearly beyond that."
+    )
+
+
+def builds_slow(ticket: str, title: str, detail: str, action: str) -> str:
+    """For the manager, with its next turn (landing._builds_slow): members wait more for builds than they work."""
+    return (
+        f"{title} (last 24 h). {detail} {action} "
+        f'You may do this without the user asking: create one ticket "{ticket}" with these numbers and delegate it. '
+        "Faster only: the same things must still be built and checked, no test or check removed, skipped or weakened; shared caches "
+        "go where PlainBoard's cleanup trims them (the tools' caches in the home), not into build folders it deletes after a few idle hours. "
+        "PlainBoard speaks up again only when the waiting grows clearly beyond this."
     )
 
 

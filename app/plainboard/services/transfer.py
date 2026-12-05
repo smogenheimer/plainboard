@@ -63,7 +63,7 @@ class Table:
 
 AGENT = {"created_by_agent_id": "agents"}
 # Not moved: doc_watch and repo_tags (where the docs watcher read, starts anew), search_documents and search_cursors (services/search), made again from these on the other side,
-# idea_changes (what can be undone right now: its ids are this side's), and promotions (#129: like landings and trains, the flow of this side).
+# idea_changes (what can be undone right now: its ids are this side's), promotions (#129: like landings and trains, the flow of this side), and action_runs (#213: runs of this side, like jobs).
 TABLES: tuple[Table, ...] = (
     Table("projects", sealed=("github_token_enc",), reset={"workspace_path": None, "account_id": None, "account_ids": [], "blocked_account_ids": None, "runner_id": None, "owner_id": None, "system": False}),
     Table("agents", reset={"account_id": None, "team_pause": False, "supervisor": False}, late={"doc_site_id": "doc_sites"}),
@@ -78,6 +78,8 @@ TABLES: tuple[Table, ...] = (
     Table("notes", refs=AGENT),
     Table("todos", refs={"agent_id": "agents", **AGENT}),
     Table("schedules", refs={"agent_id": "agents", **AGENT}, reset={"last_run_id": None}),
+    Table("actions", refs={"agent_id": "agents", **AGENT}),
+    Table("action_next", ("action_id", "actions"), {"action_id": "actions", "next_id": "actions"}, key=None),
     Table("board_columns"),
     Table("epics"),
     Table("tasks", refs={**AGENT, "column_id": "board_columns", "preferred_agent_id": "agents", "epic_id": "epics"}),

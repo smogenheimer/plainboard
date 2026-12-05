@@ -33,6 +33,7 @@ from . import personal_tokens as token_service
 from . import sessions as session_service
 from . import users as user_service
 from .errors import NotFound, ServiceError
+from .oidc_policy import masked
 
 
 class Need(StrEnum):
@@ -100,6 +101,7 @@ RULES: tuple[Rule, ...] = (
     Rule("/api/runners/connect", Need.PUBLIC),  # an external runner's socket: its own token
     # --- the installation
     Rule("/api/auth/me", Need.USER),
+    Rule("/api/auth/oidc/link", Need.USER),
     Rule("/api/meta", Need.USER),
     Rule("/api/limits", Need.USER),
     Rule("/api/status", Need.USER),  # why nothing runs: filtered to the user's projects and subscriptions (services/health.py)
@@ -145,6 +147,7 @@ RULES: tuple[Rule, ...] = (
     _project("/docs/sites/{site_id}/api-keys", read=Need.MEMBER, write=Need.MEMBER),  # a site's API keys (#131): who writes the site
     _project("/docs/sites/{site_id}/translator-keys", write=Need.OWNER),  # DeepL and Google keys: the owner's  # collecting and planning starts nothing (services/ideas.py)
     _project("/schedules", write=Need.MEMBER),
+    _project("/actions", write=Need.MEMBER),  # actions (#213): viewers see them and their commands, members run them
     _project("/browser", read=Need.MEMBER),  # the browser window is driven, not only watched
     _project("/previews", write=Need.MEMBER),  # which servers run; a member stops one
     _project("/export", read=Need.OWNER),  # the whole project as a file; its credentials only for its owner or an admin (ownership.holds)
@@ -195,6 +198,7 @@ async def principal(session: AsyncSession, cookie: str | None, authorization: st
     if scheme.lower() != "bearer" or not secret:
         return None
     if found := await token_service.authenticate(session, secret):
+        masked(found[0])  # admin rights from the provider's groups hold in OIDC browser sessions only
         return Principal(user=found[0], token_id=found[1].id, read_only=found[1].read_only)
     if await access_key_service.valid(session, secret):
         return Principal(read_key=True)

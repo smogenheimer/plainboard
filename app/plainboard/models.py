@@ -201,6 +201,9 @@ class Project(Timestamps, Base):
     continue_with_backlog: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     # PlainBoard measures the check runs and has slow ones made faster (landing._checks_slow); off: none of it.
     fast_checks: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    # When the manager was last told that members wait more for builds than they work (landing._builds_slow), and the share then (waiting/work x 100).
+    builds_told_at: Mapped[datetime | None] = mapped_column(DateTime)
+    builds_told_share: Mapped[int | None] = mapped_column(Integer)
     # Its history is searchable for its agents (services/search): only with PostgreSQL and pgvector, and while the setting is on.
     semantic_search: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     # Members of this project working at the same time. Unset: the number from the settings (`max_parallel_runs`).
@@ -311,6 +314,9 @@ class User(Timestamps, Base):
     avatar_type: Mapped[str | None] = mapped_column(String(30))
     avatar_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # 0: none
     show_mentions: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())  # the @ list and browser notifications; mentions are recorded either way
+    # is_admin was granted by the identity provider's groups (services/oidc.py), not by an admin here:
+    # it follows those groups at each OIDC sign-in and refresh, and holds only in OIDC browser sessions.
+    admin_from_oidc: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
 
 class PersonalToken(Base):
@@ -362,6 +368,38 @@ class UserSession(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    oidc: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())  # an OidcSession goes with it
+
+
+class OidcIdentity(Base):
+    __tablename__ = "oidc_identities"
+
+    issuer: Mapped[str] = mapped_column(String(512), primary_key=True)
+    subject: Mapped[str] = mapped_column(String(255), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+
+
+class OidcTransaction(Base):
+    __tablename__ = "oidc_transactions"
+
+    state_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    browser_hash: Mapped[str] = mapped_column(String(64))
+    verifier: Mapped[str] = mapped_column(String(128))
+    nonce: Mapped[str] = mapped_column(String(128))
+    link_session_id: Mapped[str | None] = mapped_column(String(64))
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+
+
+class OidcSession(Base):
+    __tablename__ = "oidc_sessions"
+
+    session_id: Mapped[str] = mapped_column(ForeignKey("user_sessions.id", ondelete="CASCADE"), primary_key=True)
+    issuer: Mapped[str] = mapped_column(String(512))
+    subject: Mapped[str] = mapped_column(String(255))
+    refresh_token: Mapped[str | None] = mapped_column(Text)
+    refresh_at: Mapped[datetime] = mapped_column(DateTime)
+    refresh_lease_until: Mapped[datetime | None] = mapped_column(DateTime)
+    id_token: Mapped[str | None] = mapped_column(Text)  # encrypted; the hint for the provider's logout
 
 
 class ProjectRole(StrEnum):
@@ -1330,6 +1368,52 @@ class Job(Base):
     status: Mapped[str] = mapped_column(String(20), default=JobStatus.RUNNING, index=True)
     exit_code: Mapped[int | None] = mapped_column(Integer)
     log_path: Mapped[str] = mapped_column(String(500), default="")
+    action_run_id: Mapped[int | None] = mapped_column(Integer, index=True)  # it is the run of an action (#213): no agent waits for it
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class Action(Timestamps, Base):
+    """A saved script that people start with one click (#213): it runs as a job, without a model or a turn."""
+
+    __tablename__ = "actions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    # Whose workspace (and so runner) it runs in; None (that agent is gone): the manager's.
+    agent_id: Mapped[int | None] = mapped_column(ForeignKey("agents.id", ondelete="SET NULL"))
+    name: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(Text, default="")
+    command: Mapped[str] = mapped_column(Text)
+    repository: Mapped[str] = mapped_column(String(100), default="")  # a repository folder in that workspace to run in; empty: the workspace
+    # What is set before it runs: [{key, label, type: text|choice|switch, choices, default}]. Each reaches the
+    # script as the environment variable ``key``, never inside the command.
+    options: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    # Its history: [{at, by, what, command?}], with the command it had before an agent changed it.
+    changes: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    created_by_agent_id: Mapped[int | None] = mapped_column(ForeignKey("agents.id", ondelete="SET NULL"))
+
+
+class ActionNext(Base):
+    """A chain: ``next_id`` starts when a run of ``action_id`` succeeded."""
+
+    __tablename__ = "action_next"
+    action_id: Mapped[int] = mapped_column(ForeignKey("actions.id", ondelete="CASCADE"), primary_key=True)
+    next_id: Mapped[int] = mapped_column(ForeignKey("actions.id", ondelete="CASCADE"), primary_key=True, index=True)
+
+
+class ActionRun(Base):
+    """One run of an action: a job in the runner plus who started it, with which values, and how it ended."""
+
+    __tablename__ = "action_runs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    action_id: Mapped[int] = mapped_column(ForeignKey("actions.id", ondelete="CASCADE"), index=True)
+    after_run_id: Mapped[int | None] = mapped_column(ForeignKey("action_runs.id", ondelete="SET NULL"))  # the run whose success started it
+    status: Mapped[str] = mapped_column(String(20), default=JobStatus.RUNNING, index=True)
+    exit_code: Mapped[int | None] = mapped_column(Integer)
+    values: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    started_by: Mapped[str] = mapped_column(String(200), default="")
+    output: Mapped[str] = mapped_column(Text, default="")  # the end of its output once it ended, secrets taken out
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
 

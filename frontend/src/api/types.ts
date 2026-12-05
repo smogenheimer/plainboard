@@ -508,6 +508,64 @@ export interface Note {
   updated_at: string;
 }
 
+/** Set before an action runs; reaches its script as the environment variable `key` (#213). */
+export interface ActionOption {
+  key: string;
+  label: string;
+  type: "text" | "choice" | "switch";
+  choices: string[];
+  default: string;
+}
+
+export interface ActionChange {
+  at: string;
+  by: string;
+  what: "created" | "command" | "changed";
+  /** "command": what it ran until then. */
+  before?: string;
+  fields?: string[];
+}
+
+export interface Action {
+  id: number;
+  project_id: number;
+  agent_id: number | null;
+  name: string;
+  description: string;
+  command: string;
+  repository: string;
+  options: ActionOption[];
+  changes: ActionChange[];
+  next_ids: number[];
+  created_at: string;
+  updated_at: string;
+}
+
+export type ActionRunStatus = "running" | "succeeded" | "failed" | "stopped" | "lost";
+
+export interface ActionRun {
+  id: number;
+  action_id: number;
+  after_run_id: number | null;
+  status: ActionRunStatus;
+  exit_code: number | null;
+  values: Record<string, string>;
+  started_by: string;
+  output: string;
+  created_at: string;
+  finished_at: string | null;
+}
+
+export interface ActionOutputData {
+  text: string;
+  running: boolean;
+}
+
+export interface ActionsData {
+  actions: Action[];
+  runs: ActionRun[];
+}
+
 export interface Schedule {
   id: number;
   project_id: number;
@@ -790,6 +848,10 @@ export interface User {
   /** Browser notifications for mentions; they are recorded either way. */
   show_mentions: boolean;
   created_at: string;
+  /** An identity of the configured OIDC provider is linked. */
+  oidc_linked?: boolean;
+  /** Admin through the identity provider's groups, not set here. */
+  admin_from_oidc?: boolean;
 }
 
 /** What everyone signed in may know about a user. */

@@ -48,6 +48,8 @@ class UserOut(ORM):
     avatar_version: int = 0  # 0: no picture; otherwise part of its address (/api/avatars/{id}?v=...)
     show_mentions: bool = True
     created_at: UTCDateTime
+    oidc_linked: bool = False  # an identity of the configured OIDC provider is linked (services/oidc.py)
+    admin_from_oidc: bool = False  # is_admin comes from the provider's groups, not from here
 
 
 class PersonOut(ORM):
@@ -2427,3 +2429,58 @@ class ProposalDecision(BaseModel):
 class ProposalDecided(BaseModel):
     proposal: ProposalOut
     sent: SupervisorSent | None = None
+
+
+# --- actions (#213): saved scripts people start with one click
+
+
+class ActionOption(BaseModel):
+    """Set before a run; reaches the script as the environment variable ``key``."""
+
+    key: str = Field(pattern=r"^[A-Z][A-Z0-9_]{0,63}$", description="Env var name, e.g. VERSION")
+    label: str = Field(default="", max_length=100)
+    type: Literal["text", "choice", "switch"] = "text"
+    choices: list[str] = Field(default_factory=list, max_length=50, description="choice: the values")
+    default: str = Field(default="", max_length=1000, description="switch: true or false")
+
+
+class ActionOut(ORM):
+    id: int
+    project_id: int
+    agent_id: int | None
+    name: str
+    description: str
+    command: str
+    repository: str
+    options: list[dict[str, Any]]
+    changes: list[dict[str, Any]]
+    next_ids: list[int] = Field(default_factory=list)
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
+
+
+class ActionRunOut(ORM):
+    id: int
+    action_id: int
+    after_run_id: int | None
+    status: str
+    exit_code: int | None
+    values: dict[str, Any]
+    started_by: str
+    output: str
+    created_at: UTCDateTime
+    finished_at: UTCDateTime | None
+
+
+class ActionRunIn(BaseModel):
+    values: dict[str, str | bool] = Field(default_factory=dict)
+
+
+class ActionsOut(BaseModel):
+    actions: list[ActionOut]
+    runs: list[ActionRunOut]
+
+
+class ActionOutput(BaseModel):
+    text: str
+    running: bool

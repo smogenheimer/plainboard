@@ -275,8 +275,8 @@ async def to_out(session: AsyncSession, agents: list[Agent]) -> list[AgentOut]:
     for agent_id, run_status in rows:
         if run_status == RunStatus.RUNNING or agent_id not in status:
             status[agent_id] = "running" if run_status == RunStatus.RUNNING else "queued"
-    jobs: dict[int, list[str]] = {}
-    for agent_id, command in (await session.execute(select(Job.agent_id, Job.command).where(Job.agent_id.in_(ids), Job.status == JobStatus.RUNNING).order_by(Job.id))).all():
+    jobs: dict[int, list[str]] = {}  # an action's run (#213) is not the agent's work
+    for agent_id, command in (await session.execute(select(Job.agent_id, Job.command).where(Job.agent_id.in_(ids), Job.status == JobStatus.RUNNING, Job.action_run_id.is_(None)).order_by(Job.id))).all():
         jobs.setdefault(agent_id, []).append(" ".join(command.split())[:120])
     # An open assignment that waits for a usage limit or an overload backoff (#5): shown instead of "Queued".
     waits: dict[int, dict] = {}
