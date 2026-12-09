@@ -888,9 +888,6 @@ class LandingWatcher:
             return
 
         tickets = {p.id: await self._ticket(s, p) for p in pick}
-        body = "Checked together by PlainBoard, so the checks run once for all of these branches:\n\n" + "\n".join(
-            f"- {p.branch}" + (f" (ticket #{tickets[p.id].number}: {tickets[p.id].title})" if tickets[p.id] else "") for p in pick
-        )
         spec = TrainSpec(
             credentials=r.credentials,
             key=r.key,
@@ -905,8 +902,8 @@ class LandingWatcher:
             # Required approvers (#28) review a pull request: a train checked by its command gets one too, from the start, so
             # the reviewers work while the check runs. It lands by the push of its checked commit; GitHub marks the pull request merged.
             github=r.slug if r.mode == landing_service.GITHUB or (r.slug and r.repo.required_approvers and not r.repo.land_first) else None,
-            title="Land " + truncate(", ".join(p.branch for p in pick), 200),
-            body=body,
+            # No title or body: the runner names the pull request by what its branches change (their head commits'
+            # subjects). They can become the merge or squash commit's message: no branch names, tickets or agents.
             draft=r.mode == landing_service.COMMAND,  # nobody merges it on GitHub before its check and approvals passed
         )
         # The train is stored once it exists, not before. A row written first and committed after would keep

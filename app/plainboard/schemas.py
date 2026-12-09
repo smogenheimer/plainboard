@@ -245,6 +245,7 @@ class ProjectUsageOut(BaseModel):
     agents: list[AgentUsageOut]
     uploads: int  # its attachments
     dashboards: int = 0  # values and history of its dashboards (#217), in the database
+    doc_questions: int = 0  # visitors' questions to its doc sites' assistants (#225), in the database
     other_disk: int  # a folder all its agents share, folders of former agents, the clones its branches land in
     other_memory: int
     other_cpu: float = 0  # the same for what runs in no agent's folder of it: shared folder, former agents, landing checks
@@ -2070,7 +2071,74 @@ class DocSiteUpdate(BaseModel):
     assistant_daily_messages: int | None = Field(default=None, ge=1, le=100000)
     assistant_daily_cost: float | None = Field(default=None, ge=0, le=100000)  # USD per day; 0: no cap
     assistant_max_tokens: int | None = Field(default=None, ge=128, le=8192)
+    assistant_keep_days: int | None = Field(default=None, ge=1, le=3650)  # its stored questions (#225)
+    assistant_check: Literal["", "model", "jev"] | None = None  # its check of questions (#226): off, own model, Jev AI
+    assistant_check_model: str | None = Field(default=None, max_length=100)  # "": the provider's small one
+    assistant_check_threshold: float | None = Field(default=None, gt=0, le=1)  # confidence from which a question is refused
+    assistant_check_fail_open: bool | None = None  # the check failed: answer anyway (else refused)
     theme: DocTheme | None = None  # its look (#121); DocTheme() as it is: none
+
+
+class DocQuestionOut(BaseModel):
+    """A visitor's question to a doc site's assistant (#225); ``answer`` only when one is asked for."""
+
+    id: int
+    at: UTCDateTime
+    status: str  # answered | declined (the docs did not answer) | blocked (its check, #226) | error | limit | cancelled
+    category: str = ""  # blocked: why; "check_failed": the check failed
+    check_error: str = ""
+    question: str
+    answer: str = ""
+    lang: str = ""
+    release: str = ""
+    page: str = ""
+    conversation: str = ""  # a keyed hash: the questions of one conversation share it
+    seconds: float = 0.0
+    tokens: int = 0
+    cost_usd: float = 0.0
+    model: str = ""
+
+
+class DocQuestionsOut(BaseModel):
+    items: list[DocQuestionOut]
+    total: int
+
+
+class DocAssistantDayOut(BaseModel):
+    date: str  # YYYY-MM-DD, UTC
+    questions: int = 0
+    conversations: int = 0
+    visitors: int = 0
+    declined: int = 0
+    blocked: int = 0  # refused by its check (#226)
+    failed: int = 0  # errors and limits
+    cost_usd: float = 0.0
+
+
+class DocAssistantTopicOut(BaseModel):
+    """Questions about the same thing, grouped by meaning or words without a model call."""
+
+    question: str  # the one asked most in this group
+    count: int
+    declined: int = 0
+    failed: int = 0
+    last_at: UTCDateTime
+    examples: list[str] = Field(default_factory=list)  # other wordings
+
+
+class DocAssistantStatsOut(BaseModel):
+    days: list[DocAssistantDayOut]
+    questions: int
+    conversations: int
+    visitors: int
+    cost_usd: float
+    statuses: dict[str, int]
+    categories: dict[str, int] = Field(default_factory=dict)  # of the blocked questions, and "check_failed" (#226)
+    median_seconds: float | None = None
+    daily_messages: int  # the site's caps per day
+    daily_cost: float
+    keep_days: int
+    topics: list[DocAssistantTopicOut] = Field(default_factory=list)
 
 
 class DocTranslationModelOut(BaseModel):
@@ -2088,6 +2156,7 @@ class DocKeysIn(BaseModel):
 
     deepl: str | None = Field(default=None, max_length=200)
     google: str | None = Field(default=None, max_length=200)
+    jev: str | None = Field(default=None, max_length=500)  # the assistant's question check through DefAPI (#226)
 
 
 class DocTranslationItem(BaseModel):
@@ -2200,6 +2269,13 @@ class DocSiteOut(ORM):
     assistant_daily_messages: int = 300
     assistant_daily_cost: float = 0.0
     assistant_max_tokens: int = 1024
+    assistant_keep_days: int = 90  # its visitors' questions are kept this long (#225)
+    assistant_check: str = ""  # #226: "" off, "model", "jev"
+    assistant_check_model: str = ""
+    assistant_check_threshold: float = 0.7
+    assistant_check_fail_open: bool = False
+    assistant_check_key_set: bool = False  # its Jev AI key (DefAPI), write-only
+    assistant_check_warning: str = ""  # with Jev, every question goes to a third party: shown beside the choice
     assistant_warning: str = ""  # what reading the code and the board risks: shown beside assistant_code
     theme: DocTheme = Field(default_factory=DocTheme)
     agent: DocAgentOut | None = None  # its doc agent, the only agent that writes it

@@ -87,7 +87,7 @@ TABLES: tuple[Table, ...] = (
     Table("tasks", refs={**AGENT, "column_id": "board_columns", "preferred_agent_id": "agents", "epic_id": "epics"}),
     Table("task_transitions"),
     # Doc sites (#118): slug and domain are the installation's, so a copy gets free ones (and verifies its domain again).
-    Table("doc_sites", sealed=("cloudflare_token_enc", "deepl_key_enc", "google_key_enc"), reset={"domain_verified_at": None}),
+    Table("doc_sites", sealed=("cloudflare_token_enc", "deepl_key_enc", "google_key_enc", "assistant_check_key_enc"), reset={"domain_verified_at": None}),
     Table("attachments", refs={"task_id": "tasks", "uploaded_by_agent_id": "agents", "doc_site_id": "doc_sites"}, late={"idea_id": "ideas", "replaces_id": "attachments"}),
     Table("comments", ("task_id", "tasks"), {"task_id": "tasks", "author_agent_id": "agents"}, reset={"author_user_id": None}),  # users stay behind
     Table("decisions", refs={"task_id": "tasks", "requested_by_agent_id": "agents"}, lists={"attachment_ids": "attachments"}, reset={"train_id": None}),
@@ -106,6 +106,7 @@ TABLES: tuple[Table, ...] = (
     Table("doc_theme_versions", refs={"site_id": "doc_sites", "agent_id": "agents"}),
     Table("doc_api_keys", refs={"site_id": "doc_sites"}),
     Table("doc_proposals", refs={"site_id": "doc_sites", "task_id": "tasks", "decision_id": "decisions"}, lists={"pages": "doc_pages"}),
+    Table("doc_questions", refs={"site_id": "doc_sites", "release_id": "doc_releases"}, reset={"vector": None, "vector_model": ""}),  # #225: vectors are of this side's model
     Table("ticket_states", ("task_id", "tasks"), {"task_id": "tasks", "until_assignment_id": "assignments"}, key="task_id"),
     # A chat goes on from its summary and its latest messages: the provider's own session stays behind.
     Table(
