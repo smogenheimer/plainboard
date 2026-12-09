@@ -508,6 +508,138 @@ export interface Note {
   updated_at: string;
 }
 
+/** Set before an action runs; reaches its script as the environment variable `key` (#213). */
+export interface ActionOption {
+  key: string;
+  label: string;
+  type: "text" | "choice" | "switch";
+  choices: string[];
+  default: string;
+}
+
+export interface ActionChange {
+  at: string;
+  by: string;
+  what: "created" | "command" | "changed";
+  /** "command": what it ran until then. */
+  before?: string;
+  fields?: string[];
+}
+
+export interface Action {
+  id: number;
+  project_id: number;
+  agent_id: number | null;
+  name: string;
+  description: string;
+  command: string;
+  repository: string;
+  options: ActionOption[];
+  changes: ActionChange[];
+  next_ids: number[];
+  created_at: string;
+  updated_at: string;
+}
+
+export type ActionRunStatus = "running" | "succeeded" | "failed" | "stopped" | "lost";
+
+export interface ActionRun {
+  id: number;
+  action_id: number;
+  after_run_id: number | null;
+  status: ActionRunStatus;
+  exit_code: number | null;
+  values: Record<string, string>;
+  started_by: string;
+  output: string;
+  created_at: string;
+  finished_at: string | null;
+}
+
+export interface ActionOutputData {
+  text: string;
+  running: boolean;
+}
+
+/** Dashboards (#217): a JSON specification the AI writes; sources fill it without a model. */
+export type DashStatus = "ok" | "warn" | "down" | "unknown";
+export interface DashFilter {
+  key: string;
+  type: "select" | "multiselect" | "range" | "search" | "switch";
+  label?: string;
+  options?: { value: string; label?: string }[];
+  default?: unknown;
+}
+export interface DashTab {
+  title: string;
+  blocks: DashBlock[];
+}
+export interface DashBlock {
+  id: string;
+  type: string;
+  title?: string;
+  w?: number;
+  h?: number;
+  source?: string;
+  path?: string;
+  options?: Record<string, any>;
+  tabs?: DashTab[];
+  blocks?: DashBlock[];
+}
+export interface DashSource {
+  kind: "script" | "http" | "plainboard" | "static";
+  interval?: number;
+  command?: string;
+  url?: string;
+  query?: string;
+}
+export interface DashSpec {
+  filters?: DashFilter[];
+  tabs?: DashTab[];
+  sources?: Record<string, DashSource>;
+}
+export interface DashboardSummary {
+  id: number;
+  name: string;
+  version: number;
+  updated_at: string;
+  created_by: string;
+  has_draft: boolean;
+}
+export interface Dashboard extends DashboardSummary {
+  project_id: number;
+  spec: DashSpec;
+  draft: { spec: DashSpec; summary: string; by: string; at: string } | null;
+  share_token: string | null;
+}
+export interface DashValue {
+  data: unknown;
+  at: string | null;
+  error: string | null;
+  error_at: string | null;
+  running: boolean;
+  interval: number | null;
+}
+export interface DashValues {
+  sources: Record<string, DashValue>;
+}
+export interface DashVersion {
+  version: number;
+  at: string;
+  by: string;
+  summary: string;
+}
+export interface PublicDashboard {
+  name: string;
+  spec: DashSpec;
+  values: DashValues;
+}
+
+export interface ActionsData {
+  actions: Action[];
+  runs: ActionRun[];
+}
+
 export interface Schedule {
   id: number;
   project_id: number;
@@ -790,6 +922,10 @@ export interface User {
   /** Browser notifications for mentions; they are recorded either way. */
   show_mentions: boolean;
   created_at: string;
+  /** An identity of the configured OIDC provider is linked. */
+  oidc_linked?: boolean;
+  /** Admin through the identity provider's groups, not set here. */
+  admin_from_oidc?: boolean;
 }
 
 /** What everyone signed in may know about a user. */
@@ -871,6 +1007,9 @@ export interface ProjectUsage {
   name: string;
   agents: AgentUsage[];
   uploads: number;
+  dashboards: number;
+  /** Visitors' questions to its doc sites' assistants (#225), in the database. */
+  doc_questions: number;
   other_disk: number;
   other_memory: number;
   other_cpu: number;
@@ -1297,6 +1436,10 @@ export interface Idea {
   closed_reason: string;
   /** Handed to the manager to make tickets of, not yet taken or left out (#163). */
   handed_over_at: string | null;
+  /** Public via the API while open (#220); customer_texts: the other customer languages. */
+  customer_title: string;
+  customer_description: string;
+  customer_texts: Record<string, { title: string; description: string }>;
   created_at: string;
   updated_at: string;
 }
@@ -1402,7 +1545,16 @@ export interface DocSite {
   /** USD per day; 0: no cap. */
   assistant_daily_cost: number;
   assistant_max_tokens: number;
+  /** Days its visitors' questions are kept (#225). */
+  assistant_keep_days: number;
   assistant_warning: string;
+  /** Its check of visitors' questions before an answer (#226): "" off, "model" (own small model) or "jev" (Jev AI via DefAPI). */
+  assistant_check: "" | "model" | "jev";
+  assistant_check_model: string;
+  assistant_check_threshold: number;
+  assistant_check_fail_open: boolean;
+  assistant_check_key_set: boolean;
+  assistant_check_warning: string;
   agent: DocAgent | null;
   /** Its address under this PlainBoard: /docs/<slug>/ */
   url: string;
@@ -1620,4 +1772,62 @@ export interface HealthIssue {
   until: string | null;
   count: number;
   detail: string;
+}
+
+/** A visitor's question to a doc site's assistant (#225). */
+export type DocQuestionStatus = "answered" | "declined" | "blocked" | "error" | "limit" | "cancelled";
+
+export interface DocQuestion {
+  id: number;
+  at: string;
+  status: DocQuestionStatus;
+  question: string;
+  /** Only when one question is fetched. */
+  answer: string;
+  lang: string;
+  release: string;
+  page: string;
+  conversation: string;
+  seconds: number;
+  tokens: number;
+  cost_usd: number;
+  model: string;
+  /** Blocked: why; "check_failed": its check failed (#226). */
+  category: string;
+  check_error: string;
+}
+
+export interface DocAssistantDay {
+  date: string;
+  questions: number;
+  conversations: number;
+  visitors: number;
+  declined: number;
+  blocked: number;
+  failed: number;
+  cost_usd: number;
+}
+
+export interface DocAssistantTopic {
+  question: string;
+  count: number;
+  declined: number;
+  failed: number;
+  last_at: string;
+  examples: string[];
+}
+
+export interface DocAssistantStats {
+  days: DocAssistantDay[];
+  questions: number;
+  conversations: number;
+  visitors: number;
+  cost_usd: number;
+  statuses: Record<DocQuestionStatus, number>;
+  categories: Record<string, number>;
+  median_seconds: number | null;
+  daily_messages: number;
+  daily_cost: number;
+  keep_days: number;
+  topics: DocAssistantTopic[];
 }

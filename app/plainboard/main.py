@@ -9,7 +9,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .api import accounts, auth, browser, chat, columns, docs, epics, docs_api, docs_public, files, ideas, internal, knowledge, mcp_server, preview, projects, public, questions, repositories, runners, secrets, supervisor, system, tasks, telegram, telegram_app, todos, tokens, users, ws
+from .api import accounts, actions, auth, browser, chat, columns, dashboards, docs, epics, docs_api, docs_public, files, ideas, internal, knowledge, mcp_server, preview, projects, public, questions, repositories, runners, secrets, supervisor, system, tasks, telegram, telegram_app, todos, tokens, users, ws
 from .api.deps import authorize
 from .api.guard import Guard
 from .config import get_config
@@ -18,6 +18,7 @@ from .migrate import upgrade
 from .orchestration.run_manager import RunManager
 from .orchestration.runner_client import RunnerClient
 from .orchestration.job_watcher import JobWatcher
+from .orchestration.dashboards import DashboardWatcher
 from .orchestration.landing import LandingWatcher
 from .orchestration.tidy import BranchTidy
 from .orchestration.cleanup import CleanupWatcher
@@ -68,6 +69,7 @@ async def lifespan(app: FastAPI):
     search_index = app.state.search = SearchIndexer(sessionmaker(), runs, config.search_interval_seconds)
     docs_watcher = app.state.docs_watcher = DocsWatcher(sessionmaker(), runs, config.docs_interval_seconds)
     telegram_watcher = app.state.telegram = TelegramWatcher(sessionmaker(), runs, config.telegram_interval_seconds)
+    dashboard_watcher = app.state.dashboards = DashboardWatcher(sessionmaker(), runs, config.dashboard_interval_seconds)
     app.state.preview_client = preview.new_client()
     await runs.start()
     scheduler.start()
@@ -82,11 +84,13 @@ async def lifespan(app: FastAPI):
     search_index.start()
     docs_watcher.start()
     telegram_watcher.start()
+    dashboard_watcher.start()
     log.info("PlainBoard ready")
     try:
         async with app.state.mcp.run():
             yield
     finally:
+        await dashboard_watcher.stop()
         await telegram_watcher.stop()
         await docs_watcher.stop()
         await search_index.stop()
@@ -107,7 +111,7 @@ async def lifespan(app: FastAPI):
 
 
 # Every route of these is checked against its rule in services/access.py before it runs.
-API_MODULES = (auth, system, supervisor, telegram, telegram_app, accounts, users, tokens, projects, public, files, docs_public, docs_api, repositories, runners, secrets, tasks, columns, epics, todos, chat, questions, ideas, docs, knowledge, internal)
+API_MODULES = (auth, system, supervisor, telegram, telegram_app, accounts, actions, dashboards, users, tokens, projects, public, files, docs_public, docs_api, repositories, runners, secrets, tasks, columns, epics, todos, chat, questions, ideas, docs, knowledge, internal)
 
 
 def create_app() -> FastAPI:
@@ -127,6 +131,7 @@ def create_app() -> FastAPI:
 
     for module in API_MODULES:
         app.include_router(module.router, dependencies=[Depends(authorize)])
+    app.include_router(dashboards.public, dependencies=[Depends(authorize)])  # the read-only link: its token
     app.include_router(runners.sockets)  # an external runner's tunnel: its token
     for module in (ws, browser, preview):  # sockets and the preview proxy check by themselves
         app.include_router(module.router)

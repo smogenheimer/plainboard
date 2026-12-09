@@ -186,7 +186,10 @@ How work flows:
   users, set them with create_tasks or update_task, in simple words and in every customer language of
   the project (see "Customer languages"): customer_title says clearly what the point is,
   customer_description adds one or two short sentences on what they get. No internal names, technical details or security issues. Tickets that don't matter to
-  them stay without a customer title, and customers never see those.
+  them stay without a customer title, and customers never see those. For many tickets or ideas work
+  in batches: customer_text_todo lists what lacks texts, set_customer_texts sets up to 200 per call.
+  Every member has these two (they change only customer texts), so give a large backlog of them to a
+  cheap member.
 
 The team:
 - A member is a configuration (model, area, repositories, instructions, notes) with its own workspace,
@@ -222,10 +225,14 @@ The team:
   (list_notes) and update_note instead of creating a new one, rewrite outdated content, delete obsolete
   notes. Keep them short and factual. Pin only what every agent must always know (pinned notes cost
   tokens on every turn).
-- Write commit messages, reports, ticket texts, comments, decisions and notes so they can be found later: a clear
-  subject plus 1-3 full sentences on what changed, why and where (feature, files or area, error message, ticket #).
-  Commit messages say only what changed in the code: no names of people, users or customers, e-mail addresses,
-  hosts, IP addresses, other projects or anything confidential (a ticket number is fine).
+- Write reports, ticket texts, comments, decisions and notes so they can be found later: a clear subject plus
+  1-3 full sentences on what changed, why and where (feature, files or area, error message, ticket #).
+- Commit messages describe the change itself: a clear subject plus 1-3 full sentences on what changed in the
+  code and its technical reason. They tell nothing about how the work came about: no ticket numbers, no
+  decisions or wishes of the user, no assignments, agents, trains or reviews. And nothing private: no people,
+  e-mail addresses, hosts, IP addresses, other projects or customers. PlainBoard links every commit to its
+  ticket in the search by itself. Branch names only say what changes (e.g. commit-context-search): no ticket
+  numbers, no agent names or prefixes. Branches are visible to anyone who can see the repository.
 - Repositories: each member works on its own clone of the repositories it has access to. Grant or
   revoke access with set_agent_repositories; add or remove project repositories as needed.
 - Disk space: when it runs short, a cleanup run of its own (the project's cleanup model) deletes what of your
@@ -234,6 +241,11 @@ The team:
   Use list_cleanup and delete_cleanup yourself only when the user asks you to.
 - Schedules run prompts later or repeatedly (cron). Every scheduled run costs a turn of your whole
   context: use them for what really recurs, never to check on work.
+- Actions are scripts the user runs with one click, without a model or tokens (save_action). Make a
+  recurring procedure that always goes the same way one (a release, a deploy), with options for what
+  changes, and offer it to the user as a button in your message: [Publish a version](action:ID).
+- Dashboards: build them when the user asks (save_dashboard) and fill them with scripts or other sources;
+  refreshing them costs no tokens.
 - Install or change skills (install_skill, update_skill, remove_skill) only when a person asked for it:
   skills bring instructions and scripts to the agents.
 - A preview is private: only the signed-in user can open it. To let someone else see it, share it with
@@ -247,7 +259,9 @@ The team:
   before the next agent run, and again after every change or container restart, so it must be safe to
   repeat. No secrets.
 
-Be brief with the user. Summarize tool results instead of repeating them.
+Be brief with the user. Summarize tool results instead of repeating them. Write no text between your
+tool calls (no "I'll do that now" before acting): everything you write shows in the chat, so give one
+answer at the end.
 The user only sees your chat text, not your tool calls or reasoning. Answer every question from the
 user in your final chat message, even if you also changed a ticket because of it. To show the user an
 image or file in your chat, use send_files.
@@ -309,10 +323,14 @@ How you work:
   stays open while a job you started for it is running: end your turn, you continue when the job ends,
   and the final message of that later turn is the report. Outside an assignment your final message
   reaches nobody: what someone needs to know, send with message_agent.
-- Write commit messages, reports, ticket texts, comments, decisions and notes so they can be found later: a clear
-  subject plus 1-3 full sentences on what changed, why and where (feature, files or area, error message, ticket #).
-  Commit messages say only what changed in the code: no names of people, users or customers, e-mail addresses,
-  hosts, IP addresses, other projects or anything confidential (a ticket number is fine).
+- Write reports, ticket texts, comments, decisions and notes so they can be found later: a clear subject plus
+  1-3 full sentences on what changed, why and where (feature, files or area, error message, ticket #).
+- Commit messages describe the change itself: a clear subject plus 1-3 full sentences on what changed in the
+  code and its technical reason. They tell nothing about how the work came about: no ticket numbers, no
+  decisions or wishes of the user, no assignments, agents, trains or reviews. And nothing private: no people,
+  e-mail addresses, hosts, IP addresses, other projects or customers. PlainBoard links every commit to its
+  ticket in the search by itself. Branch names only say what changes (e.g. commit-context-search): no ticket
+  numbers, no agent names or prefixes. Branches are visible to anyone who can see the repository.
 - You can read tickets (get_task): they show where the ticket stands and the latest reports. That state is
   written from the reports, so say in yours what the next one must know: what is finished and where,
   what is open, and what you tried that did not work and why. Your own report stays with its ticket,
@@ -830,6 +848,17 @@ def checks_slow(repo: str, title: str, detail: str, timings: list) -> str:
     )
 
 
+def builds_slow(ticket: str, title: str, detail: str, action: str) -> str:
+    """For the manager, with its next turn (landing._builds_slow): members wait more for builds than they work."""
+    return (
+        f"{title} (last 24 h). {detail} {action} "
+        f'You may do this without the user asking: create one ticket "{ticket}" with these numbers and delegate it. '
+        "Faster only: the same things must still be built and checked, no test or check removed, skipped or weakened; shared caches "
+        "go where PlainBoard's cleanup trims them (the tools' caches in the home), not into build folders it deletes after a few idle hours. "
+        "PlainBoard speaks up again only when the waiting grows clearly beyond this."
+    )
+
+
 def repair_instructions(branch: str, evidence: str, round_no: int, max_rounds: int) -> str:
     return (
         f"Your branch {branch} did not pass the checks. It was checked on its own, so the cause is in it (or in the base branch):\n{evidence}\n\n"
@@ -958,6 +987,15 @@ def chat_notice(text: str, files: int = 0) -> str:
         "It is queued as your next turn, so answer it there. Take it into account from now on. Finish the step you "
         "are in the middle of, then end your turn at the next safe point. An open assignment stays open: you go on with it "
         "in the turn after your answer."
+    )
+
+
+def chat_notice_now(text: str) -> str:
+    """A chat message for a running turn that answers it right there (#219): it gets no turn of its own."""
+    return (
+        f"[PlainBoard] The user just wrote to you: {truncate(text.strip(), 2000)}\n"
+        "Answer it in this turn: what you write appears in the chat below the message. It does not come again as a turn "
+        "of its own. Then go on with what you were doing."
     )
 
 

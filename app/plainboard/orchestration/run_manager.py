@@ -94,6 +94,7 @@ from ..services import supervisor as supervisor_service
 from ..services.errors import NotFound, ServiceError, WaitEnded
 from ..services.util import truncate
 from ..tools import registry
+from . import actions as action_flow
 from . import inbox, prompts, tool_code
 from .context import ContextManager, workspace_path
 from .runner_client import RunnerClient, RunnerError, RunnerStreamBroken, RunnerUnavailable
@@ -272,6 +273,8 @@ class RunManager:
         # Running turn -> questions and chat messages (runs) it was told to end its turn for (#150): an assignment
         # turn that ends while one of them still waits stays open, and goes on after it (_settle).
         self._interrupts: dict[int, set[int]] = {}
+        # Running turn -> waiting chat run -> its messages (part ids) the turn got as a notice with a key (#219)
+        self._chat_got: dict[int, dict[int, set[int]]] = {}
         self._resumed: set[int] = set()  # assignments whose next turn goes on after such an interruption
         # agent -> what changes its waiting chat run (a message joining, one withdrawn): read and write back
         # the parts one after the other, so no message overwrites another. The app runs as one process.
@@ -756,7 +759,12 @@ class RunManager:
             await s.commit()
             bus.publish(agent.project_id, "run.upserted", RunOut.model_validate(run))
         if busy_run and (text.strip() or attachment_ids):
-            if await self.runners.of(agent.project_id).notify_run(busy_run, prompts.chat_notice(text, len(attachment_ids or []))):
+            if not attachment_ids and self.runners.notice_keys(self.runners.runner_id(agent.project_id)):
+                # The turn answers it right there; once the runner says the agent got it, its own turn is not
+                # needed any more (_chat_read, #219). Not got before the turn ends: its own turn answers it.
+                part_id = max(p["id"] for p in chat_parts(run))
+                await self.runners.of(agent.project_id).notify_run(busy_run, prompts.chat_notice_now(text), key=f"chat:{run.id}:{part_id}")
+            elif await self.runners.of(agent.project_id).notify_run(busy_run, prompts.chat_notice(text, len(attachment_ids or []))):
                 self._unread.setdefault(busy_run, set()).add(run.id)  # it reads it after the step it is in
                 self._interrupts.setdefault(busy_run, set()).add(run.id)
             if ended := self._end_waits(busy_run, "the user wrote to you"):  # no wait is worth more than the user
@@ -999,7 +1007,16 @@ class RunManager:
                 reserved.difference_update(ids)
 
     async def _notices_read(self, s: AsyncSession, run_id: int, agent_id: int, keys: list[str]) -> None:
-        """The runner says the turn got these notices: they are read, and kept for recovery."""
+        """The runner says the turn got these notices: chat messages are answered in it (#219), inbox items are
+        read and kept for recovery."""
+        chats: dict[int, set[int]] = {}
+        for key in keys:
+            kind, _, rest = key.partition(":")
+            chat_run, _, part_id = rest.partition(":")
+            if kind == "chat" and chat_run.isdigit() and part_id.isdigit():
+                chats.setdefault(int(chat_run), set()).add(int(part_id))
+        if chats:
+            await self._chat_read(s, agent_id, chats)
         ids = {int(i) for key in keys if key.startswith("inbox:") for i in key.removeprefix("inbox:").split(",") if i.isdigit()}
         if not ids:
             return
@@ -1019,6 +1036,41 @@ class RunManager:
             self._job_news.discard(agent_id)
             self._comment_news.pop(agent_id, None)
         return [item.text for item in items]
+
+    async def _chat_read(self, s: AsyncSession, agent_id: int, got: dict[int, set[int]]) -> None:
+        """The running turn got these waiting chat messages (run -> part ids) and answers them there (#219):
+        their own turn is not needed. The message goes into the chat now, above that answer. A run with a
+        message the turn did not get (one that joined later, files) keeps its turn, and nothing is lost."""
+        busy_run = await s.scalar(select(Run.id).where(Run.agent_id == agent_id, Run.status == RunStatus.RUNNING).limit(1))
+        if busy_run is None:
+            return
+        async with self._chat_locks.setdefault(agent_id, asyncio.Lock()):
+            await s.commit()  # a message may have joined or been withdrawn meanwhile
+            for run_id, part_ids in got.items():
+                seen = self._chat_got.setdefault(busy_run, {}).setdefault(run_id, set())
+                seen.update(part_ids)
+                run = await s.get(Run, run_id, populate_existing=True)
+                if run is None or run.agent_id != agent_id or run.trigger != RunTrigger.CHAT or run.status != RunStatus.QUEUED:
+                    continue
+                now = utcnow()
+                run.read_at = run.read_at or now
+                parts = chat_parts(run)
+                if run.attachment_ids or {p["id"] for p in parts} - seen:
+                    await s.commit()
+                    bus.publish(run.project_id, "run.upserted", RunOut.model_validate(run))
+                    continue
+                conv = await agent_service.conversation_for(s, agent_id)
+                meta: dict = {"trigger": run.trigger, "read_in_run": busy_run}
+                if run.author_name:
+                    meta["author"] = run.author_name
+                meta["parts"] = [{k: p[k] for k in ("author", "text", "attachment_ids", "at", "key") if k in p} for p in parts]
+                message = Message(conversation_id=conv.id, role="user", kind="text", content=run.input_text, meta=meta, run_id=run.id, created_at=now)
+                run.status, run.started_at, run.finished_at = RunStatus.SUCCEEDED, now, now
+                s.add(message)
+                await s.commit()
+                self._chat_got[busy_run].pop(run_id, None)
+                bus.publish(run.project_id, "message.created", MessageOut.model_validate(message))
+                bus.publish(run.project_id, "run.upserted", RunOut.model_validate(run))
 
     async def end_job_wait(self, s: AsyncSession, agent: Agent, reason: str) -> bool:
         """Something for the agent is in its inbox while its turn sits in a wait for a job: end that wait, so
@@ -1931,6 +1983,7 @@ class RunManager:
             self._job_waits.pop(run_id, None)
             self._unread.pop(run_id, None)
             self._interrupts.pop(run_id, None)
+            self._chat_got.pop(run_id, None)
             self._told.pop(agent_id, None)  # what it did not get stays in its inbox for the next turn
             self._busy_agents.discard(agent_id)
             self._wake.set()
@@ -2567,15 +2620,27 @@ class RunManager:
 
     # ------------------------------------------------------------------ background jobs
 
-    async def start_job(self, s: AsyncSession, project: Project, agent: Agent, command: str, assignment_id: int | None = None) -> Job:
-        """``assignment_id``: the assignment that needs this job's result and stays open until it ends."""
+    async def start_job(
+        self,
+        s: AsyncSession,
+        project: Project,
+        agent: Agent,
+        command: str,
+        assignment_id: int | None = None,
+        env: dict[str, str] | None = None,
+        folder: str = "",
+        action_run_id: int | None = None,
+    ) -> Job:
+        """``assignment_id``: the assignment that needs this job's result and stays open until it ends.
+        ``env``: more environment variables (an action's options); ``folder``: a folder in the workspace to run in;
+        ``action_run_id``: the action run it is (#213)."""
         values = await settings_service.get_all(s)
         spec = JobSpec(
             id=secrets.token_hex(8),
             command=command,
-            workspace=workspace_path(project, agent),
+            workspace=workspace_path(project, agent) + (f"/{folder}" if folder else ""),
             credentials=await permissions.credentials(s, project, values),
-            env={"PLAINBOARD_AGENT": str(agent.id)},
+            env={**(env or {}), "PLAINBOARD_AGENT": str(agent.id)},
         )
         if not self.runners.ready(project.id):  # at once, not after the connect timeout
             raise ServiceError("Could not start the job: the runner this project runs on is not connected")
@@ -2586,7 +2651,7 @@ class RunManager:
         except RunnerError as exc:
             raise ServiceError(f"Could not start the job: {exc}") from exc
         # Only now, so that the watcher never looks for a job the runner has not accepted yet.
-        return await job_service.add(s, project.id, agent.id, spec.id, command, state.log_path, assignment_id)
+        return await job_service.add(s, project.id, agent.id, spec.id, command, state.log_path, assignment_id, action_run_id)
 
     async def stop_job(self, s: AsyncSession, job: Job, *, settle: bool = True, by: str = "") -> bool:
         """``by``: a person stopped it in the UI. Its agent reads that with its next turn, so it does not
@@ -2655,6 +2720,8 @@ class RunManager:
 
     async def job_ended(self, s: AsyncSession, job: Job, state: JobState | None) -> None:
         """Record the end of a job and tell the agent that started it. ``state`` None = job lost."""
+        if await action_flow.ended(s, self, job, state):
+            return  # an action's run: nobody's turn waits for it (orchestration/actions.py)
         project = await s.get(Project, job.project_id)
         if state is None:
             await job_service.finish(s, job, JobStatus.LOST)

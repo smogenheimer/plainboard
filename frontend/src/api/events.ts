@@ -274,6 +274,17 @@ function handle(qc: QueryClient, pid: number, event: ServerEvent) {
     case "schedule":
       invalidateSoon(qc, qk.schedules(pid));
       break;
+    case "actions":
+      invalidateSoon(qc, qk.actions(pid));
+      break;
+    case "dashboard":
+      invalidateSoon(qc, qk.dashboards(pid));
+      if (data?.id) invalidateSoon(qc, qk.dashboard(pid, data.id));
+      if (data?.id) invalidateSoon(qc, qk.dashVersions(pid, data.id));
+      break;
+    case "dashboard_values":
+      if (data?.dashboard_id) invalidateSoon(qc, qk.dashValues(pid, data.dashboard_id));
+      break;
     case "mcp":
       invalidateSoon(qc, qk.mcp(pid));
       break;

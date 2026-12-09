@@ -16,6 +16,7 @@ Toolset = Literal["full", "board", "read", "none"]
 DEFAULT_ACCOUNT = "default"
 ACCOUNT_KEY_PATTERN = r"^[A-Za-z0-9_-]{1,40}$"
 SCRATCH = ".scratch"  # an agent's folder for work data, in its workspace (made by the runner, counted to its project)
+QUICK_CHECK_FOLDER = ".quick-check"  # in an agent's workspace: worktrees of pushed commits the quick check runs in, kept warm
 
 
 class ModelInfo(BaseModel):
@@ -569,6 +570,10 @@ class GitCommit(BaseModel):
     insertions: int = 0
     deletions: int = 0
     diff: str = ""  # with GitLogSpec.diffs: its changed lines (git show -U0, lock files left out), cut at diff_chars
+    parents: list[str] = Field(default_factory=list)  # git log: its parents' shas
+    # git log: on the branch's own line (first parents from the head): made on it, not brought by a merge
+    # with a branch. None: a runner from before it.
+    mainline: bool | None = None
 
 
 class GitLogResult(BaseModel):

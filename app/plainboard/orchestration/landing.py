@@ -888,9 +888,6 @@ class LandingWatcher:
             return
 
         tickets = {p.id: await self._ticket(s, p) for p in pick}
-        body = "Checked together by PlainBoard, so the checks run once for all of these branches:\n\n" + "\n".join(
-            f"- {p.branch}" + (f" (ticket #{tickets[p.id].number}: {tickets[p.id].title})" if tickets[p.id] else "") for p in pick
-        )
         spec = TrainSpec(
             credentials=r.credentials,
             key=r.key,
@@ -905,8 +902,8 @@ class LandingWatcher:
             # Required approvers (#28) review a pull request: a train checked by its command gets one too, from the start, so
             # the reviewers work while the check runs. It lands by the push of its checked commit; GitHub marks the pull request merged.
             github=r.slug if r.mode == landing_service.GITHUB or (r.slug and r.repo.required_approvers and not r.repo.land_first) else None,
-            title="Land " + truncate(", ".join(p.branch for p in pick), 200),
-            body=body,
+            # No title or body: the runner names the pull request by what its branches change (their head commits'
+            # subjects). They can become the merge or squash commit's message: no branch names, tickets or agents.
             draft=r.mode == landing_service.COMMAND,  # nobody merges it on GitHub before its check and approvals passed
         )
         # The train is stored once it exists, not before. A row written first and committed after would keep
@@ -1518,6 +1515,7 @@ class LandingWatcher:
         so whoever works on it knows where the time goes."""
         if not r.project.fast_checks:
             return
+        await self._builds_slow(s, r, now)
         finding, seconds = await flow_check_service.slow_checks(s, r.repo, now)
         if finding is None or not await flow_check_service.slow_checks_due(s, r.repo, seconds, now):
             return
@@ -1532,6 +1530,26 @@ class LandingWatcher:
         manager = await agent_service.get_manager(s, r.project.id)
         await inbox.push(s, manager.id, prompts.checks_slow(r.repo.name, finding.title, finding.detail, timings))
         await flow_log.record(s, r.project.id, "checks.slow_told", repository=r.repo.name, finding=finding.title, median_seconds=seconds, jobs=[[j.name, j.seconds] for j in timings])
+
+
+    async def _builds_slow(self, s: AsyncSession, r: Repo, now: datetime) -> None:
+        """Members waited more for builds and tests than they worked in the last 24 h, or the quick check is slow: the manager
+        reads it with its next turn, with the numbers and what helps for the tools the project builds with, and may have one
+        ticket made of it unasked (``flow_check.build_time``). Not every day the same: again only when it got clearly worse
+        (``flow_check.builds_due``). Seen in production: 24.5 h of waiting against 8.5 h of work in 12 h, every member
+        compiling the same crates cold."""
+        project = r.project
+        agents = {a.id: a for a in await s.scalars(select(Agent).where(Agent.project_id == project.id))}
+        repos = list(await s.scalars(select(Repository).where(Repository.project_id == project.id)))
+        b = await flow_check_service.build_time(s, project.id, repos, agents, now - timedelta(hours=24))
+        if b is None or not await flow_check_service.builds_due(s, project, b, now):
+            return
+        finding = flow_check_service.build_finding(b, project.name)
+        project.builds_told_at, project.builds_told_share = now, int(b.share * 100)
+        await s.commit()
+        manager = await agent_service.get_manager(s, project.id)
+        await inbox.push(s, manager.id, prompts.builds_slow(flow_check_service.BUILD_TICKET + project.name, finding.title, finding.detail, finding.action))
+        await flow_log.record(s, project.id, "builds.slow_told", finding=finding.title, waiting=b.waiting, work=b.work, tools=b.tools)
 
 
 def can_repair(agent: Agent) -> bool:

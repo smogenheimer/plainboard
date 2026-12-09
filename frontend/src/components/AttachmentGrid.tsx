@@ -9,6 +9,7 @@ import { AttachmentLink } from "./AttachmentLink";
 import { CompareVersions } from "./CompareVersions";
 import { Badge, Button, IconButton } from "./ui";
 import { VideoThumb } from "./VideoThumb";
+import { dragsFiles, droppedFiles } from "../lib/drag";
 
 const FIRST = 12; // more files are shown on request: a ticket with dozens of screenshots stays quick to open
 
@@ -26,7 +27,7 @@ export const AttachmentGrid = memo(function AttachmentGrid({
 }: {
   attachments: Attachment[];
   reviewIds?: Set<number>;
-  onUpload: (files: FileList) => void;
+  onUpload: (files: FileList | File[]) => void;
   onView: (id: number) => void;
   onRemove: (attachment: Attachment) => void;
   canWrite: boolean;
@@ -51,9 +52,10 @@ export const AttachmentGrid = memo(function AttachmentGrid({
   };
 
   const onDrop = (e: DragEvent) => {
-    e.preventDefault();
     setOver(false);
-    onUpload(e.dataTransfer.files);
+    if (!dragsFiles(e)) return;
+    e.preventDefault();
+    onUpload(droppedFiles(e));
   };
 
   const tile = (a: Attachment) => {
@@ -131,6 +133,7 @@ export const AttachmentGrid = memo(function AttachmentGrid({
         onDragOver={
           canWrite
             ? (e) => {
+                if (!dragsFiles(e)) return;
                 e.preventDefault();
                 setOver(true);
               }
