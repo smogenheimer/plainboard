@@ -97,7 +97,8 @@ RULES: tuple[Rule, ...] = (
     Rule("/api/health", Need.PUBLIC),
     Rule("/api/internal", Need.PUBLIC),
     Rule("/api/public", Need.PUBLIC),
-    Rule("/api/v1/docs", Need.PUBLIC),  # a doc site's API (#131): its own keys, checked by services/docs_api.reader
+    Rule("/api/v1/docs", Need.PUBLIC),
+    Rule("/api/v1/signals", Need.PUBLIC),  # signals from scripts (#227): write only, with a signal key, checked by services/signals.sender  # a doc site's API (#131): its own keys, checked by services/docs_api.reader
     Rule("/api/runners/connect", Need.PUBLIC),  # an external runner's socket: its own token
     # --- the installation
     Rule("/api/auth/me", Need.USER),
@@ -161,9 +162,12 @@ RULES: tuple[Rule, ...] = (
     _project("/blocked-accounts", read=Need.OWNER),  # its owner switches one a member gave it off
     _project("/attachment-retention", read=Need.OWNER),  # what a retention setting would delete (services/retention.py)
     _project("/runner"),
+    _project("/rename"),  # its name and folder (services/renames.py): its owner
     _project("/limit-check", write=Need.MEMBER),  # read the limits now (a paused project goes on): who works in it may ask
     _project("/owner", read=Need.OWNER),  # who owns it: an admin, or its owner (services/ownership.py)  # which runner its agents use: its owner chooses
     _project("/public-api-keys", read=Need.OWNER),
+    _project("/signals", write=Need.MEMBER),  # the inbox (#227): everyone reads it, members make tickets of signals or close them
+    _project("/signal-keys", read=Need.MEMBER, write=Need.OWNER),  # keys that send signals: members see them, owners make and revoke them
     _project("/github", read=Need.OWNER),  # what its own token sees on GitHub (an admin: else the installation's)
     _of("/api/agents/{agent_id}", "agent_id", Agent),
     _of("/api/agent-notes/{note_id}", "note_id", AgentNote),

@@ -163,6 +163,26 @@ class RepositoryCreate(BaseModel):
     ssh_private_key: str | None = None  # write-only; empty with auth "ssh": a key pair is created
 
 
+class RenameChange(BaseModel):
+    what: Literal["name", "folder", "repository", "url"]
+    old: str
+    new: str
+
+
+class RenameOut(BaseModel):
+    """What a rename changed (services/renames.py): the folders moved on the runner, and where the old path
+    or address is still named."""
+
+    changes: list[RenameChange] = []
+    moved: int = 0
+    mentions: list[str] = []
+
+
+class ProjectRename(BaseModel):
+    name: str | None = Field(default=None, max_length=200)
+    folder: str | None = Field(default=None, max_length=60)  # its short name and folder below the workspaces root
+
+
 class RepositoryUpdate(BaseModel):
     url: str | None = Field(default=None, min_length=1, max_length=500)
     name: str | None = Field(default=None, max_length=100)
@@ -533,6 +553,7 @@ class RepositoryOut(ORM):
     has_token: bool = False
     ssh_public_key: str = ""  # to add at the git host, e.g. as a deploy key
     red_base: str | None = None  # the base branch, while its checks fail
+    renamed: RenameOut | None = None  # the answer to a change that renamed it (services/renames.py)
     created_at: UTCDateTime
 
 
@@ -574,6 +595,7 @@ class ProjectUpdate(BaseModel):
     review_days: int | None = Field(default=None, ge=0, le=365)
     attachment_retention_days: int | None = Field(default=None, ge=0, le=3650)  # files of done tickets; 0: never deleted; null: the PlainBoard default
     attachment_retention_min_mb: int | None = Field(default=None, ge=0, le=100000)  # only files from this size; 0: all; null: the default
+    signal_retention_days: int | None = Field(default=None, ge=0, le=3650)  # signals nobody handled; 0: never deleted
     ask_provider: str | None = Field(default=None, max_length=50)  # questions: "" the default again
     ask_model: str | None = Field(default=None, max_length=100)
     ask_effort: str | None = Field(default=None, max_length=20)
@@ -618,6 +640,7 @@ class ProjectOut(ORM):
     review_days: int = 3
     attachment_retention_days: int | None = None  # None: follows the PlainBoard default (settings)
     attachment_retention_min_mb: int | None = None
+    signal_retention_days: int = 30
     ask_provider: str = ""
     ask_model: str = ""
     ask_effort: str = ""
@@ -1117,6 +1140,61 @@ class AttachmentOut(ORM):
     replaces_id: int | None = None
     version: int = 1
     replaced_by: int | None = None
+
+
+class SignalOut(ORM):
+    id: int
+    source: str
+    category: str
+    title: str
+    severity: str
+    dedupe_key: str | None
+    count: int
+    status: str
+    created_at: UTCDateTime
+    last_at: UTCDateTime
+    files: int = 0
+
+
+class SignalPage(BaseModel):
+    items: list[SignalOut]
+    total: int
+    counts: dict[str, int]  # the whole inbox per severity
+    categories: list[str]
+    sources: list[str]
+
+
+class SignalDetail(SignalOut):
+    body: str
+    attachments: list[AttachmentOut]
+
+
+class SignalTicketIn(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=500)
+    title: str = Field(default="", max_length=300)
+    ticket_number: int | None = None  # add them to this ticket instead
+
+
+class SignalIdsIn(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=500)
+
+
+class SignalKeyIn(BaseModel):
+    label: str = Field(default="", max_length=200)
+    expires_at: datetime | None = None
+
+
+class SignalKeyOut(ORM):
+    """In the shape of ``ApiKey`` (the UI's key list): ``label`` is the key's name."""
+
+    id: int
+    label: str
+    hint: str
+    created_by: str = ""
+    created_at: UTCDateTime
+    expires_at: UTCDateTime | None = None
+    last_used_at: UTCDateTime | None = None
+    key: str | None = None
 
 
 class RetentionCount(BaseModel):

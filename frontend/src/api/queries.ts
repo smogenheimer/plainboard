@@ -73,6 +73,7 @@ export const qk = {
   flow: (pid: number) => ["flow", pid] as const,
   assignments: (pid: number) => ["assignments", pid] as const,
   notes: (pid: number) => ["notes", pid] as const,
+  signals: (pid: number) => ["signals", pid] as const,
   schedules: (pid: number) => ["schedules", pid] as const,
   actions: (pid: number) => ["actions", pid] as const,
   dashboards: (pid: number) => ["dashboards", pid] as const,

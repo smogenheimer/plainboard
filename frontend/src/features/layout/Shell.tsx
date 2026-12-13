@@ -9,6 +9,7 @@ import {
   Flag,
   FolderKanban,
   GitMerge,
+  Inbox,
   LayoutDashboard,
   Lightbulb,
   MessageSquare,
@@ -70,6 +71,7 @@ import { seedChat } from "../../lib/drafts";
 // Rarely used views and dialogs load on first use (own chunks), keeping the first load small.
 const BrowserView = lazy(() => import("../browser/BrowserView").then((m) => ({ default: m.BrowserView })));
 const NotesView = lazy(() => import("../notes/NotesView").then((m) => ({ default: m.NotesView })));
+const SignalsView = lazy(() => import("../signals/SignalsView").then((m) => ({ default: m.SignalsView })));
 const ProjectWizard = lazy(() => import("../onboarding/ProjectWizard").then((m) => ({ default: m.ProjectWizard })));
 const ProjectSettings = lazy(() => import("../projects/ProjectSettings").then((m) => ({ default: m.ProjectSettings })));
 const ActionsView = lazy(() => import("../actions/ActionsView").then((m) => ({ default: m.ActionsView })));
@@ -90,6 +92,7 @@ export type View =
   | "chat"
   | "team"
   | "notes"
+  | "signals"
   | "docs"
   | "schedules"
   | "actions"
@@ -108,6 +111,7 @@ const VIEWS: { id: View; icon: (cls: string) => ReactNode }[] = [
   { id: "dashboards", icon: (c) => <LayoutDashboard className={c} /> },
   { id: "team", icon: (c) => <Users className={c} /> },
   { id: "notes", icon: (c) => <NotebookPen className={c} /> },
+  { id: "signals", icon: (c) => <Inbox className={c} /> },
   { id: "docs", icon: (c) => <BookOpen className={c} /> },
   { id: "schedules", icon: (c) => <CalendarClock className={c} /> },
   { id: "actions", icon: (c) => <Zap className={c} /> },
@@ -121,7 +125,7 @@ const MAIN: View[] = ["board", "epics", "chat", "ideas", "flow", "dashboards", "
 /** On phones the tabs have room for four views and the search: the team moves to the "…" menu. */
 const PHONE_MAIN: View[] = ["board", "chat", "ideas", "flow"];
 /** The rest: in the "…" menu at the project name and in the palette (Ctrl+K). */
-const RARE: View[] = ["notes", "docs", "schedules", "actions", "browser", "stats", "project"];
+const RARE: View[] = ["notes", "signals", "docs", "schedules", "actions", "browser", "stats", "project"];
 
 /** A link from outside (Telegram, #25): ?project=<id>&task=<id> opens that project and that ticket once. */
 const linked = (() => {
@@ -498,7 +502,10 @@ function ProjectWorkspace({
     marked: marked(id),
   });
   const reachable = views.map((v) => v.id);
-  const rare = [...(isDesktop ? [] : MAIN.filter((id) => !PHONE_MAIN.includes(id))), ...RARE].filter((id) => reachable.includes(id));
+  // The inbox has its icon at the foot of the desktop sidebar, next to the settings; on phones it stays in the "…".
+  const rare = [...(isDesktop ? [] : MAIN.filter((id) => !PHONE_MAIN.includes(id))), ...RARE].filter(
+    (id) => reachable.includes(id) && !(isDesktop && id === "signals"),
+  );
   // The browser joins the main navigation while a preview runs, the open rare view while it is open.
   const mainIds = [...MAIN, ...rare.filter((id) => (id === "browser" && marked(id)) || id === view)];
   useEffect(() => {
@@ -679,6 +686,14 @@ function ProjectWorkspace({
               )}
             >
               <LookButton />
+              <IconButton
+                label={t("nav.signals")}
+                aria-current={view === "signals" ? "page" : undefined}
+                className={clsx(view === "signals" && "bg-sunk text-fg")}
+                onClick={() => setView("signals")}
+              >
+                <Inbox className="size-4" />
+              </IconButton>
               <IconButton label={t("nav.settings")} onClick={onSettings}>
                 <Settings className="size-4" />
               </IconButton>
@@ -739,6 +754,7 @@ function ProjectWorkspace({
                 {view === "epics" && <EpicsView />}
                 {view === "ideas" && <IdeasView focus={ideaRequest} />}
                 {view === "notes" && <NotesView key={noteRequest.n} initial={noteRequest.id} />}
+                {view === "signals" && <SignalsView />}
                 {view === "docs" && <DocsView focus={docRequest} />}
                 {view === "schedules" && <SchedulesView />}
                 {view === "actions" && <ActionsView />}

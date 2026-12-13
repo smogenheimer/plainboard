@@ -246,6 +246,8 @@ class Project(Timestamps, Base):
     # Files of done tickets (services/retention.py); None: the PlainBoard default (settings), 0: never.
     attachment_retention_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     attachment_retention_min_mb: Mapped[int | None] = mapped_column(Integer, nullable=True)  # only files from this size; 0: all; None with the days: the default
+    # Signals nobody handled are deleted this many days after they came last, with their files (services/signals.py); 0: never.
+    signal_retention_days: Mapped[int] = mapped_column(Integer, default=30, server_default="30")
     # What answers people's questions (orchestration/questions.py). Empty: the default (questions.DEFAULT_*).
     ask_provider: Mapped[str] = mapped_column(String(50), default="", server_default="")
     ask_model: Mapped[str] = mapped_column(String(100), default="", server_default="")
@@ -274,6 +276,76 @@ class PublicApiKey(Base):
     hint: Mapped[str] = mapped_column(String(8), default="")  # last characters, to recognise the key
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class SignalSeverity(StrEnum):
+    INFO = "info"
+    WARN = "warn"
+    ERROR = "error"
+
+
+class SignalStatus(StrEnum):
+    NEW = "new"
+    READ = "read"  # the manager has read it (get_signal); made a ticket or dismissed, a signal is deleted
+
+
+class SignalKey(Timestamps, Base):
+    """A key that only sends signals to one project's inbox (services/signals.py, ``POST /api/v1/signals``): for a
+    script on a server, in a CI or a cron job. Made by the manager or the project's owners, shown once, only the
+    sha256 stored, revoked by deleting it."""
+
+    __tablename__ = "signal_keys"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(200), default="")  # the source its signals come from
+    key_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    hint: Mapped[str] = mapped_column(String(8), default="")  # last characters, to recognise the key
+    created_by: Mapped[str] = mapped_column(String(100), default="")
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # today's (UTC) signals, against the daily limit: written with every signal
+    usage_day: Mapped[str] = mapped_column(String(10), default="", server_default="")
+    signals_today: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+
+
+class Signal(Timestamps, Base):
+    """A signal in a project's inbox (services/signals.py): a script or service reports an error, a result or a
+    deviation. The manager makes a ticket of it (text and files go to the ticket) or dismisses it; either way the
+    signal is deleted. The same ``dedupe_key`` while it is in the inbox counts up instead of adding one."""
+
+    __tablename__ = "signals"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    key_id: Mapped[int | None] = mapped_column(ForeignKey("signal_keys.id", ondelete="SET NULL"), index=True)
+    source: Mapped[str] = mapped_column(String(200), default="")  # the key's name, or what the sender names
+    category: Mapped[str] = mapped_column(String(80), default="", server_default="")  # set by the sender, the manager or a rule
+    title: Mapped[str] = mapped_column(String(300))
+    body: Mapped[str] = mapped_column(Text, default="")  # Markdown
+    severity: Mapped[str] = mapped_column(String(10), default=SignalSeverity.INFO)
+    dedupe_key: Mapped[str | None] = mapped_column(String(200))
+    count: Mapped[int] = mapped_column(Integer, default=1)  # how often it came (repeats with the same dedupe_key)
+    last_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)  # when it came last
+    status: Mapped[str] = mapped_column(String(20), default=SignalStatus.NEW)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime)  # its manager was told (orchestration/signals.py)
+
+
+class SignalRule(Base):
+    """What happens with a project's incoming signals without a model (services/signals.py): the ones that match
+    (every field given must match) are dropped, get a category, or stay quiet (no note to the manager)."""
+
+    __tablename__ = "signal_rules"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    source: Mapped[str] = mapped_column(String(200), default="")  # "": any
+    category: Mapped[str] = mapped_column(String(80), default="")
+    severity: Mapped[str] = mapped_column(String(10), default="")
+    title_contains: Mapped[str] = mapped_column(String(200), default="")
+    action: Mapped[str] = mapped_column(String(20))  # dismiss | category | quiet
+    value: Mapped[str] = mapped_column(String(80), default="")  # the category to set
+    created_by: Mapped[str] = mapped_column(String(100), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    hits: Mapped[int] = mapped_column(Integer, default=0)
+    last_hit_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class AccessKey(Base):
@@ -761,6 +833,8 @@ class Attachment(Base):
     idea_id: Mapped[int | None] = mapped_column(ForeignKey("ideas.id", ondelete="CASCADE"), index=True)
     # A file of a doc site (#118): never deleted by the retention or the cleanup, only with its site or by hand.
     doc_site_id: Mapped[int | None] = mapped_column(ForeignKey("doc_sites.id", ondelete="CASCADE"), index=True)
+    # A file sent with a signal (services/signals.py): goes with the signal; made a ticket, it moves to the ticket.
+    signal_id: Mapped[int | None] = mapped_column(ForeignKey("signals.id", ondelete="CASCADE"), index=True)
     filename: Mapped[str] = mapped_column(String(300))
     content_type: Mapped[str] = mapped_column(String(150))
     size: Mapped[int] = mapped_column(Integer)

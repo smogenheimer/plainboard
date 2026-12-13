@@ -227,6 +227,9 @@ function handle(qc: QueryClient, pid: number, event: ServerEvent) {
     case "epics":
       invalidateSoon(qc, qk.epics(pid));
       break;
+    case "signals":
+      invalidateSoon(qc, qk.signals(pid));
+      break;
     case "todo":
       invalidateSoon(qc, ["todos"]);
       invalidateSoon(qc, qk.agents(pid));

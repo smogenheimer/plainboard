@@ -88,7 +88,11 @@ TABLES: tuple[Table, ...] = (
     Table("task_transitions"),
     # Doc sites (#118): slug and domain are the installation's, so a copy gets free ones (and verifies its domain again).
     Table("doc_sites", sealed=("cloudflare_token_enc", "deepl_key_enc", "google_key_enc", "assistant_check_key_enc"), reset={"domain_verified_at": None}),
-    Table("attachments", refs={"task_id": "tasks", "uploaded_by_agent_id": "agents", "doc_site_id": "doc_sites"}, late={"idea_id": "ideas", "replaces_id": "attachments"}),
+    # Signals (#227): the inbox moves with its keys and rules (a key's secret is only its hash: it works on the other side too).
+    Table("signal_keys"),
+    Table("signal_rules"),
+    Table("signals", refs={"key_id": "signal_keys"}),
+    Table("attachments", refs={"task_id": "tasks", "uploaded_by_agent_id": "agents", "doc_site_id": "doc_sites", "signal_id": "signals"}, late={"idea_id": "ideas", "replaces_id": "attachments"}),
     Table("comments", ("task_id", "tasks"), {"task_id": "tasks", "author_agent_id": "agents"}, reset={"author_user_id": None}),  # users stay behind
     Table("decisions", refs={"task_id": "tasks", "requested_by_agent_id": "agents"}, lists={"attachment_ids": "attachments"}, reset={"train_id": None}),
     Table("assignments", refs={"task_id": "tasks", "agent_id": "agents", **AGENT}, reset={"run_id": None, "landing_id": None, "train_id": None}),

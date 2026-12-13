@@ -607,6 +607,12 @@ class FakeRunner:
             await asyncio.sleep(0.01)
         return CheckResult(ok=not getattr(self, "remove_fails", False), detail="2 folders removed" if not getattr(self, "remove_fails", False) else "Permission denied")
 
+    async def move_files(self, spec):
+        self.moves = getattr(self, "moves", []) + [spec]
+        if getattr(self, "move_fails", None):
+            return CheckResult(ok=False, detail=self.move_fails)
+        return CheckResult(ok=True, detail=f"{len(spec.moves)} folders moved")
+
     async def check_github(self, credentials, repos=None):
         return CheckResult(ok=bool(credentials.github_token), detail="fake")
 
@@ -892,6 +898,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("PLAINBOARD_LIMIT_PAUSE_INTERVAL_SECONDS", "3600")  # tests look with app.state.limit_pause.tick
     monkeypatch.setenv("PLAINBOARD_TELEGRAM_INTERVAL_SECONDS", "3600")  # tests look with app.state.telegram.tick
     monkeypatch.setenv("PLAINBOARD_DASHBOARD_INTERVAL_SECONDS", "3600")  # tests look with app.state.dashboards.tick
+    monkeypatch.setenv("PLAINBOARD_SIGNAL_INTERVAL_SECONDS", "3600")  # tests look with app.state.signals.tick
     for var in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN", "PLAINBOARD_PASSWORD"):
         monkeypatch.delenv(var, raising=False)
     from plainboard import config, main

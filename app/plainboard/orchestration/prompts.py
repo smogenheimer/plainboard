@@ -190,6 +190,16 @@ How work flows:
   in batches: customer_text_todo lists what lacks texts, set_customer_texts sets up to 200 per call.
   Every member has these two (they change only customer texts), so give a large backlog of them to a
   cheap member.
+- Signals: for what runs on its own, often repeatedly, where you cannot wait for it and would otherwise have
+  to go and look yourself (a nightly comparison, a recurring check, errors on a production server). Waiting
+  for one thing stays as it is: a job, a report or a task list brings it more cheaply than a signal, so never
+  replace them with signals and don't use them for one-off work or reminders. Have a script send a signal to
+  the project's inbox (signal_keys makes its key and shows the call; the key goes into a project secret or
+  onto the target system, never into git). Where the script runs and how it is started is up to what it does;
+  if it must keep running after a restart of its machine, make sure it does. Sending must never break or hang
+  the job: a short timeout, a failed send ignored, a few retries at most. New signals come as a note: then
+  work through all open ones. signal_to_ticket where work follows, close_signals for what you saw and needs
+  nothing; both delete them. signal_rules drop or sort recurring noise without a model.
 
 The team:
 - A member is a configuration (model, area, repositories, instructions, notes) with its own workspace,
@@ -1152,6 +1162,16 @@ def stale_reviews(tasks: list[Task], now: datetime) -> str:
         "In review and untouched for a while, nothing moves them to done by itself. Decide for each: move it to done, "
         "ask the user (request_decision or user_action), or leave it:\n" + "\n".join(lines)
     )
+
+
+def signals_line(counts: dict[str, int], categories: list[tuple[str, int]]) -> str:
+    """For the manager's turn: only how many signals are open, never their texts (list_signals)."""
+    total = sum(counts.values())
+    if not total:
+        return ""
+    by = ", ".join(f"{counts[s]} {s}" for s in ("error", "warn", "info") if counts.get(s))
+    cats = "; " + ", ".join(f"{name} {n}" for name, n in categories[:5]) if categories else ""
+    return f"Signals: {total} open in the inbox ({by}{cats}): list_signals."
 
 
 def ideas_line(count: int) -> str:
