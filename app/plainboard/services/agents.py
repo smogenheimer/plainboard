@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC
 
 from plainboard_protocol import ProviderInfo
@@ -262,6 +263,10 @@ async def files_shown(session: AsyncSession, assignment_id: int) -> list[tuple[i
     return list(shown.items())
 
 
+# Why an agent's queued turn has not started, as far as the app knows it (RunManager.waits_for).
+waits_for: Callable[[Agent], str | None] = lambda agent: None
+
+
 async def to_out(session: AsyncSession, agents: list[Agent]) -> list[AgentOut]:
     if not agents:
         return []
@@ -297,6 +302,8 @@ async def to_out(session: AsyncSession, agents: list[Agent]) -> list[AgentOut]:
     todos = await todo_service.open_counts(session, ids)
     own_notes = await own_note_service.counts(session, ids)
     convs = {c.agent_id: c for c in (await session.scalars(select(Conversation).where(Conversation.agent_id.in_(ids)))).all()}
+    waiting = {a.project_id for a in agents if status.get(a.id) == "queued"}
+    resting = set(await session.scalars(select(Project.id).where(Project.id.in_(waiting), Project.paused_at.is_not(None)))) if waiting else set()
     out = []
     for agent in agents:
         conv = convs.get(agent.id)
@@ -308,6 +315,8 @@ async def to_out(session: AsyncSession, agents: list[Agent]) -> list[AgentOut]:
         item.running_jobs = len(jobs.get(agent.id, []))
         item.status = status.get(agent.id, "background" if item.running_jobs else "idle")  # type: ignore[assignment]
         item.limit_wait = waits.get(agent.id) if item.status != "running" else None
+        if item.status == "queued":
+            item.waits_for = waits_for(agent) or ("paused" if agent.project_id in resting else None)  # type: ignore[assignment]
         item.open_todos = todos.get(agent.id, 0)
         item.own_notes = own_notes.get(agent.id, 0)
         if conv:

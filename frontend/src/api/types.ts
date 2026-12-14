@@ -231,6 +231,7 @@ export interface Agent {
   reviews?: string[];
   reviews_risky?: string[];
   status: "idle" | "queued" | "running" | "background";
+  waits_for?: "summary" | "paused" | "runner" | "update" | null; // queued: why its turn has not started yet
   running_jobs: number;
   job_commands: string[];
   /** Its open assignment waits for a usage limit or an overload backoff (#5); null once it goes on. */

@@ -37,9 +37,11 @@ import { useProjectEvents } from "../../api/events";
 import {
   useAccounts,
   useAgents,
+  useDashboards,
   useMe,
   useMeta,
   useProjects,
+  useSignalCounts,
 } from "../../api/queries";
 import type { Agent, Project } from "../../api/types";
 import { Button, EmptyState, IconButton, Spinner } from "../../components/ui";
@@ -434,6 +436,9 @@ function ProjectWorkspace({
     [agents.data],
   );
   const previews = useActivePreviews(project.id, agents.data ?? NO_AGENTS);
+  // Signals waiting in the inbox: a small number at its menu entry, nothing while it is empty.
+  const signalCounts = useSignalCounts(project.id);
+  const signalCount = Object.values(signalCounts.data ?? {}).reduce((sum, n) => sum + (n ?? 0), 0);
   const api: ShellApi = useMemo(
     () => ({
       project,
@@ -500,14 +505,18 @@ function ProjectWorkspace({
     label: t(`nav.${id}`),
     icon: VIEWS.find((v) => v.id === id)!.icon,
     marked: marked(id),
+    count: id === "signals" ? signalCount : undefined,
   });
   const reachable = views.map((v) => v.id);
+  // Dashboards join the main navigation once the project has one; until then they wait in the "…" menu.
+  const dashboards = useDashboards(project.id);
+  const main = MAIN.filter((id) => id !== "dashboards" || (dashboards.data?.length ?? 0) > 0);
   // The inbox has its icon at the foot of the desktop sidebar, next to the settings; on phones it stays in the "…".
-  const rare = [...(isDesktop ? [] : MAIN.filter((id) => !PHONE_MAIN.includes(id))), ...RARE].filter(
+  const rare = [...MAIN.filter((id) => !(isDesktop ? main : PHONE_MAIN).includes(id)), ...RARE].filter(
     (id) => reachable.includes(id) && !(isDesktop && id === "signals"),
   );
   // The browser joins the main navigation while a preview runs, the open rare view while it is open.
-  const mainIds = [...MAIN, ...rare.filter((id) => (id === "browser" && marked(id)) || id === view)];
+  const mainIds = [...main, ...rare.filter((id) => (id === "browser" && marked(id)) || id === view)];
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") {
@@ -687,12 +696,17 @@ function ProjectWorkspace({
             >
               <LookButton />
               <IconButton
-                label={t("nav.signals")}
+                label={signalCount ? `${t("nav.signals")} (${signalCount})` : t("nav.signals")}
                 aria-current={view === "signals" ? "page" : undefined}
-                className={clsx(view === "signals" && "bg-sunk text-fg")}
+                className={clsx("relative", view === "signals" && "bg-sunk text-fg")}
                 onClick={() => setView("signals")}
               >
                 <Inbox className="size-4" />
+                {signalCount > 0 && (
+                  <span className="pointer-events-none absolute -top-0.5 -right-0.5 min-w-3.5 rounded-full bg-fg-2 px-1 text-center text-[10px] leading-3.5 font-semibold text-bg tabular-nums">
+                    {signalCount > 99 ? "99+" : signalCount}
+                  </span>
+                )}
               </IconButton>
               <IconButton label={t("nav.settings")} onClick={onSettings}>
                 <Settings className="size-4" />
