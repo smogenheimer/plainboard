@@ -32,8 +32,10 @@ class ListTasksArgs(BaseModel):
     offset: int = Field(default=0, ge=0)
 
 
-class TicketRef(BaseModel):
-    number: int = Field(description="Ticket number (#)")
+class GetTaskArgs(BaseModel):
+    number: int | None = None
+    numbers: list[int] = Field(default_factory=list, max_length=10)
+    include: list[Literal["get_board_summary", "list_assignments", "list_agents", "list_jobs", "list_notes"]] = Field(default_factory=list)
 
 
 PROOF = "The member attaches a before and an after picture"
@@ -65,18 +67,9 @@ class TicketNumbers(BaseModel):
     numbers: list[int] = Field(min_length=1, max_length=200, description="Ticket numbers")
 
 
-class UpdateTasksArgs(TicketNumbers):
-    status: Status | None = None
-    priority: Priority | None = None
-    add_labels: list[str] = Field(default_factory=list)
-    remove_labels: list[str] = Field(default_factory=list)
-    archived: bool | None = Field(default=None, description="true = take off the board, false = restore")
-    epic: str | None = Field(default=None, description=EPIC + "; empty = none")
-
-
-class UpdateTaskArgs(BaseModel):
+class UpdateTaskArgs(BaseModel, extra="forbid"):
     number: int
-    title: str | None = None
+    title: str | None = Field(default=None, min_length=1, max_length=300)
     description: str | None = None
     customer_title: str | None = Field(default=None, max_length=CUSTOMER_TITLE_MAX, description="Public, for end users: says clearly what this is, simple words; empty = hidden")
     customer_description: str | None = Field(default=None, max_length=CUSTOMER_DESCRIPTION_MAX, description="Public, for end users: 1-2 short sentences on what they get")
@@ -89,6 +82,18 @@ class UpdateTaskArgs(BaseModel):
     needs_visual_proof: bool | None = Field(default=None, description=PROOF)
     test_steps: str | None = Field(default=None, max_length=TEST_STEPS_MAX, description=TEST_STEPS)
     preferred_agent: str | None = Field(default=None, description="Member it should go to when it starts (a wish); empty = none")
+    epic: str | None = Field(default=None, description=EPIC + "; empty = none")
+    archived: bool | None = None
+
+
+class UpdateTasksArgs(BaseModel, extra="forbid"):
+    numbers: list[int] = Field(default_factory=list, max_length=200)
+    changes: list[UpdateTaskArgs] = Field(default_factory=list, max_length=50)
+    status: Status | None = None
+    priority: Priority | None = None
+    add_labels: list[str] = Field(default_factory=list)
+    remove_labels: list[str] = Field(default_factory=list)
+    archived: bool | None = Field(default=None, description="true = take off the board, false = restore")
     epic: str | None = Field(default=None, description=EPIC + "; empty = none")
 
 
@@ -220,10 +225,31 @@ async def get_board_summary(ctx: ToolContext, _args) -> str:
     )
 
 
-@tool("get_task", "Full ticket: description, attachments (paths), last 10 comments, latest assignments with their reports.", TicketRef)
-async def get_task(ctx: ToolContext, args: TicketRef) -> str:
-    task = await board_service.get_task_by_number(ctx.session, ctx.project.id, args.number)
-    return await board_service.ticket_text(ctx.session, task, comment_limit=10)
+@tool("get_task", "Full ticket(s) by number or numbers, including files, last 10 comments and recent reports. Bundle other reads with include.", GetTaskArgs)
+async def get_task(ctx: ToolContext, args: GetTaskArgs) -> str:
+    if args.number is not None and args.numbers:
+        raise ToolError("Use number or numbers, not both.")
+    numbers = list(dict.fromkeys(args.numbers)) if args.number is None else [args.number]
+    if not numbers and not args.include:
+        raise ToolError("Give number, numbers or include.")
+    parts = []
+    succeeded = False
+    for name in dict.fromkeys(args.include):
+        result = await ctx.runs.execute_tool(ctx.run, name, {})
+        succeeded |= not result.is_error
+        parts.append(f"{name}: {'Error: ' if result.is_error else ''}{result.text}")
+    if numbers:
+        tasks = await board_service.tasks_by_number(ctx.session, ctx.project.id, numbers)
+        names = await board_service.agent_names(ctx.session, ctx.project.id) if tasks else {}
+        for number in numbers:
+            if number in tasks:
+                parts.append(await board_service.ticket_text(ctx.session, tasks[number], comment_limit=10, names=names))
+            else:
+                parts.append(f"Ticket #{number} not found")
+        succeeded |= bool(tasks)
+    if not succeeded:
+        raise ToolError("\n".join(parts))
+    return "\n\n".join(parts)
 
 
 @tool("get_comments", "Older ticket comments, page by page (newest first by offset).", GetCommentsArgs)
@@ -259,16 +285,24 @@ async def create_tasks(ctx: ToolContext, args: CreateTasksArgs) -> str:
     return f"Created {numbers_text(tasks)}."
 
 
-@tool("update_task", "Update ticket fields or move it to another status.", UpdateTaskArgs, roles=(MANAGER,))
-async def update_task(ctx: ToolContext, args: UpdateTaskArgs) -> str:
-    task = await board_service.get_task_by_number(ctx.session, ctx.project.id, args.number)
-    fields = args.model_dump(exclude_unset=True, exclude={"number", "column", "preferred_agent", "epic"})
+async def _edit_fields(ctx: ToolContext, args: UpdateTaskArgs, task: Task | None = None) -> dict:
+    """TaskUpdate fields of one edit; member, epic and custom column (fork) resolved by name."""
+    fields = args.model_dump(exclude_none=True, exclude={"number", "column", "preferred_agent", "epic"})
     if args.preferred_agent is not None:
         fields["preferred_agent_id"] = await preferred_id(ctx, args.preferred_agent)
     if args.epic is not None:
         fields["epic_id"] = await epic_service.resolve(ctx.session, ctx.project.id, args.epic)
     if args.column is not None:
-        fields["column_id"] = await column_service.resolve(ctx.session, ctx.project.id, args.status or task.status, args.column)
+        if task is None and not args.status:
+            task = await board_service.get_task_by_number(ctx.session, ctx.project.id, args.number)
+        fields["column_id"] = await column_service.resolve(ctx.session, ctx.project.id, args.status or task.status, args.column)  # type: ignore[union-attr]
+    return fields
+
+
+@tool("update_task", "Edit one ticket. For several use update_tasks.", UpdateTaskArgs, roles=(MANAGER,))
+async def update_task(ctx: ToolContext, args: UpdateTaskArgs) -> str:
+    task = await board_service.get_task_by_number(ctx.session, ctx.project.id, args.number)
+    fields = await _edit_fields(ctx, args, task)
     task, _ = await board_service.update_task(ctx.session, task, TaskUpdate(**fields), agent_id=ctx.agent.id)
     unmarked = args.status == "review" and task in await board_service.unmarked_in_review(ctx.session, ctx.project.id)
     action = (await board_service.open_actions(ctx.session, [task.id])).get(task.id, "")
@@ -284,19 +318,37 @@ async def set_test_steps(ctx: ToolContext, args: SetTestStepsArgs) -> str:
     return f"Test steps of #{task.number} saved."
 
 
-@tool("update_tasks", "Apply the same change to many tickets at once: move, set priority, add/remove labels, archive.", UpdateTasksArgs, roles=(MANAGER,))
+@tool("update_tasks", "Use numbers for one shared change, or changes for different edits (one per ticket).", UpdateTasksArgs, roles=(MANAGER,))
 async def update_tasks(ctx: ToolContext, args: UpdateTasksArgs) -> str:
-    fields = args.model_dump(exclude_unset=True, exclude={"numbers", "add_labels", "remove_labels", "epic"})
+    fields = args.model_dump(exclude_none=True, exclude={"numbers", "changes", "add_labels", "remove_labels", "epic"})
     if args.epic is not None:
         fields["epic_id"] = await epic_service.resolve(ctx.session, ctx.project.id, args.epic)
-    if not fields and not args.add_labels and not args.remove_labels:
-        raise ToolError("Nothing to change.")
+    changes: dict[int, TaskUpdate] = {}
+    if args.changes:
+        if args.numbers or fields or args.add_labels or args.remove_labels:
+            raise ToolError("Use changes alone, without numbers or shared fields.")
+        for edit in args.changes:
+            if edit.number in changes:
+                raise ToolError(f"Combine changes for #{edit.number} in one entry.")
+            data = await _edit_fields(ctx, edit)
+            if not data:
+                raise ToolError(f"Nothing to change for #{edit.number}.")
+            changes[edit.number] = TaskUpdate(**data)
+    else:
+        if not args.numbers or not (fields or args.add_labels or args.remove_labels):
+            raise ToolError("Nothing to change.")
+        changes = dict.fromkeys(args.numbers, TaskUpdate(**fields))
     tasks, missing = await board_service.update_tasks(
-        ctx.session, ctx.project.id, args.numbers, TaskUpdate(**fields), add_labels=args.add_labels, remove_labels=args.remove_labels, agent_id=ctx.agent.id
+        ctx.session, ctx.project.id, changes, add_labels=args.add_labels, remove_labels=args.remove_labels, agent_id=ctx.agent.id
     )
     text = f"Updated {numbers_text(tasks)}." if tasks else "Nothing updated."
-    if args.status == "review" and any(t in tasks for t in await board_service.unmarked_in_review(ctx.session, ctx.project.id)):
-        text += REVIEW_HINT.replace("move it", "move them")
+    if args.changes and tasks:
+        text = "\n".join(f"Updated: {ticket_line(t)}" for t in tasks)
+    review = [t for t in tasks if changes[t.number].status == "review"]
+    if review:
+        unmarked = await board_service.unmarked_in_review(ctx.session, ctx.project.id)
+        if needs_action := [t for t in review if t in unmarked]:
+            text += f"\n{numbers_text(needs_action)}:" + REVIEW_HINT
     return text + (f" Not found: {', '.join(f'#{n}' for n in missing)}." if missing else "")
 
 

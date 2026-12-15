@@ -1094,7 +1094,7 @@ def test_a_member_suggests_ideas_from_its_work_marked_with_its_name_and_ticket(c
     # Every member is told when to suggest one, and how to drive a UI with scripts instead of screenshots (#39).
     prompt = next(s.system_prompt for s in reversed(client.app_ref.state.runner.specs) if s.system_prompt.startswith("You are Dev,"))
     assert "suggest_idea puts it into the project's Ideas" in prompt and "the user hands ideas over" in prompt
-    assert "script in your scratch folder (ui-scripts/)" in prompt and "Read text,\n  not pixels" in prompt
+    assert "scratch ui-scripts/" in prompt and "Read text,\nnot pixels" in prompt
 
 
 def test_a_persons_answer_is_worked_in_over_the_plain_budget_but_not_into_the_reserve(client, project):

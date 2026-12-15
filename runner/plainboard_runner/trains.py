@@ -130,7 +130,7 @@ async def assemble(spec: TrainSpec) -> TrainResult:
                 result.moved[branch] = tip  # its review approved another commit
         await git.ok("merge", "--abort")  # a half-finished merge of an earlier attempt
         await git("checkout", "-q", "-f", "-B", spec.branch, f"refs/remotes/origin/{base}")
-        await git("clean", "-q", "-fdx", *[f"--exclude=/{name}" for name in warm_builds(where)])
+        await _clean(where)
         base_sha = await git("rev-parse", "HEAD")
         busy = set(spec.busy_files)
         for branch in members:
@@ -156,8 +156,12 @@ async def assemble(spec: TrainSpec) -> TrainResult:
         if result.head_sha == base_sha:  # nothing new: nothing to check
             result.landed += list(result.merged)
             result.merged = {}
-        elif spec.github:
-            await git("push", "-q", "--force", "origin", f"HEAD:refs/heads/{spec.branch}")
+        elif spec.checked_heads is not None:
+            checked = set(spec.checked_heads).intersection(result.merged.values())
+            trees = (await git("rev-parse", "HEAD^{tree}", *(f"{sha}^{{tree}}" for sha in checked))).splitlines()
+            result.needs_quick_check = trees[0] not in trees[1:]
+        if spec.github and result.merged and not result.needs_quick_check:
+            await git("push", "-q", "--force", "origin", f"{result.head_sha}:refs/heads/{spec.branch}")
         return result
 
 
@@ -178,6 +182,9 @@ async def _summary(git: Git, before: str, after: str) -> BranchSummary:
     out = await git("log", "--no-merges", f"-n{SUMMARY_SUBJECTS}", "--format=%s", f"{before}..{after}")
     summary.subjects = [s.strip() for s in out.splitlines() if s.strip()]
     return summary
+async def _clean(where: Path) -> None:
+    keep = [f"--exclude=/{name}" for name in warm_builds(where)]
+    await run_cmd(["git", "clean", "-q", "-fdx", *keep], cwd=where, env={})
 
 
 async def start_check(spec: TrainCheckSpec) -> JobState:
@@ -186,6 +193,10 @@ async def start_check(spec: TrainCheckSpec) -> JobState:
     where = folder(spec.key)
     if not (where / ".git").exists():
         raise WorkspaceError("The train has not been assembled on this runner")
+    if spec.clean_head:
+        async with _lock(spec.key):
+            await run_cmd(["git", "checkout", "-q", "-f", "--detach", spec.clean_head], cwd=where, env={})
+            await _clean(where)
     return await jobs.start(JobSpec(id=spec.id, command=spec.command, workspace=str(where), credentials=spec.credentials), cwd=where)
 
 

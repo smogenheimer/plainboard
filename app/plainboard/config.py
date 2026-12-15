@@ -49,6 +49,8 @@ class Config(BaseSettings):
     secure_cookies: str = ""  # true | false; empty: Secure when the request came over HTTPS (also X-Forwarded-Proto)
     hsts: bool = True  # Strict-Transport-Security, only on responses over HTTPS
     allowed_origins: str = ""  # further origins (comma separated) whose pages may use the signed-in API and sockets
+    adaptive_compression: bool = True
+    automatic_landing_completion: bool = True
     scheduler_interval_seconds: float = 20.0
     job_watch_interval_seconds: float = 10.0
     telegram_interval_seconds: float = 60.0  # the Telegram status and pushes (orchestration/telegram.py): at most this often

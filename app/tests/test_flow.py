@@ -468,6 +468,33 @@ def hand_over(client, pid: int, fake: FakeRunner, name: str, branch: str) -> Non
     wait_for(lambda: idle(client, pid))
 
 
+@pytest.mark.parametrize("land_first", [False, True])
+def test_a_failed_combined_quick_check_orders_one_repair_before_ci(client, project, land_first, monkeypatch):
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a", "feat-b"], land_first=land_first)
+    repo = client.get(f"/api/projects/{pid}/repositories").json()[0]
+    assert client.patch(f"/api/repositories/{repo['id']}", json={"quick_check_command": "./quick.sh"}).status_code == 200
+    assemble = fake.assemble_train
+
+    async def new_tree(spec):
+        result = await assemble(spec)
+        result.needs_quick_check = spec.checked_heads is not None
+        return result
+
+    monkeypatch.setattr(fake, "assemble_train", new_tree)
+    land_tick(client)
+    finish_check(client, fake, every=True)
+    assert [c.command for c in fake.check_specs] == ["./quick.sh"] and not fake.land_specs
+    (repair,) = assignments(client, pid)
+    assert repair["title"] == "Make 2 branches of api pass together"
+    assert any("combined quick check" in s.prompt and "FAILED test_login" in s.prompt for s in fake.specs)
+    fake.branches["feat-b"] = "fixed"
+    land_tick(client)
+    finish_check(client, fake)
+    assert [c.command for c in fake.check_specs] == ["./quick.sh", "./quick.sh", "./ci.sh"]
+    assert bool(fake.land_specs) == land_first
+
+
 def test_a_failed_train_goes_to_one_member_who_makes_its_branches_pass_together(client, project):
     pid = project["id"]
     fake = team_with_branches(client, pid, ["feat-a", "feat-b", "feat-c", "feat-d"])
@@ -810,6 +837,7 @@ def test_the_quick_check_runs_at_hand_over_and_a_failure_never_reaches_a_train(c
     assert "is with PlainBoard now. The quick check passed." in result
     land_tick(client)
     assert [t.members for t in fake.train_specs] == [["feat-a"]]
+    assert fake.train_specs[0].checked_heads == ["abc1234def"]
     events = [(e["kind"], e["data"].get("why") or e["data"].get("quick_check")) for e in flow_events(client, pid) if e["kind"].startswith("landing.")]
     assert events == [("landing.quick_check_failed", "failed"), ("landing.quick_check_failed", "not_as_pushed"), ("landing.handed_over", "The quick check passed.")]
 
@@ -897,6 +925,45 @@ def test_a_ticket_stays_in_flight_until_its_branch_has_landed(client, project):
     assert "Landed on main in api: feat-a (Dev, ticket #1)" in last_update(fake)
     comments = client.get(f"/api/tasks/{ticket['id']}").json()["comments"]
     assert any("Branch feat-a is on main (one check run" in c["body"] for c in comments)
+
+
+@pytest.mark.parametrize("case", ["whole", "question", "parallel", "decision", "changed", "next", "disabled"])
+def test_only_confirmed_whole_tickets_close_on_landing(client, project, monkeypatch, case):
+    from plainboard.config import get_config
+
+    monkeypatch.setattr(get_config(), "automatic_landing_completion", case != "disabled")
+    pid = project["id"]
+    manager = manager_of(client, pid)["id"]
+    make_member(client, pid)
+    assert client.post(f"/api/projects/{pid}/repositories", json={"url": "https://gitlab.com/acme/api.git", "check_command": "./ci.sh"}).status_code == 201
+    tasks = f"/api/projects/{pid}/tasks"
+    ticket = client.post(tasks, json={"title": "Feature", "status": "todo"}).json()
+    if case == "next":
+        client.post(tasks, json={"title": "Next", "status": "todo"})
+    fake = runner(client)
+    fake.branches["feat"] = "a1"
+    report = "Which version?" if case == "question" else "Finished [complete-on-landing]"
+    instructions = 'TOOL merge_when_green {"repository":"api","branch":"feat"}\nSAY ' + report
+    chat(client, manager, delegate("dev", "Add it", instructions, ticket_number=1, finish_on_landing=True, parallel=case == "parallel"))
+    expected = 2 if case in ("whole", "changed", "decision") else 3
+    wait_for(lambda: idle(client, pid) and len(fake.specs) >= expected)
+    assert len(fake.specs) == expected
+    if case == "decision":
+        chat(client, manager, 'TOOL request_decision {"task_number":1,"question":"Release now?","no_evidence_reason":"A question of timing"}')
+        wait_for(lambda: idle(client, pid))
+    path = f"/api/tasks/{ticket['id']}"
+    if case == "changed":
+        assert client.patch(path, json={"user_action": "Try it"}).status_code == 200
+    land_tick(client)
+    finish_check(client, fake)
+    assert client.get(path).json()["status"] == ("done" if case in ("whole", "next") else "in_progress")
+    if case == "whole":
+        assert len(fake.specs) == 2
+        chat(client, manager, "SAY next")
+        wait_for(lambda: idle(client, pid))
+        assert "Finished" in last_update(fake) and "PlainBoard closed #1" in last_update(fake)
+    else:
+        assert "Landed on main" in last_update(fake)
 
 
 def test_checks_count_only_when_all_have_finished():

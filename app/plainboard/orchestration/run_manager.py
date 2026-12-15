@@ -93,6 +93,7 @@ from ..services import settings as settings_service
 from ..services import supervisor as supervisor_service
 from ..services import signals as signal_service
 from ..services.errors import NotFound, ServiceError, WaitEnded
+from ..services.tool_outputs import ToolOutputs
 from ..services.util import truncate
 from ..tools import registry
 from . import actions as action_flow
@@ -145,6 +146,7 @@ class RunContext:
     assignment_id: int | None = None  # the piece of work this turn belongs to
     task_id: int | None = None
     tools: frozenset[str] | None = None  # the only tools it may call (a question, orchestration/questions.py); None: its role's
+    outputs: ToolOutputs = field(default_factory=ToolOutputs)
     doc_chat: Any = None  # a visitor's question to a doc site's assistant (orchestration/docs_assistant.Chat): its tools only
 
 
@@ -161,6 +163,7 @@ class Outcome:
     error: str | None = None
     cancelled: bool = False
     last_text: str | None = None
+    usage_details: dict = field(default_factory=dict)
     tool_messages: dict[str, int] = field(default_factory=dict)
     resumed: bool = False
     limited: bool = False  # the provider reported a used-up plan limit of the account during the turn
@@ -938,6 +941,7 @@ class RunManager:
         landing_id: int | None = None,
         train_id: int | None = None,
         source: str | None = None,
+        finish_on_landing: bool = False,
     ) -> Assignment:
         """``source``: who ordered it when no agent did (e.g. "PlainBoard"); else the user or PlainBoard's landing."""
         if task is not None and task.project_id != target.project_id:
@@ -952,6 +956,7 @@ class RunManager:
             created_by_agent_id=caller.id if caller else None,
             title=title,
             instructions=instructions,
+            finish_on_landing_at=task.updated_at if finish_on_landing and task and caller and caller.is_manager and get_config().automatic_landing_completion else None,
             effort=effort,
             landing_id=landing_id,
             train_id=train_id,
@@ -1276,7 +1281,8 @@ class RunManager:
                 state = await ticket_state.store(s, task, result.text, until)
                 self._state_tried.pop(task_id, None)  # written: only a failure is held back
                 await flow_log.record(
-                    s, task.project_id, "ticket.state_written", task_id=task.id, reports=len(reports), until=state.until_assignment_id, chars=len(state.text), cost_usd=result.cost_usd, closed=bool(closed)
+                    s, task.project_id, "ticket.state_written", task_id=task.id, reports=len(reports), until=state.until_assignment_id, chars=len(state.text), closed=bool(closed),
+                    agent_id=manager.id, model=spec.model, cost_usd=result.cost_usd, input_tokens=result.input_tokens, output_tokens=result.output_tokens,
                 )  # fmt: skip
                 await board_service.publish_task_id(s, task.id)
         except Exception:
@@ -2049,12 +2055,16 @@ class RunManager:
             run.status, run.started_at = RunStatus.RUNNING, utcnow()
             await s.commit()
             await s.refresh(run)  # a chat message may have joined until now
+            assignment = await s.get(Assignment, run.assignment_id) if run.assignment_id else None
             if run.trigger == RunTrigger.ASSIGNMENT and run.task_id:
                 # Someone really works on the ticket now. Only this first move waits for the start: a ticket
                 # whose work is queued again (a limit pause) stays in progress.
                 task = await s.get(Task, run.task_id)
                 if task is not None and task.status in (TaskStatus.BACKLOG, TaskStatus.TODO):
+                    previous = task.updated_at
                     await board_service.update_task(s, task, TaskUpdate(status="in_progress"))
+                    if assignment and assignment.finish_on_landing_at == previous:
+                        assignment.finish_on_landing_at = task.updated_at
 
             consumed = await inbox.consume_items(s, agent.id)
             updates = [item.text for item in consumed]
@@ -2097,7 +2107,6 @@ class RunManager:
                 # chat shows it where it was read, above those replies. Otherwise it is read now.
                 message.created_at = run.read_at
             s.add(message)
-            assignment = await s.get(Assignment, run.assignment_id) if run.assignment_id else None
             if assignment:
                 assignment.status = AssignmentStatus.RUNNING
                 if assignment.limit_wait and not assignment.limit_wait.get("resumed"):
@@ -2176,8 +2185,13 @@ class RunManager:
                         item.consumed_at = None
                     await s.commit()
                 raise RuntimeError(RESERVED)
+            profile = (conv.session_sections or {}).get("_tools")
+            if profile is None:
+                profile = registry.tool_profile(agent, await _features(s, project), assignment.instructions if assignment else text)
+                conv.session_sections = {**(conv.session_sections or {}), "_tools": profile}
             if account:
                 conv.account_key, run.account_key = account.key, account.key
+            if account or s.is_modified(conv):
                 await s.commit()
             credentials = await permissions.credentials(s, project, values, account_service.fields(account))
             ctx = RunContext(
@@ -2209,7 +2223,7 @@ class RunManager:
                 ),
                 credentials=credentials,
                 bridge=ToolBridgeSpec(
-                    base_url=get_config().internal_url, run_id=str(run.id), run_token=ctx.token, tools=registry.tool_defs_for(agent, await _features(s, project))
+                    base_url=get_config().internal_url, run_id=str(run.id), run_token=ctx.token, tools=registry.tool_defs_for(agent, profile=profile)
                 ),
                 mcp_servers=await mcp_service.specs_for_agent(s, agent),
                 skills=await skill_service.specs_for_agent(s, agent),
@@ -2231,6 +2245,7 @@ class RunManager:
 
     async def _stream(self, spec: RunSpec, ctx: RunContext) -> Outcome:
         outcome = Outcome(resumed=spec.resume_session_id is not None)
+        details = outcome.usage_details = {"provider": spec.provider, "model": spec.model, "resumed": outcome.resumed}
         fresh_session = spec.resume_session_id is None
         async with self._sm() as s:
             conv = await agent_service.conversation_for(s, ctx.agent_id)
@@ -2258,13 +2273,18 @@ class RunManager:
                     msg_id = outcome.tool_messages.get(event.tool_use_id)
                     if msg_id and (msg := await s.get(Message, msg_id)):
                         result, cut = tool_code.cap_text(ctx.redact(event.content), tool_code.RESULT_CAP) if msg.content == "Bash" else (ctx.redact(event.content), False)
-                        msg.meta = {**msg.meta, "result": result, "is_error": event.is_error, **({"result_truncated": True} if cut else {})}
+                        msg.meta = {**msg.meta, "output_chars": event.output_chars, "result": result, "is_error": event.is_error, **({"result_truncated": True} if cut else {})}
                         await s.commit()
                         bus.publish(ctx.project_id, "message.updated", MessageOut.model_validate(msg))
                     # A step ended: this is where the agent gets what was sent to it meanwhile (the runner's notices).
                     if told := self._unread.pop(ctx.run_id, None):
                         await self._mark_read(s, ctx.project_id, told)
                 elif event.type == "usage":
+                    if event.context_tokens > 0:
+                        details.setdefault("first_context", event.context_tokens)
+                        details["samples"] = details.get("samples", 0) + 1
+                        details["context_sum"] = details.get("context_sum", 0) + event.context_tokens
+                        details["peak_context"] = max(details.get("peak_context", 0), event.context_tokens)
                     if fresh_session:  # first call of a new session = fixed base context
                         conv.session_base_tokens = event.context_tokens
                         fresh_session = False
@@ -2340,6 +2360,7 @@ class RunManager:
                 run.status = RunStatus.SUCCEEDED
             run.result_text = (res.text if res and res.text else None) or outcome.last_text
             run.finished_at = utcnow()
+            run.usage_details = outcome.usage_details or None
             run.job_wait_seconds = int(self._job_waits.pop(run_id, 0))
             if res:
                 run.input_tokens, run.output_tokens = res.input_tokens, res.output_tokens
@@ -2394,25 +2415,26 @@ class RunManager:
             except Exception:
                 log.exception("Post-run hook failed for run %s", run_id)
             if agent and conv and run.status == RunStatus.SUCCEEDED:
-                await self._compress_later(s, agent, conv)
+                await self._compress_later(s, agent, conv, run)
 
     # ------------------------------------------------------------------ context compression
 
-    async def _compress_later(self, s: AsyncSession, agent: Agent, conv: Conversation) -> None:
-        """A conversation that outgrew its agent's limit is summarized in the background: the agent stays
+    async def _compress_later(self, s: AsyncSession, agent: Agent, conv: Conversation, run: Run) -> None:
+        """Check the transcript and summarize in the background: the agent stays
         free, a turn that starts meanwhile goes on in the old session, and its next turn change takes the
         summary over (ContextManager.take_summary). Only past the hard limit does its next turn wait for it."""
         ctx = self.context
         if agent.id in ctx.summarizing or agent.id in ctx.ready:
             return
-        if not should_compress(conv.context_tokens, conv.session_base_tokens, agent.context_limit_tokens):
+        early = not should_compress(conv.context_tokens, conv.session_base_tokens, agent.context_limit_tokens)
+        if early and not ctx.consider_early(agent, conv, run):
             return
-        ctx.summarizing[agent.id] = asyncio.create_task(self._summarize(agent.id), name=f"summary-{agent.id}")
+        ctx.summarizing[agent.id] = asyncio.create_task(self._summarize(agent.id, run.id if early else None), name=f"summary-{agent.id}")
         if conv.context_tokens >= hard_limit(agent.context_limit_tokens):
             ctx.holding.add(agent.id)
             await agent_service.publish(s, agent)
 
-    async def _summarize(self, agent_id: int) -> None:
+    async def _summarize(self, agent_id: int, early_run_id: int | None) -> None:
         ctx = self.context
         try:
             async with self._sm() as s:
@@ -2421,7 +2443,7 @@ class RunManager:
                 if agent is None or conv is None:
                     return
                 try:
-                    if summary := await ctx.summarize(s, agent, conv):
+                    if summary := await ctx.summarize(s, agent, conv, early_run_id=early_run_id):
                         ctx.ready[agent_id] = summary
                 except Exception as exc:
                     log.exception("Compression failed for agent %s", agent_id)
@@ -2575,6 +2597,15 @@ class RunManager:
             RunStatus.SUCCEEDED: AssignmentStatus.DONE,
             RunStatus.CANCELLED: AssignmentStatus.CANCELLED,
         }.get(run.status, AssignmentStatus.FAILED)  # type: ignore[call-overload]
+        shown = None
+        if assignment.finish_on_landing_at:
+            shown = await agent_service.files_shown(s, assignment.id)
+            report, _, tail = text.rstrip().rpartition(prompts.LANDING_CONFIRMATION)
+            if ok and report.strip() and not tail and not shown and project.auto_wake_manager and get_config().automatic_landing_completion:
+                text = report.rstrip()
+                outcome_text = truncate(text, 2000)
+            else:
+                assignment.finish_on_landing_at = None
         assignment.result = text if ok else run.error
         assignment.finished_at = utcnow()
         await s.commit()
@@ -2610,13 +2641,30 @@ class RunManager:
             todos_note = f" [{agent.name} still has {still_open} open task(s) on its list: check that they are still right.]" if still_open else ""
             # A member shows a file in its own chat, and the user reads the manager's: without this the file is
             # somewhere the user does not look, and the manager cannot say where.
-            shown = await agent_service.files_shown(s, assignment.id)
+            if shown is None:
+                shown = await agent_service.files_shown(s, assignment.id)
             listed = ", ".join(f"{name} (attachment {attachment_id})" for attachment_id, name in shown[:8])
             files_note = f" [{agent.name} showed files in its own chat, which the user may not have open: {listed}. What is for the user, show in your chat: send_files attachment_ids.]" if shown else ""
+            automatic = await board_service.automatic_completion(s, assignment)
+            if automatic:
+                outcome_text += " [Ticket closed automatically.]" if automatic.status == TaskStatus.DONE else " [PlainBoard will close it on successful landing if unchanged.]"
             await inbox.push(
                 s, recipient, f'Assignment #{assignment.id} "{assignment.title}" ({agent.name}{ref}) {assignment.status} after {took}: {outcome_text}{todos_note}{files_note}'
             )
-            await self._maybe_wake(s, project, recipient)
+            if automatic:
+                await self.wake_for_open_work(s, project, recipient)
+            else:
+                await self._maybe_wake(s, project, recipient)
+
+    async def wake_for_open_work(self, s: AsyncSession, project: Project, manager_id: int) -> None:
+        """A routine update stays in the inbox, unless the manager can start other work now."""
+        limit = await project_service.parallel_limit(s, project)
+        capacity = await board_service.capacity(s, project.id, limit, except_run_id=0, waiting=self.waiting_for_job(), backlog=project.continue_with_backlog)
+        columns = (TaskStatus.IN_PROGRESS, TaskStatus.TODO) + ((TaskStatus.BACKLOG,) if project.continue_with_backlog else ())
+        if capacity.free and capacity.open_work and await board_service.untouched(s, project.id, columns):
+            await self.request_wake(s, manager_id)
+        else:
+            await flow_log.record(s, project.id, "manager.update_deferred", agent_id=manager_id, free=capacity.free)
 
     async def _limit_wait(self, s: AsyncSession, run: Run, assignment: Assignment, agent: Agent, tries: int, retries: int) -> None:
         """The assignment waits for a used-up limit or after an overload (#5): it says why, on which subscription
@@ -2812,7 +2860,7 @@ class RunManager:
             await job_service.finish(s, job, JobStatus.SUCCEEDED if state.exit_code == 0 else JobStatus.FAILED, state.exit_code)
             redact = secret_service.redactor(secret_service.env(await permissions.secrets(s, project)) if project else {})
             took = timing_service.duration((job.finished_at - job.created_at).total_seconds())  # the agent has no clock: say it
-            text = f"{job_service.label(job)} finished with exit code {state.exit_code} after {took}. Log: {job.log_path}\nLast output:\n{redact(state.tail)}"
+            text = f"{job_service.label(job)} finished with exit code {state.exit_code} after {took}. Log: {job.log_path}\nOutput:\n{redact(state.preview or state.tail)}"
         timing_service.forget_cache()
         waiter = self._job_waiters.pop(job.id, None)
         waiter_run = self._job_waiter_runs.pop(job.id, None)
@@ -2845,7 +2893,15 @@ class RunManager:
             if agent is None or project is None:
                 return ToolCallResult(text="Agent no longer exists", is_error=True)
             tool_ctx = registry.ToolContext(session=s, project=project, agent=agent, run=ctx, runs=self)
-            return await registry.execute(name, tool_ctx, args)
+            if name == "extra_tool" and ctx.tools is None and ctx.doc_chat is None:
+                resolved = registry.resolve_extra(agent, await _features(s, project), args)
+                if isinstance(resolved, ToolCallResult):
+                    return resolved
+                name, args = resolved
+            result = await registry.execute(name, tool_ctx, args)
+            if ctx.tools is None and not result.is_error and not result.images:
+                result.text = ctx.outputs.compact(name, result.text, ctx.redact)
+            return result
 
 
 async def _overload_backoff(s: AsyncSession, agent_id: int) -> float | None:

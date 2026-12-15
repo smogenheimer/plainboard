@@ -99,6 +99,7 @@ class LandingStatus(StrEnum):
 
 
 class TrainStatus(StrEnum):
+    QUICK_FAILED = "quick_failed"  # stopped locally before CI
     CHECKING = "checking"
     BLOCKED = "blocked"  # checks passed, but it could not be merged: someone has to
     LANDED = "landed"
@@ -1230,6 +1231,8 @@ class Assignment(Timestamps, Base):
     result: Mapped[str | None] = mapped_column(Text)
     run_id: Mapped[int | None] = mapped_column(Integer)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # Task.updated_at when the manager entrusted this member with the whole ticket.
+    finish_on_landing_at: Mapped[datetime | None] = mapped_column(DateTime)
     # Set when PlainBoard itself ordered this work: repairing that branch, which broke a train or conflicts.
     landing_id: Mapped[int | None] = mapped_column(Integer, index=True)
     # Or repairing the branches of that train, which did not pass together.
@@ -1455,6 +1458,7 @@ class Run(Base):
     cache_read_tokens: Mapped[int] = mapped_column(BigInteger, default=0)
     cache_creation_tokens: Mapped[int] = mapped_column(BigInteger, default=0)
     cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    usage_details: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     num_turns: Mapped[int] = mapped_column(Integer, default=0)
     context_tokens: Mapped[int] = mapped_column(Integer, default=0)
     job_wait_seconds: Mapped[int] = mapped_column(Integer, default=0)  # part of the turn spent waiting for jobs
