@@ -122,6 +122,8 @@ class FakeRunner:
         self.active: set[int] = set()  # turns streaming right now
         self.forgotten: set[int] = set()  # turns the runner lost although the app still waits for them
         self.jobs: dict[str, JobState] = {}
+        self.outputs: dict[str, str] = {}  # job id -> its output (job_output)
+        self.scripts: dict[str, tuple[int, str]] = {}  # a dashboard script -> its exit code and stdout: its job ends at once
         self.strays: list = []  # Leftover: what agents left running outside their jobs; ``leftovers`` with stop takes them away
         self.leftover_specs: list = []
         self.job_specs: list[JobSpec] = []
@@ -129,6 +131,7 @@ class FakeRunner:
         self.listening: dict[str, list[int]] = {}  # job id -> further ports it listens on (no web server)
         self.reachable = True
         self.released = False
+        self.summary_hold = False  # summaries wait until it is False again
         # Landing: what the git host would say.
         self.branches: dict[str, str] = {}  # branch -> head commit on the remote
         self.conflicting: set[str] = set()  # branches that cannot be merged onto the base
@@ -228,6 +231,9 @@ class FakeRunner:
                     yield LimitsEvent(windows=[LimitWindow(name=name, utilization=1.0, resets_at=int(time.time()) + int(resets_in), status="rejected")])
                     yield ResultEvent(session_id=session_id, is_error=True, error="You've hit your limit")
                     return
+            elif line == "LOST_SESSION" and spec.resume_session_id:  # the provider no longer has the session
+                yield ResultEvent(session_id=session_id, is_error=True, error=f"No conversation found with session ID: {session_id}")
+                return
             elif line == "READ":  # the agent got the notices with a key sent to this turn so far
                 keys = [key for run_id, key in self.notice_keys if run_id == int(spec.run_id)]
                 self.notice_keys = [(run_id, key) for run_id, key in self.notice_keys if run_id != int(spec.run_id)]
@@ -260,6 +266,8 @@ class FakeRunner:
 
     async def complete(self, spec: CompletionSpec) -> CompletionResult:
         self.completions.append(spec)
+        while self.summary_hold:
+            await asyncio.sleep(0.01)
         return CompletionResult(text=f"SUMMARY #{len(self.completions)}", input_tokens=100, output_tokens=10, cost_usd=0.0001)
 
     async def cancel(self, run_id: int) -> None:
@@ -293,6 +301,11 @@ class FakeRunner:
     async def start_job(self, spec: JobSpec) -> JobState:
         self.job_specs.append(spec)
         self.jobs[spec.id] = JobState(running=True, log_path=f"/jobs/{spec.id}.log")
+        script = spec.env.get("PLAINBOARD_DASHBOARD_SCRIPT")
+        if script in self.scripts:
+            code, out = self.scripts[script]
+            self.jobs[spec.id] = JobState(running=False, exit_code=code, log_path=f"/jobs/{spec.id}.log", tail=out[-1000:])
+            self.outputs[spec.id] = f"{out}\x1e{len(out.encode())}\x1e"
         return self.jobs[spec.id]
 
     async def job_status(self, ids: list[str]) -> dict[str, JobState]:
@@ -320,6 +333,12 @@ class FakeRunner:
     async def stop_job(self, runner_id: str) -> bool:
         job = self.jobs.get(runner_id)
         return bool(job and job.running)
+
+    async def job_output(self, runner_id: str, limit: int | None = None) -> str | None:
+        return self.outputs.get(runner_id) if runner_id in self.jobs else None
+
+    async def forget_job(self, runner_id: str) -> None:
+        self.jobs.pop(runner_id, None)
 
     async def leftovers(self, spec):
         from plainboard_protocol import LeftoverResult
@@ -594,6 +613,12 @@ class FakeRunner:
             await asyncio.sleep(0.01)
         return CheckResult(ok=not getattr(self, "remove_fails", False), detail="2 folders removed" if not getattr(self, "remove_fails", False) else "Permission denied")
 
+    async def move_files(self, spec):
+        self.moves = getattr(self, "moves", []) + [spec]
+        if getattr(self, "move_fails", None):
+            return CheckResult(ok=False, detail=self.move_fails)
+        return CheckResult(ok=True, detail=f"{len(spec.moves)} folders moved")
+
     async def check_github(self, credentials, repos=None):
         return CheckResult(ok=bool(credentials.github_token), detail="fake")
 
@@ -628,7 +653,7 @@ class FakeRunner:
             c = found.get(path)
             if c is None:
                 result.skipped.append(f"{path}: gone already")
-            elif c.safety == "keep" or (spec.unused and not (c.what == "build" and c.unused)) or (c.safety != "safe" and not spec.force and not spec.unused):
+            elif c.safety == "keep" or c.locked or (spec.unused and not (c.what == "build" and c.unused)) or (c.safety != "safe" and not spec.force and not spec.unused):
                 result.skipped.append(f"{path}: {c.safety}")
             else:
                 result.items.append(CleanedItem(path=path, what=c.what, bytes=c.bytes))
@@ -878,6 +903,9 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("PLAINBOARD_DOCS_INTERVAL_SECONDS", "3600")  # tests look with app.state.docs_watcher.tick
     monkeypatch.setenv("PLAINBOARD_LIMIT_PAUSE_INTERVAL_SECONDS", "3600")  # tests look with app.state.limit_pause.tick
     monkeypatch.setenv("PLAINBOARD_TELEGRAM_INTERVAL_SECONDS", "3600")  # tests look with app.state.telegram.tick
+    monkeypatch.setenv("PLAINBOARD_DASHBOARD_INTERVAL_SECONDS", "3600")  # tests look with app.state.dashboards.tick
+    monkeypatch.setenv("PLAINBOARD_SIGNAL_INTERVAL_SECONDS", "3600")  # tests look with app.state.signals.tick
+    monkeypatch.setenv("PLAINBOARD_ISSUE_INTERVAL_SECONDS", "3600")  # tests look with app.state.issues.tick
     for var in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN", "PLAINBOARD_PASSWORD"):
         monkeypatch.delenv(var, raising=False)
     from plainboard import config, main

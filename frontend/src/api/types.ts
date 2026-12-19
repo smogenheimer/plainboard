@@ -34,6 +34,8 @@ export interface Project {
   /** Limit-paused by a Plain Budget rather than by the limit itself: which window and share. */
   limit_budget?: { account?: string; window: string; budget: number } | null;
   parallel_agents: number | null;
+  /** Most agents the project may have, the manager and doc agents not counted; null: no limit. */
+  agent_limit?: number | null;
   /** The subscription the project's agents run on; null: the one with the most room. */
   account_id: number | null;
   /** The only subscriptions it may use, set by an admin; empty: any. */
@@ -46,6 +48,8 @@ export interface Project {
   /** null: follows the PlainBoard default (settings attachment_retention_days / _min_mb); 0: never. */
   attachment_retention_days: number | null;
   attachment_retention_min_mb: number | null;
+  /** Signals nobody handled are deleted this many days after they came last; 0: never. */
+  signal_retention_days: number;
   /** What answers quick questions (Ctrl+Enter in the chat); "" : the default, Claude Haiku with effort high. */
   ask_provider: string;
   ask_model: string;
@@ -90,6 +94,36 @@ export interface ApiKey {
   created_at: string;
   last_used_at: string | null;
   key: string | null;
+  expires_at?: string | null;
+}
+
+/** A signal in a project's inbox: a script or service reports to the manager (#227). */
+export interface Signal {
+  id: number;
+  source: string;
+  category: string;
+  title: string;
+  severity: "info" | "warn" | "error";
+  dedupe_key: string | null;
+  count: number;
+  status: "new" | "read";
+  created_at: string;
+  last_at: string;
+  files: number;
+}
+
+export interface SignalDetail extends Signal {
+  body: string;
+  attachments: Attachment[];
+}
+
+export interface SignalPage {
+  items: Signal[];
+  total: number;
+  /** The whole inbox per severity. */
+  counts: Partial<Record<Signal["severity"], number>>;
+  categories: string[];
+  sources: string[];
 }
 
 export interface PublicApiKey extends ApiKey {
@@ -98,6 +132,15 @@ export interface PublicApiKey extends ApiKey {
 
 /** How git reaches a repository: the general GitHub token (or none), its own token, or its own SSH key. */
 export type RepoAuth = "default" | "token" | "ssh";
+
+/** What renaming a project or repository changed (POST /projects/{id}/rename, PATCH /repositories/{id}). */
+export interface RenameResult {
+  changes: { what: "name" | "folder" | "repository" | "url"; old: string; new: string }[];
+  /** Folders renamed in place on the runner. */
+  moved: number;
+  /** Where the old path or address is still named (notes, actions, ...). */
+  mentions: string[];
+}
 
 export interface Repository {
   id: number;
@@ -125,6 +168,8 @@ export interface Repository {
   ssh_public_key: string;
   /** The base branch, while its checks fail. */
   red_base?: string | null;
+  /** The answer to a change that renamed it: what changed, folders moved, where the old name is still used. */
+  renamed?: RenameResult | null;
   created_at: string;
 }
 
@@ -188,6 +233,7 @@ export interface Agent {
   reviews?: string[];
   reviews_risky?: string[];
   status: "idle" | "queued" | "running" | "background";
+  waits_for?: "summary" | "paused" | "runner" | "update" | null; // queued: why its turn has not started yet
   running_jobs: number;
   job_commands: string[];
   /** Its open assignment waits for a usage limit or an overload backoff (#5); null once it goes on. */
@@ -282,6 +328,8 @@ export interface Task {
   working_since: string[];
   /** The running job its open assignments wait for while no turn works. */
   waiting_job: string | null;
+  /** The issue it was made from (#252). */
+  issue?: TaskIssue | null;
 }
 
 export interface Comment {
@@ -506,6 +554,138 @@ export interface Note {
   created_by_agent_id: number | null;
   created_at: string;
   updated_at: string;
+}
+
+/** Set before an action runs; reaches its script as the environment variable `key` (#213). */
+export interface ActionOption {
+  key: string;
+  label: string;
+  type: "text" | "choice" | "switch";
+  choices: string[];
+  default: string;
+}
+
+export interface ActionChange {
+  at: string;
+  by: string;
+  what: "created" | "command" | "changed";
+  /** "command": what it ran until then. */
+  before?: string;
+  fields?: string[];
+}
+
+export interface Action {
+  id: number;
+  project_id: number;
+  agent_id: number | null;
+  name: string;
+  description: string;
+  command: string;
+  repository: string;
+  options: ActionOption[];
+  changes: ActionChange[];
+  next_ids: number[];
+  created_at: string;
+  updated_at: string;
+}
+
+export type ActionRunStatus = "running" | "succeeded" | "failed" | "stopped" | "lost";
+
+export interface ActionRun {
+  id: number;
+  action_id: number;
+  after_run_id: number | null;
+  status: ActionRunStatus;
+  exit_code: number | null;
+  values: Record<string, string>;
+  started_by: string;
+  output: string;
+  created_at: string;
+  finished_at: string | null;
+}
+
+export interface ActionOutputData {
+  text: string;
+  running: boolean;
+}
+
+/** Dashboards (#217): a JSON specification the AI writes; sources fill it without a model. */
+export type DashStatus = "ok" | "warn" | "down" | "unknown";
+export interface DashFilter {
+  key: string;
+  type: "select" | "multiselect" | "range" | "search" | "switch";
+  label?: string;
+  options?: { value: string; label?: string }[];
+  default?: unknown;
+}
+export interface DashTab {
+  title: string;
+  blocks: DashBlock[];
+}
+export interface DashBlock {
+  id: string;
+  type: string;
+  title?: string;
+  w?: number;
+  h?: number;
+  source?: string;
+  path?: string;
+  options?: Record<string, any>;
+  tabs?: DashTab[];
+  blocks?: DashBlock[];
+}
+export interface DashSource {
+  kind: "script" | "http" | "plainboard" | "static";
+  interval?: number;
+  command?: string;
+  url?: string;
+  query?: string;
+}
+export interface DashSpec {
+  filters?: DashFilter[];
+  tabs?: DashTab[];
+  sources?: Record<string, DashSource>;
+}
+export interface DashboardSummary {
+  id: number;
+  name: string;
+  version: number;
+  updated_at: string;
+  created_by: string;
+  has_draft: boolean;
+}
+export interface Dashboard extends DashboardSummary {
+  project_id: number;
+  spec: DashSpec;
+  draft: { spec: DashSpec; summary: string; by: string; at: string } | null;
+  share_token: string | null;
+}
+export interface DashValue {
+  data: unknown;
+  at: string | null;
+  error: string | null;
+  error_at: string | null;
+  running: boolean;
+  interval: number | null;
+}
+export interface DashValues {
+  sources: Record<string, DashValue>;
+}
+export interface DashVersion {
+  version: number;
+  at: string;
+  by: string;
+  summary: string;
+}
+export interface PublicDashboard {
+  name: string;
+  spec: DashSpec;
+  values: DashValues;
+}
+
+export interface ActionsData {
+  actions: Action[];
+  runs: ActionRun[];
 }
 
 export interface Schedule {
@@ -790,6 +970,10 @@ export interface User {
   /** Browser notifications for mentions; they are recorded either way. */
   show_mentions: boolean;
   created_at: string;
+  /** An identity of the configured OIDC provider is linked. */
+  oidc_linked?: boolean;
+  /** Admin through the identity provider's groups, not set here. */
+  admin_from_oidc?: boolean;
 }
 
 /** What everyone signed in may know about a user. */
@@ -871,6 +1055,9 @@ export interface ProjectUsage {
   name: string;
   agents: AgentUsage[];
   uploads: number;
+  dashboards: number;
+  /** Visitors' questions to its doc sites' assistants (#225), in the database. */
+  doc_questions: number;
   other_disk: number;
   other_memory: number;
   other_cpu: number;
@@ -1297,6 +1484,10 @@ export interface Idea {
   closed_reason: string;
   /** Handed to the manager to make tickets of, not yet taken or left out (#163). */
   handed_over_at: string | null;
+  /** Public via the API while open (#220); customer_texts: the other customer languages. */
+  customer_title: string;
+  customer_description: string;
+  customer_texts: Record<string, { title: string; description: string }>;
   created_at: string;
   updated_at: string;
 }
@@ -1402,7 +1593,16 @@ export interface DocSite {
   /** USD per day; 0: no cap. */
   assistant_daily_cost: number;
   assistant_max_tokens: number;
+  /** Days its visitors' questions are kept (#225). */
+  assistant_keep_days: number;
   assistant_warning: string;
+  /** Its check of visitors' questions before an answer (#226): "" off, "model" (own small model) or "jev" (Jev AI via DefAPI). */
+  assistant_check: "" | "model" | "jev";
+  assistant_check_model: string;
+  assistant_check_threshold: number;
+  assistant_check_fail_open: boolean;
+  assistant_check_key_set: boolean;
+  assistant_check_warning: string;
   agent: DocAgent | null;
   /** Its address under this PlainBoard: /docs/<slug>/ */
   url: string;
@@ -1620,4 +1820,237 @@ export interface HealthIssue {
   until: string | null;
   count: number;
   detail: string;
+}
+
+/** A visitor's question to a doc site's assistant (#225). */
+export type DocQuestionStatus = "answered" | "declined" | "blocked" | "error" | "limit" | "cancelled";
+
+export interface DocQuestion {
+  id: number;
+  at: string;
+  status: DocQuestionStatus;
+  question: string;
+  /** Only when one question is fetched. */
+  answer: string;
+  lang: string;
+  release: string;
+  page: string;
+  conversation: string;
+  seconds: number;
+  tokens: number;
+  cost_usd: number;
+  model: string;
+  /** Blocked: why; "check_failed": its check failed (#226). */
+  category: string;
+  check_error: string;
+}
+
+export interface DocAssistantDay {
+  date: string;
+  questions: number;
+  conversations: number;
+  visitors: number;
+  declined: number;
+  blocked: number;
+  failed: number;
+  cost_usd: number;
+}
+
+export interface DocAssistantTopic {
+  question: string;
+  count: number;
+  declined: number;
+  failed: number;
+  last_at: string;
+  examples: string[];
+}
+
+export interface DocAssistantStats {
+  days: DocAssistantDay[];
+  questions: number;
+  conversations: number;
+  visitors: number;
+  cost_usd: number;
+  statuses: Record<DocQuestionStatus, number>;
+  categories: Record<string, number>;
+  median_seconds: number | null;
+  daily_messages: number;
+  daily_cost: number;
+  keep_days: number;
+  topics: DocAssistantTopic[];
+}
+
+/** Where issues come from (#252): a GitHub repository or an own system that sends them with a key. */
+export interface IssueSource {
+  id: number;
+  kind: "github" | "api";
+  name: string;
+  /** owner/name of a GitHub source; "" for an API source. */
+  repo: string;
+  repository_id: number | null;
+  enabled: boolean;
+  last_sync_at: string | null;
+  /** Why the last fetch failed; "" while it works. */
+  last_error: string;
+  issue_count: number;
+  open_count: number;
+  new_count: number;
+  /** The last characters of the bot key or webhook secret. */
+  hint: string;
+  /** Where GitHub sends its webhook; "" for an API source. */
+  webhook_url: string;
+  /** A GitHub source's own token is set (it is never sent back). */
+  token_set: boolean;
+  /** The GitHub account of that token, read when it was saved. */
+  token_login: string;
+  /** A GitHub source that reads its pull requests too (#258). */
+  pulls: boolean;
+  /** The bot key (API) or webhook secret (GitHub): only in the answer that created it or made a new one. */
+  secret?: string;
+}
+
+/** The list filter: new = nobody has looked at it yet; linked = has a ticket. */
+export type IssueFilter = "all" | "new" | "open" | "linked" | "closed";
+
+/** A pull request's state (#258). */
+export interface IssuePull {
+  head: string;
+  base: string;
+  draft: boolean;
+  merged: boolean;
+  /** Its checks: "" while it has none. */
+  checks: "" | "success" | "failure" | "pending";
+}
+
+export interface Issue {
+  id: number;
+  source_id: number;
+  source_name: string;
+  source_kind: IssueSource["kind"];
+  /** The issue's number or id at its source. */
+  number: string | null;
+  title: string;
+  state: "open" | "closed";
+  new: boolean;
+  author: string;
+  url: string;
+  labels: string[];
+  assignee: string;
+  comment_count: number;
+  task_id: number | null;
+  task_number: number | null;
+  task_status: TaskStatus | null;
+  created_at: string;
+  updated_at: string;
+  /** "pull": a GitHub pull request, with its state in `pull`. */
+  kind: "issue" | "pull";
+  pull: IssuePull | null;
+}
+
+export interface IssuePage {
+  items: Issue[];
+  total: number;
+  counts: Record<Exclude<IssueFilter, "all">, number>;
+}
+
+export interface IssueComment {
+  id: number;
+  author: string;
+  body: string;
+  created_at: string;
+  url: string;
+  /** Sent by PlainBoard (a reply); `sent` false while it waits to be delivered. */
+  outgoing: boolean;
+  sent: boolean | null;
+  attachments: Attachment[];
+}
+
+export interface IssueDetail extends Issue {
+  body: string;
+  comments: IssueComment[];
+  attachments: Attachment[];
+}
+
+export type IssueEvent = "accepted" | "in_progress" | "done";
+
+export interface IssueSettings {
+  auto_reply: boolean;
+  templates: Record<IssueEvent, string>;
+  set_assignee: boolean;
+  manager_manages: boolean;
+  /** Messages on pull requests: one is sent only while it has a text. */
+  pull_templates: Record<IssueEvent, string>;
+}
+
+/** The issue a ticket was made from. */
+export interface TaskIssue {
+  id: number;
+  title: string;
+  number: string | null;
+  url: string;
+  source_name: string;
+  source_kind: IssueSource["kind"];
+}
+
+/** What a support agent (#253) may look at or do, each off until given. */
+export interface SupportPermissions {
+  code: boolean;
+  tickets: boolean;
+  search: boolean;
+  notes: boolean;
+  ask_manager: boolean;
+}
+
+/** An agent that answers questions from outside (e.g. a Discord bot) over its own key. Not a team member. */
+export interface SupportAgent {
+  id: number;
+  project_id: number;
+  name: string;
+  provider: string;
+  model: string | null;
+  effort: string | null;
+  instructions: string;
+  notes: string[];
+  enabled: boolean;
+  /** Answers only fitting questions; leaves others unanswered (status no_reply). */
+  only_relevant: boolean;
+  permissions: SupportPermissions;
+  /** Turns (answers) a minute and a day; messages read along count only against messages_per_day. */
+  rate_per_minute: number;
+  rate_per_day: number;
+  messages_per_day: number;
+  /** A conversation's session past this context, or after idle_minutes without a turn, starts fresh with a recap. */
+  context_tokens: number;
+  idle_minutes: number;
+  /** Messages of a conversation this close together make one turn. */
+  batch_seconds: number;
+  /** Its messages and requests are deleted after this. */
+  keep_days: number;
+  webhook_url: string;
+  webhook_secret: string;
+  /** The key's last 4 characters; null: no key. */
+  key_hint: string | null;
+  key_created_at: string | null;
+  last_used_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type SupportRequestStatus = "queued" | "working" | "asking_manager" | "answered" | "no_reply" | "failed" | "cancelled";
+
+/** One question to a support agent and its answer. */
+export interface SupportRequest {
+  id: string;
+  status: SupportRequestStatus;
+  activity: string;
+  question: string;
+  answer: string;
+  error: string;
+  conversation: string;
+  /** The message (its id on the platform) the answer refers to. */
+  reply_to: string;
+  created_at: string;
+  finished_at: string | null;
+  model?: string;
+  cost_usd?: number;
 }

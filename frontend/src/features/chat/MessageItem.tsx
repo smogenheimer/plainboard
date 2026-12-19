@@ -22,8 +22,21 @@ const LINK = "shrink-0 underline decoration-line-2 underline-offset-[3px] hover:
 
 /** `details` shows tool activity, compression markers and full event cards; otherwise the chat
  * stays clean (messages only, events as one-line notes). `follows`: the agent wrote the message
- * before it too, a moment ago, so a design may leave the name out. */
-export const MessageItem = memo(function MessageItem({ message, agent, details, follows = false }: { message: Message; agent: Agent; details: boolean; follows?: boolean }) {
+ * before it too, a moment ago, so a design may leave the name out. `interim`: written before a tool
+ * call of the same turn, a step on the way rather than the answer. */
+export const MessageItem = memo(function MessageItem({
+  message,
+  agent,
+  details,
+  follows = false,
+  interim = false,
+}: {
+  message: Message;
+  agent: Agent;
+  details: boolean;
+  follows?: boolean;
+  interim?: boolean;
+}) {
   const { t } = useTranslation();
   switch (message.kind) {
     case "limit":
@@ -60,7 +73,7 @@ export const MessageItem = memo(function MessageItem({ message, agent, details, 
   return (
     <div data-part="msg" data-role="agent" data-follows={follows ? "" : undefined} className={CHAT_ROW}>
       <Head name={agent.name} at={message.created_at} />
-      <Markdown>{message.content}</Markdown>
+      <Markdown className={interim ? "border-l-2 border-line-2 pl-2.5 text-[0.92em] [--tw-prose-body:var(--fg-2)]" : undefined}>{message.content}</Markdown>
     </div>
   );
 });

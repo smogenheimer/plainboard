@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC
 
 from plainboard_protocol import ProviderInfo
@@ -60,6 +61,12 @@ async def _set_repositories(session: AsyncSession, agent: Agent, ids: list[int])
     agent.repositories = list(repos)
 
 
+async def members(session: AsyncSession, project_id: int) -> int:
+    """The team members the project's agent limit counts: neither its manager nor the agents of its doc sites."""
+    q = select(func.count(Agent.id)).where(Agent.project_id == project_id, ~Agent.is_manager, Agent.doc_site_id.is_(None))
+    return await session.scalar(q) or 0
+
+
 async def create(
     session: AsyncSession, project_id: int, data: AgentCreate, *, is_manager: bool = False, catalog: list[ProviderInfo] | None = None,
     doc_site_id: int | None = None,
@@ -73,6 +80,14 @@ async def create(
         model = data.model or equivalent_model(catalog, model, provider) or model
         summary_model = data.summary_model or equivalent_model(catalog, summary_model, provider) or summary_model
     await account_service.check_pin(session, data.account_id, provider, project_id)
+    if not is_manager and doc_site_id is None:
+        limit = await session.scalar(select(Project.agent_limit).where(Project.id == project_id))
+        if limit is not None and await members(session, project_id) >= limit:
+            raise ServiceError(
+                f"Limit of {limit} agents reached: this project allows at most {limit} agents (manager and doc agents don't count). "
+                "Remove an agent or raise the limit in the project settings.",
+                409,
+            )
     count = await session.scalar(select(func.count(Agent.id)).where(Agent.project_id == project_id)) or 0
     agent = Agent(
         project_id=project_id,
@@ -262,6 +277,10 @@ async def files_shown(session: AsyncSession, assignment_id: int) -> list[tuple[i
     return list(shown.items())
 
 
+# Why an agent's queued turn has not started, as far as the app knows it (RunManager.waits_for).
+waits_for: Callable[[Agent], str | None] = lambda agent: None
+
+
 async def to_out(session: AsyncSession, agents: list[Agent]) -> list[AgentOut]:
     if not agents:
         return []
@@ -275,8 +294,8 @@ async def to_out(session: AsyncSession, agents: list[Agent]) -> list[AgentOut]:
     for agent_id, run_status in rows:
         if run_status == RunStatus.RUNNING or agent_id not in status:
             status[agent_id] = "running" if run_status == RunStatus.RUNNING else "queued"
-    jobs: dict[int, list[str]] = {}
-    for agent_id, command in (await session.execute(select(Job.agent_id, Job.command).where(Job.agent_id.in_(ids), Job.status == JobStatus.RUNNING).order_by(Job.id))).all():
+    jobs: dict[int, list[str]] = {}  # an action's run (#213) is not the agent's work
+    for agent_id, command in (await session.execute(select(Job.agent_id, Job.command).where(Job.agent_id.in_(ids), Job.status == JobStatus.RUNNING, Job.action_run_id.is_(None)).order_by(Job.id))).all():
         jobs.setdefault(agent_id, []).append(" ".join(command.split())[:120])
     # An open assignment that waits for a usage limit or an overload backoff (#5): shown instead of "Queued".
     waits: dict[int, dict] = {}
@@ -297,6 +316,8 @@ async def to_out(session: AsyncSession, agents: list[Agent]) -> list[AgentOut]:
     todos = await todo_service.open_counts(session, ids)
     own_notes = await own_note_service.counts(session, ids)
     convs = {c.agent_id: c for c in (await session.scalars(select(Conversation).where(Conversation.agent_id.in_(ids)))).all()}
+    waiting = {a.project_id for a in agents if status.get(a.id) == "queued"}
+    resting = set(await session.scalars(select(Project.id).where(Project.id.in_(waiting), Project.paused_at.is_not(None)))) if waiting else set()
     out = []
     for agent in agents:
         conv = convs.get(agent.id)
@@ -308,6 +329,8 @@ async def to_out(session: AsyncSession, agents: list[Agent]) -> list[AgentOut]:
         item.running_jobs = len(jobs.get(agent.id, []))
         item.status = status.get(agent.id, "background" if item.running_jobs else "idle")  # type: ignore[assignment]
         item.limit_wait = waits.get(agent.id) if item.status != "running" else None
+        if item.status == "queued":
+            item.waits_for = waits_for(agent) or ("paused" if agent.project_id in resting else None)  # type: ignore[assignment]
         item.open_todos = todos.get(agent.id, 0)
         item.own_notes = own_notes.get(agent.id, 0)
         if conv:

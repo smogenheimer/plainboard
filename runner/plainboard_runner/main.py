@@ -15,7 +15,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import Response, StreamingResponse
-from plainboard_protocol import ACCOUNT_KEY_PATTERN, DEFAULT_ACCOUNT, BranchRef, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CommitRef, CompletionResult, CompletionSpec, Credentials, DeleteSpec, ErrorEvent, NoticesReadEvent, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, JobPort, JobTiming, JobSpec, JobState, LeftoverResult, LeftoverSpec, LimitsEvent, MachineUsage, ProjectFiles, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, files_digest, PullRequestCheck, PullRequestComment, PullRequestRef, PullRequestState, RepoSpec, RerunRef, RunSpec, SkillFetch, TidyResult, TidySpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamRef, UpstreamState
+from plainboard_protocol import ACCOUNT_KEY_PATTERN, DEFAULT_ACCOUNT, BranchRef, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CommitRef, CompletionResult, CompletionSpec, Credentials, DeleteSpec, ErrorEvent, FolderMoves, NoticesReadEvent, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, JobPort, JobTiming, JobSpec, JobState, LeftoverResult, LeftoverSpec, LimitsEvent, MachineUsage, ProjectFiles, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, files_digest, PullRequestCheck, PullRequestComment, PullRequestRef, PullRequestState, RepoSpec, RerunRef, RunSpec, SkillFetch, TidyResult, TidySpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamRef, UpstreamState
 from pydantic import BaseModel, Field
 
 from . import cleanup
@@ -41,7 +41,7 @@ from .providers import get_provider, list_providers
 from .runlog import Gone, RunLog
 from .signins import SIGN_INS
 from .tool_bridge import ToolBridge
-from .workspace import WorkspaceError, config_args, git_env, prepare_workspace, project_folder, remove_folder, run_cmd
+from .workspace import WorkspaceError, config_args, git_env, move_folders, prepare_workspace, project_folder, remove_folder, run_cmd
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("plainboard.runner")
@@ -487,6 +487,18 @@ async def find_leftovers(spec: LeftoverSpec) -> LeftoverResult:
     return await leftovers.leftovers(spec, set(_active))
 
 
+@app.post("/jobs/{job_id}/output")
+async def job_output(job_id: str, limit: int = 65536) -> dict[str, str | None]:
+    """The end of a running or recent job's output, for watching it live (actions, #213)."""
+    return {"text": jobs.output(job_id, max(1, min(limit, 1048576)))}
+
+
+@app.post("/jobs/{job_id}/forget")
+async def forget_job(job_id: str) -> dict[str, bool]:
+    """An ended job and its log go now (a dashboard's script, #217): they would pile up until the retention."""
+    return {"forgot": jobs.forget(job_id)}
+
+
 @app.post("/jobs/{job_id}/stop")
 async def stop_job(job_id: str) -> dict[str, bool]:
     return {"stopped": jobs.stop(job_id)}
@@ -674,7 +686,10 @@ async def github_merge(ref: MergeRequest) -> CheckResult:
             if ref.branch and await github.merged_soon(ref.credentials, ref.repo, ref.number):
                 await trains.delete_branches(ref.credentials, ref.remote, ref.key, {ref.branch: ref.head_sha})
             return CheckResult(ok=True, detail="fast-forward")
-    result = await github.merge(ref.credentials, ref.repo, ref.number, ref.methods, ref.head_sha)
+    subject = ""
+    if ref.delete_branches and ref.key and ref.remote:  # a train: named by what its branches change, not by their names
+        subject = trains.merge_message(await trains.subjects(ref.credentials, ref.remote, ref.key, list(ref.delete_branches.values())))
+    result = await github.merge(ref.credentials, ref.repo, ref.number, ref.methods, ref.head_sha, subject=subject)
     if result.ok and ref.key and ref.remote and ref.delete_branches:
         await trains.delete_branches(ref.credentials, ref.remote, ref.key, ref.delete_branches)
     if result.ok and result.detail == "squash" and ref.key and ref.remote and ref.base and ref.head_sha and ref.restack:
@@ -702,9 +717,31 @@ async def assemble_train(spec: TrainSpec) -> TrainResult:
     train also gets a pull request, whose checks are that run."""
     try:
         result = await trains.assemble(spec)
-        if spec.github and result.merged:
-            title = spec.title or f"Land {len(result.merged)} branches"
-            result.number, result.url = await github.open_pull_request(spec.credentials, spec.github, result.base, spec.branch, title, spec.body, draft=spec.draft)
+        if spec.github and result.merged and not result.needs_quick_check:
+            await _open_train(spec, result)
+        return result
+    except (WorkspaceError, ValueError, OSError) as exc:
+        raise HTTPException(502, str(exc)[:600]) from exc
+
+
+async def _open_train(spec: TrainSpec, result: TrainResult) -> None:
+    assert spec.github
+    heads = await trains.subjects(spec.credentials, spec.remote, spec.key, list(result.merged.values()))
+    title = spec.title or trains.merge_message(heads)
+    body = spec.body or "\n".join(f"- {subject}" for subject in heads if subject)
+    result.number, result.url = await github.open_pull_request(spec.credentials, spec.github, result.base, spec.branch, title, body, draft=spec.draft)
+
+
+@app.post("/trains/publish", response_model=TrainResult)
+async def publish_train(spec: TrainSpec, result: TrainResult) -> TrainResult:
+    """Publish exactly the locally checked commit, even if a member branch has moved since."""
+    if not spec.github:
+        raise HTTPException(400, "Missing GitHub repository")
+    try:
+        pushed = await trains.land(TrainLandSpec(credentials=spec.credentials, key=spec.key, remote=spec.remote, base=spec.branch, head_sha=result.head_sha))
+        if not pushed.ok:
+            raise WorkspaceError(pushed.detail)
+        await _open_train(spec, result)
         return result
     except (WorkspaceError, ValueError, OSError) as exc:
         raise HTTPException(502, str(exc)[:600]) from exc
@@ -812,6 +849,16 @@ async def remove_files(body: ProjectFiles) -> CheckResult:
     except (WorkspaceError, OSError) as exc:
         return CheckResult(ok=False, detail=str(exc)[:400])
     return CheckResult(ok=True, detail=f"{removed} folder{'' if removed == 1 else 's'} removed")
+
+
+@app.post("/files/move", response_model=CheckResult)
+async def move_files(body: FolderMoves) -> CheckResult:
+    """Folders of a renamed project or repository get their new names: all of them, or none."""
+    try:
+        moved = await asyncio.to_thread(move_folders, body.moves)
+    except (WorkspaceError, OSError) as exc:
+        return CheckResult(ok=False, detail=str(exc)[:400])
+    return CheckResult(ok=True, detail=f"{moved} folder{'' if moved == 1 else 's'} moved")
 
 
 class GitHubCheck(BaseModel):

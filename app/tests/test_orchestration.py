@@ -594,6 +594,49 @@ def test_compression_resets_session_and_carries_memory(client, project):
     assert runner(client).specs[-1].resume_session_id is not None
 
 
+def test_a_chat_starts_while_the_summary_is_made_and_loses_nothing(client, project):
+    pid = project["id"]
+    dev = make_dev(client, pid, context_limit_tokens=5000, keep_recent_messages=1)
+    fake = runner(client)
+    chat(client, dev["id"], "SAY first answer")
+    wait_for(lambda: idle(client, pid))
+    fake.summary_hold = True
+    chat(client, dev["id"], "SAY grown\nCONTEXT 6000")  # past the limit, below the hard limit (7500)
+    wait_for(lambda: idle(client, pid) and fake.completions)
+    chat(client, dev["id"], "SAY in between")  # starts at once, in the old session
+    wait_for(lambda: idle(client, pid) and len(fake.specs) == 3)
+    assert fake.specs[-1].resume_session_id is not None
+    assert conversation(client, dev["id"])["compressions"] == 0
+    fake.summary_hold = False
+    wait_for(lambda: conversation(client, dev["id"])["compressions"] == 1)  # taken over while the agent is free
+    chat(client, dev["id"], "SAY after")
+    wait_for(lambda: idle(client, pid) and len(fake.specs) == 4)
+    spec = fake.specs[-1]
+    assert spec.resume_session_id is None and "SUMMARY #1" in spec.system_prompt
+    # What was said while the summary was made is not in it: the new session gets it verbatim, without another summary.
+    assert "grown" in spec.prompt and "SAY in between" in spec.prompt and "in between" in spec.prompt.split("SAY in between", 1)[1]
+    assert len(fake.completions) == 1
+
+
+def test_past_the_hard_limit_the_next_turn_waits_for_the_summary_and_says_so(client, project):
+    pid = project["id"]
+    dev = make_dev(client, pid, context_limit_tokens=5000, keep_recent_messages=1)
+    fake = runner(client)
+    chat(client, dev["id"], "SAY first answer")
+    wait_for(lambda: idle(client, pid))
+    fake.summary_hold = True
+    chat(client, dev["id"], "SAY grown\nCONTEXT 9000")  # past the hard limit
+    wait_for(lambda: idle(client, pid) and fake.completions)
+    chat(client, dev["id"], "SAY next")
+    wait_for(lambda: agents_by_slug(client, pid)["dev"]["waits_for"] == "summary")
+    assert agents_by_slug(client, pid)["dev"]["status"] == "queued" and len(fake.specs) == 2
+    fake.summary_hold = False
+    wait_for(lambda: idle(client, pid) and len(fake.specs) == 3)
+    spec = fake.specs[-1]
+    assert spec.resume_session_id is None and "SUMMARY #1" in spec.system_prompt
+    assert agents_by_slug(client, pid)["dev"]["waits_for"] is None
+
+
 def test_no_compression_below_base_context(client, project):
     """A limit below the fixed base context must not compress (and reset the session) every turn."""
     pid = project["id"]
@@ -750,6 +793,30 @@ def test_user_decision_answer_reaches_the_manager(client, project):
     assert detail["open_decisions"] == 0
     assert "Airy — but darker" in detail["comments"][-1]["body"] and detail["comments"][-1]["author_kind"] == "user"
     assert client.post(f"/api/decisions/{decision['id']}/answer", json={"option_index": 0}).status_code == 409
+
+
+def test_open_decision_gets_no_second_user_action(client, project):
+    pid = project["id"]
+    manager = agents_by_slug(client, pid)["manager"]
+    ticket, attachment_id = decision_ticket(client, pid)
+    other = client.post(f"/api/projects/{pid}/tasks", json={"title": "Other"}).json()
+    request_decision(client, pid, manager["id"], ticket["number"], attachment_id)
+    results = lambda: [m["meta"].get("result") for m in conversation(client, manager["id"])["messages"] if m["kind"] == "tool"]  # noqa: E731
+    assert "no user_action needed" in results()[-1]
+
+    change = {"number": ticket["number"], "status": "review", "user_action": "Decide the layout"}
+    chat(client, manager["id"], f"TOOL update_task {json.dumps(change)}")
+    wait_for(lambda: idle(client, pid) and len(results()) == 2)
+    assert f"user_action not set for #{ticket['number']}" in results()[-1]
+    detail = client.get(f"/api/tasks/{ticket['id']}").json()
+    assert detail["status"] == "review" and detail["user_action"] == ""
+
+    shared = {"changes": [{"number": n, "user_action": "Test it on a phone"} for n in (ticket["number"], other["number"])]}
+    chat(client, manager["id"], f"TOOL update_tasks {json.dumps(shared)}")
+    wait_for(lambda: idle(client, pid) and len(results()) == 3)
+    assert f"user_action not set for #{ticket['number']}" in results()[-1]
+    assert client.get(f"/api/tasks/{ticket['id']}").json()["user_action"] == ""
+    assert client.get(f"/api/tasks/{other['id']}").json()["user_action"] == "Test it on a phone"
 
 
 def test_decision_answer_needs_content_and_a_known_option(client, project):
@@ -1107,6 +1174,36 @@ def test_session_cost_totals_are_not_counted_twice(client, project, monkeypatch)
     costs = [r["cost_usd"] for r in runs_of(client, project["id"])]
     assert sorted(round(c, 2) for c in costs) == [0.10, 0.15]
     assert round(agents_by_slug(client, project["id"])["manager"]["total_cost_usd"], 2) == 0.25
+
+
+def test_a_lost_session_runs_again_fresh_in_the_same_turn(client, project):
+    pid = project["id"]
+    dev = make_dev(client, pid)
+    chat(client, dev["id"], "SAY first answer")
+    wait_for(lambda: idle(client, pid))
+    chat(client, dev["id"], "LOST_SESSION\nSAY second answer")
+    wait_for(lambda: idle(client, pid))
+    lost, fresh = runner(client).specs[-2:]
+    assert lost.resume_session_id and fresh.resume_session_id is None and lost.run_id == fresh.run_id
+    assert "first answer" in fresh.prompt and "SAY second answer" in fresh.prompt  # recent messages and the new one
+    assert [r["status"] for r in runs_of(client, pid, agent_id=dev["id"])] == ["succeeded", "succeeded"]
+    conv = conversation(client, dev["id"])
+    assert not [m for m in conv["messages"] if m["kind"] == "error"] and conv["messages"][-1]["content"] == "second answer"
+    assert conv["provider_session_id"] == f"session-{fresh.run_id}"
+
+
+def test_a_turn_that_moves_its_agent_to_another_provider_keeps_no_old_session(client, project):
+    pid = project["id"]
+    dev = make_dev(client, pid)
+    chat(client, dev["id"], "HOLD\nSAY done")
+    wait_for(lambda: runner(client).active)
+    assert client.patch(f"/api/agents/{dev['id']}", json={"provider": "codex"}).status_code == 200
+    runner(client).released = True
+    wait_for(lambda: idle(client, pid))
+    assert conversation(client, dev["id"])["provider_session_id"] is None
+    chat(client, dev["id"], "SAY on codex")
+    wait_for(lambda: idle(client, pid) and len(runner(client).specs) == 2)
+    assert runner(client).specs[-1].provider == "codex" and runner(client).specs[-1].resume_session_id is None
 
 
 def test_disabling_an_agent_cancels_its_waiting_work(client, project):
@@ -1613,20 +1710,28 @@ def test_a_busy_agent_reads_a_chat_message_right_away_and_answers_it_next(client
     assert answered["read_at"] is None and sent["created_at"] >= answered["started_at"] >= waiting["created_at"]
 
 
-def test_a_waiting_chat_message_is_shown_where_the_busy_agent_read_it(client, project):
+def test_a_chat_message_the_busy_agent_got_is_answered_in_that_turn_only(client, project):
+    """#219: told about a chat message mid-turn, the agent answered it there, and its own turn answered it once more."""
     pid = project["id"]
     dev = make_dev(client, pid)
-    chat(client, dev["id"], "HOLD" + chr(10) + "TOOL list_tasks" + chr(10) + "SAY done with the old work")
+    chat(client, dev["id"], "HOLD" + chr(10) + "TOOL list_tasks" + chr(10) + "READ" + chr(10) + "SAY the answer")
     wait_for(lambda: runs_of(client, pid, agent_id=dev["id"])[0]["status"] == "running")
-    waiting = client.post(f"/api/agents/{dev['id']}/messages", json={"text": "SAY from the user"}).json()
-    assert waiting["status"] == "queued" and waiting["read_at"] is None  # at the bottom of the chat until it is read
+    waiting = client.post(f"/api/agents/{dev['id']}/messages", json={"text": "a question"}).json()
+    assert waiting["status"] == "queued" and waiting["read_at"] is None  # at the bottom of the chat until the agent gets it
+    ((_, text),) = runner(client).notices
+    assert "The user just wrote to you: a question" in text and "Answer it in this turn" in text
     runner(client).released = True  # the agent's step ends: that is where it gets the message
     wait_for(lambda: idle(client, pid))
+    assert len(runner(client).specs) == 1  # no turn of its own
     answered = next(r for r in runs_of(client, pid) if r["id"] == waiting["id"])
-    assert answered["read_at"] is not None and waiting["created_at"] <= answered["read_at"] <= answered["started_at"]
+    assert answered["status"] == "succeeded" and answered["read_at"] is not None
     messages = conversation(client, dev["id"])["messages"]
-    sent = next(m for m in messages if m["content"] == "SAY from the user")
-    assert sent["created_at"] == answered["read_at"]  # above what the agent wrote after reading it, although its own turn began later
+    asked = next(i for i, m in enumerate(messages) if m["content"] == "a question")
+    reply = next(i for i, m in enumerate(messages) if m["role"] == "assistant" and m["kind"] == "text" and "the answer" in m["content"])
+    assert messages[asked]["run_id"] == waiting["id"] and asked < reply  # shown with the user's message, above the answer
+    chat(client, dev["id"], "SAY next")  # a later message has its own turn again
+    wait_for(lambda: idle(client, pid))
+    assert len(runner(client).specs) == 2
 
 
 def waiting_started(client, pid, run_id):
@@ -1802,6 +1907,39 @@ def test_manager_sets_parallel_agents_within_the_users_limit(client, project):
     chat(client, manager["id"], 'TOOL set_parallel_agents {"count": 2}')
     wait_for(lambda: idle(client, pid))
     assert client.get(f"/api/projects/{pid}").json()["parallel_agents"] == 5
+
+
+def test_the_agent_limit_counts_team_members_and_tells_the_manager_once(client, project):
+    from sqlalchemy import select
+
+    from plainboard.db import sessionmaker
+    from plainboard.models import InboxItem
+
+    pid = project["id"]
+    manager = agents_by_slug(client, pid)["manager"]
+
+    async def updates() -> list[str]:
+        async with sessionmaker()() as s:
+            return list(await s.scalars(select(InboxItem.text).where(InboxItem.agent_id == manager["id"], InboxItem.text.contains("agent limit"))))
+
+    assert client.get(f"/api/projects/{pid}").json()["agent_limit"] is None
+    assert client.patch(f"/api/projects/{pid}", json={"agent_limit": 1}).json()["agent_limit"] == 1
+    make_dev(client, pid)  # the manager does not count
+    resp = client.post(f"/api/projects/{pid}/agents", json={"name": "QA", "role": "Tester"})
+    assert resp.status_code == 409 and "Limit of 1 agents reached" in resp.json()["detail"]
+    chat(client, manager["id"], 'TOOL create_agent {"name": "QA", "role": "Tester", "description": "Tests"}\nTOOL get_project')
+    wait_for(lambda: idle(client, pid))
+    results = [m["meta"]["result"] for m in conversation(client, manager["id"])["messages"] if m["kind"] == "tool"]
+    assert any("Limit of 1 agents reached" in r for r in results) and any("Agent limit: 1 of 1 team members" in r for r in results)
+    assert client.portal.call(updates) == []
+
+    # Lowered below the team: the manager is told once, with its next turn, and not again for the same limit.
+    client.patch(f"/api/projects/{pid}", json={"agent_limit": 0})
+    client.patch(f"/api/projects/{pid}", json={"agent_limit": 0})
+    told = client.portal.call(updates)
+    assert len(told) == 1 and "now 0 team members, it has 1" in told[0]
+    client.patch(f"/api/projects/{pid}", json={"agent_limit": None})
+    make_dev(client, pid, name="QA")
 
 
 def test_the_limit_of_parallel_agents_counts_per_project(client, project):

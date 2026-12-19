@@ -121,6 +121,22 @@ async def test_a_branch_lands_only_with_the_commit_its_review_approved(remote, t
     assert (trains.folder("p1-r1") / "a.txt").read_text() == "one\n"  # nothing of feat-a is on the train
 
 
+async def test_only_a_new_combination_needs_a_quick_check_before_github(remote, monkeypatch):
+    checked = list(heads(remote).values())
+    stacked = await trains.assemble(spec(remote, ["feat-b", "feat-d"], checked_heads=checked))
+    assert not stacked.needs_quick_check  # same tree as feat-d despite the new merge commits
+    train = spec(remote, ["feat-a", "feat-b"], checked_heads=checked, github="acme/api")
+
+    async def open_pr(*args, **kwargs):
+        return 42, "url"
+
+    monkeypatch.setattr(github, "open_pull_request", open_pr)
+    result = await main.assemble_train(train)
+    assert result.needs_quick_check and result.number is None and train.branch not in heads(remote)
+    published = await main.publish_train(train, result)
+    assert published.number == 42 and heads(remote)[train.branch] == result.head_sha
+
+
 async def test_a_checked_train_is_pushed_to_the_base_branch_and_its_branches_are_removed(remote):
     result = await trains.assemble(spec(remote, ["feat-a", "feat-b"]))
     state = await trains.start_check(TrainCheckSpec(credentials=Credentials(), key="p1-r1", id="ab12", command="test -f b.txt && grep -q 'from a' a.txt && echo checked"))
@@ -170,6 +186,7 @@ class FakeGh:
         method = next(a for a in args if a in ("--merge", "--rebase", "--squash"))
         assert args[args.index("--match-head-commit") + 1]  # only the train's checked commit is merged
         self.calls.append(method)
+        self.subject = args[args.index("--subject") + 1] if "--subject" in args else None
         if method == "--rebase":
             raise WorkspaceError("gh pr failed: GraphQL: This branch can't be rebased (mergePullRequest)")
         git(self.work, "fetch", "-q", "origin")
@@ -216,6 +233,7 @@ async def test_a_train_on_a_base_that_moved_is_squashed_last_and_what_builds_on_
     landed = await main.github_merge(merge_request(remote, result, restack=["feat-d", "feat-c", "gone"]))
     # Not a fast-forward any more; no merge commits allowed; the rebase cannot replay it: squashed.
     assert landed.ok and fake.calls == ["--rebase", "--squash"] and landed.detail == "squash; moved onto it: feat-d"
+    assert fake.subject == "Merge 2 changes"  # its own subject, not GitHub's "… (#7)", and no branch names
     after = heads(remote)
     assert after["feat-c"] == before["feat-c"]  # does not build on the train
     # d was built on b: only its own commit is on top of the squash now, and it merges without a conflict.
@@ -303,3 +321,37 @@ async def test_tags_come_newest_first_and_a_new_one_with_its_changes_since_the_o
     assert "-0.1.0-beta.2" in new.diff and "+0.1.0-beta.3" in new.diff and "yarn.lock" not in new.diff and not later.tags[1].diff
     log = await trains.commit_log(GitLogSpec(credentials=Credentials(), key="p1-r1", remote=RepoSpec(name="api", url=str(remote)), diffs=2))
     assert "+0.1.0-beta.3" in log.commits[1].diff and log.commits[0].diff == "" and log.commits[2].diff == ""
+
+
+async def test_the_build_folder_of_a_trains_clone_stays_warm_between_trains_and_goes_after_a_week(remote):
+    """Seen in production: every check run built the whole workspace anew, because the clean before each train took cargo's target."""
+    import os
+    import time
+
+    await trains.assemble(spec(remote, ["feat-a"]))
+    clone = trains.folder("p1-r1")
+    (clone / "target").mkdir()
+    (clone / "target" / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+    (clone / "target" / "lib.rlib").write_text("built")
+    (clone / "scratch").mkdir()
+    (clone / "scratch" / "left.txt").write_text("x")
+    await trains.assemble(spec(remote, ["feat-b"]))
+    assert (clone / "target" / "lib.rlib").exists() and not (clone / "scratch").exists()  # only what its tool marked as its cache stays
+    week = time.time() - trains.WARM_DAYS * 86400 - 60
+    os.utime(clone / "target" / "CACHEDIR.TAG", (week, week))
+    await trains.assemble(spec(remote, ["feat-a"]))
+    assert not (clone / "target").exists()
+
+
+async def test_a_landed_branch_is_merged_with_its_head_commits_subject_and_the_log_tells_its_commits_from_the_base_branchs_own(remote, tmp_path):
+    from plainboard_protocol import GitLogSpec
+
+    result = await trains.assemble(spec(remote, ["feat-d"]))  # d builds on b: both commits come with it
+    landed = await trains.land(TrainLandSpec(credentials=Credentials(), key="p1-r1", remote=RepoSpec(name="api", url=str(remote)), base="main", head_sha=result.head_sha))
+    assert landed.ok
+    assert git(remote, "log", "-1", "--format=%s", "main") == "Merge: work on feat-d"  # what it changes, never the branch's name
+    log = await trains.commit_log(GitLogSpec(credentials=Credentials(), key="p1-r1", remote=RepoSpec(name="api", url=str(remote))))
+    by_message = {c.message: c for c in log.commits}  # merges are left out
+    assert set(by_message) == {"work on feat-d", "work on feat-b", "start"}
+    assert by_message["work on feat-d"].parents == [by_message["work on feat-b"].sha]
+    assert [by_message[m].mainline for m in ("work on feat-d", "work on feat-b", "start")] == [False, False, True]

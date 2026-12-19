@@ -30,7 +30,7 @@ def name_from_url(url: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.") or "repo"
 
 
-def _validate_name(name: str) -> str:
+def validate_name(name: str) -> str:
     if not NAME_PATTERN.match(name) or name in (".", ".."):
         raise ServiceError(f"Invalid repository name '{name}': use letters, digits, '.', '-' or '_' (it becomes a folder name)")
     return name
@@ -122,7 +122,7 @@ async def _check_approvers(session: AsyncSession, repo: Repository) -> None:
         raise ServiceError("Required approvers need a GitHub token to read the reviews: add one in the project settings first.")
 
 
-async def _check_unique(session: AsyncSession, project_id: int, name: str, exclude_id: int | None = None) -> None:
+async def check_unique(session: AsyncSession, project_id: int, name: str, exclude_id: int | None = None) -> None:
     q = select(Repository.id).where(Repository.project_id == project_id, Repository.name == name)
     if exclude_id:
         q = q.where(Repository.id != exclude_id)
@@ -138,8 +138,8 @@ async def create(session: AsyncSession, project_id: int, data: RepositoryCreate)
     url = data.url.strip()
     if not url:
         raise ServiceError("Repository URL is required")
-    name = _validate_name((data.name or name_from_url(url)).strip())
-    await _check_unique(session, project_id, name)
+    name = validate_name((data.name or name_from_url(url)).strip())
+    await check_unique(session, project_id, name)
     repo = Repository(
         project_id=project_id, name=name, url=url, default_branch=data.default_branch or None, description=data.description, check_command=data.check_command.strip(), quick_check_command=data.quick_check_command.strip(), land_first=data.land_first, review_gate=data.review_gate, required_approvers=_approvers(data.required_approvers), release_branch=data.release_branch.strip(), tidy_branches=data.tidy_branches, check_target_seconds=data.check_target_seconds, auth=data.auth
     )
@@ -175,8 +175,8 @@ async def update(session: AsyncSession, repo: Repository, data: RepositoryUpdate
     if not keep_access and _keeps_access(repo, fields, access, new_ssh_key):
         raise ServiceError("Only the project's owner or an admin can give a repository with its own access another address. Enter the token or SSH key again along with it.", 403)
     if "name" in fields and fields["name"]:
-        fields["name"] = _validate_name(fields["name"].strip())
-        await _check_unique(session, repo.project_id, fields["name"], exclude_id=repo.id)
+        fields["name"] = validate_name(fields["name"].strip())
+        await check_unique(session, repo.project_id, fields["name"], exclude_id=repo.id)
     for key, value in fields.items():
         if key == "default_branch":
             value = value or None

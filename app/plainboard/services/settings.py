@@ -64,6 +64,8 @@ SETTINGS: dict[str, SettingDef] = {
     # working unless the admin also switches them off (``own_accounts_off``, permissions.switched_off), reversibly.
     "own_accounts": SettingDef(True),
     "own_accounts_off": SettingDef(False),
+    # Dashboards (#217) may fetch HTTP sources from private addresses (the local network, this machine).
+    "dashboards_private_http": SettingDef(False),
     "update_check": SettingDef(True),  # ask now and then whether a newer PlainBoard exists
     # The admin has gone through the basic settings once (the set-up in the browser). Until then the UI asks for them.
     "setup_done": SettingDef(False),
@@ -98,6 +100,7 @@ SETTINGS: dict[str, SettingDef] = {
     "telegram_state": SettingDef(None, managed=True, private=True),
     "telegram_web_url": SettingDef(""),  # where people open PlainBoard: the links in messages lead there
     "telegram_public_url": SettingDef(""),  # public HTTPS address of the Mini App (#26); "": no app button
+    "public_origin": SettingDef("", managed=True),  # where people open PlainBoard (seen in the inbox): the address scripts send signals to
 }
 
 

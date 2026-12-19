@@ -8,7 +8,7 @@ import time
 from collections.abc import AsyncIterator
 
 import httpx
-from plainboard_protocol import GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, ProjectFiles, TidyResult, TidySpec, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CompletionResult, CompletionSpec, Credentials, DeleteSpec, JobPort, JobSpec, JobState, LeftoverResult, LeftoverSpec, JobTiming, LimitsEvent, MachineUsage, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, PullRequestCheck, PullRequestComment, PullRequestState, RepoSpec, RunEvent, RunSpec, SkillFetch, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamState, parse_event
+from plainboard_protocol import FolderMoves, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, ProjectFiles, TidyResult, TidySpec, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CompletionResult, CompletionSpec, Credentials, DeleteSpec, JobPort, JobSpec, JobState, LeftoverResult, LeftoverSpec, JobTiming, LimitsEvent, MachineUsage, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, PullRequestCheck, PullRequestComment, PullRequestState, RepoSpec, RunEvent, RunSpec, SkillFetch, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamState, parse_event
 
 from ..services.errors import ServiceError
 
@@ -164,6 +164,14 @@ class RunnerClient:
     async def job_listening(self, ids: list[str]) -> dict[str, list[int]]:
         """Every port these jobs listen on, web server or not (who may open a preview): job id -> ports."""
         return (await self._post_job("/jobs/listening", ids)).json()
+
+    async def job_output(self, runner_id: str, limit: int | None = None) -> str | None:
+        """The end of a job's output so far (``limit`` bytes at most); None: the runner no longer knows the job."""
+        return (await self._post_job(f"/jobs/{runner_id}/output" + (f"?limit={limit}" if limit else ""), {})).json()["text"]
+
+    async def forget_job(self, runner_id: str) -> None:
+        """An ended job and its log go at once (a dashboard's script, #217), not after the retention."""
+        await self._post_job(f"/jobs/{runner_id}/forget", {})
 
     async def stop_job(self, runner_id: str) -> bool:
         return (await self._post_job(f"/jobs/{runner_id}/stop", {})).json()["stopped"]
@@ -463,6 +471,18 @@ class RunnerClient:
             return CheckResult(ok=False, detail=resp.text[:300])
         return CheckResult.model_validate(resp.json())
 
+    async def move_files(self, spec: FolderMoves) -> CheckResult:
+        """``ok=False``: nothing moved. Raises RunnerError when it is not known (no answer)."""
+        try:
+            resp = await self._client.post("/files/move", json=spec.model_dump(mode="json"), timeout=120)
+        except httpx.HTTPError as exc:
+            raise RunnerError(unreachable(exc)) from exc
+        if resp.status_code == 404:
+            return CheckResult(ok=False, detail="The runner is too old to rename folders: update it first.")
+        if resp.status_code >= 400:
+            return CheckResult(ok=False, detail=resp.text[:300])
+        return CheckResult.model_validate(resp.json())
+
     async def github_repos(self, credentials: Credentials) -> dict:
         try:
             resp = await self._client.post("/github/repos", json=credentials.model_dump(mode="json"), timeout=120)
@@ -558,6 +578,10 @@ class RunnerClient:
     async def assemble_train(self, spec: TrainSpec) -> TrainResult:
         """Merge finished branches into one train (one check run for all of them)."""
         return TrainResult.model_validate((await self._github("/trains", spec.model_dump(mode="json"), 900)).json())
+
+    async def publish_train(self, spec: TrainSpec, result: TrainResult) -> TrainResult:
+        body = {"spec": spec.model_dump(mode="json"), "result": result.model_dump(mode="json")}
+        return TrainResult.model_validate((await self._github("/trains/publish", body, 400)).json())
 
     async def check_train(self, spec: TrainCheckSpec) -> JobState:
         """Start the repository's check command on the assembled train; poll it with ``job_status``."""

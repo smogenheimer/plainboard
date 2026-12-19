@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
-import { ArrowUp, ChevronDown, CircleHelp, Eye, EyeOff, Loader2, Maximize2, MoreHorizontal, Paperclip, Square, Trash2, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronDown, CircleHelp, Eye, EyeOff, Loader2, Maximize2, MoreHorizontal, Paperclip, Square, Trash2, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { api, errorMessage } from "../../api/client";
@@ -23,6 +23,7 @@ import { AskDialog } from "./AskDialog";
 import { LimitsRing } from "./LimitsRing";
 import { CHAT_ROW, Head, MessageItem, usePeople, writtenParts } from "./MessageItem";
 import { StoppingAgents } from "./StoppingAgents";
+import { dragsFiles, droppedFiles } from "../../lib/drag";
 
 const GROUP_MS = 5 * 60_000;
 
@@ -58,6 +59,9 @@ export function ChatPanel({
   const anchor = useRef<{ row: Element; fromEnd: number } | null>(null);
   const rest = useRef(0);
   const fetchingOlder = useRef(false);
+  // Far enough up, a button leads back to the end. What the agent wrote since one left the end counts on it.
+  const [away, setAway] = useState(false);
+  const [seenId, setSeenId] = useState<number | null>(null);
   const [details, setDetails] = useStored<boolean>("plainboard.chatDetails", false);
   const [files, setFiles] = useDraftFiles(`chat:${agentId}`);
   const [seed, setSeed] = useState<{ text: string; n: number } | null>(null);
@@ -77,16 +81,25 @@ export function ChatPanel({
   // A turn that a pause, an absent runner or a switched-off agent holds: say what, else it only looks stuck (#22).
   const hold = activeRuns.find((r) => r.hold)?.hold ?? null;
   const messages = conversation.data?.messages ?? [];
-  // Sent messages the server has (by the sender's key): the outbox lets go of them, also before or
-  // without the answer to their request (#179).
+  // Sent messages the chat shows (by the sender's key): the outbox lets go of them, also before or
+  // without the answer to their request (#179). Only what is shown counts: until then the message
+  // stands below as on its way, so it never leaves the view for a moment (#233).
   const arrivedKeys = [
-    ...(runs.data ?? []).filter((r) => r.agent_id === agentId).flatMap((r) => r.parts ?? []),
+    ...queued.flatMap((r) => r.parts ?? []),
     ...messages.flatMap((m) => (m.role === "user" && Array.isArray(m.meta?.parts) ? (m.meta.parts as ChatPart[]) : [])),
   ]
     .map((p) => p.key)
     .filter((key): key is string => !!key)
     .join(" ");
   const arrived = useMemo(() => new Set(arrivedKeys ? arrivedKeys.split(" ") : []), [arrivedKeys]);
+  // What one sent stands in the chat at once, while it is still on its way: uploading its files, or in
+  // the outbox until the chat shows it as the server has it.
+  const { items: outbox } = useChatOutbox(me?.id ?? 0, agentId, () => qc.invalidateQueries({ queryKey: qk.runs(project.id) }));
+  const [uploading, setUploading] = useState<{ text: string; files: number } | null>(null);
+  const outgoing = [
+    ...outbox.filter((i) => !i.error && !arrived.has(i.key)).map((i) => ({ key: i.key, text: i.text, files: i.attachment_ids.length })),
+    ...(uploading ? [{ key: "uploading", ...uploading }] : []),
+  ];
   // A message the agent has not read yet stays at the very bottom, below whatever the agent still
   // writes, in the order it was sent. Once read it takes its place: at the time it was read, above
   // what the agent wrote after that. (By time, not by id: a busy agent can read a message and react
@@ -101,9 +114,24 @@ export function ChatPanel({
   // What the agent writes in one go reads as one answer: the name stands on its first part only.
   const said = (m: (typeof messages)[number] | null) => !!m && m.role !== "user" && (m.kind === "text" || m.kind === "files");
   const shown = timeline.filter(({ message }) => !message || details || (message.kind !== "tool" && message.kind !== "summary"));
+  // What the agent writes before it still uses a tool in the same turn is a step on the way, not its
+  // answer (#208): it stays readable, but set apart from the answer that ends the turn.
+  const interim = useMemo(() => {
+    const ids = new Set<number>();
+    const toolLater = new Set<number>();
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.run_id == null) continue;
+      if (m.kind === "tool") toolLater.add(m.run_id);
+      else if (m.kind === "text" && m.role === "assistant" && toolLater.has(m.run_id)) ids.add(m.id);
+    }
+    return ids;
+  }, [messages]);
   const follows = new Set(
     shown.filter((item, i) => i > 0 && said(item.message) && said(shown[i - 1].message) && item.at - shown[i - 1].at < GROUP_MS).map((item) => item.message!.id),
   );
+  // Why its turn has not started yet, when the app knows more than "waiting".
+  const waitingText = agent?.waits_for ? t(`chat.waits.${agent.waits_for}`, { name: agent.name }) : t("chat.waiting", { name: agent?.name ?? "" });
   // Works only until the agent's turn starts; if it just did, the refreshed list shows the message as sent.
   const deleteWaiting = (runId: number, part?: number) =>
     api
@@ -121,7 +149,7 @@ export function ChatPanel({
           avatar={p.author ? <Avatar name={p.author} person={people.get(p.author.toLowerCase())} /> : undefined}
         >
           <span className="mk mk-plan self-center" />
-          <span className="min-w-0 flex-1 truncate text-fg-3">{t(r.read_at ? "chat.readWaiting" : "chat.waiting", { name: agent?.name ?? "" })}</span>
+          <span className="min-w-0 flex-1 truncate text-fg-3">{r.read_at ? t("chat.readWaiting", { name: agent?.name ?? "" }) : waitingText}</span>
           {!r.read_at && (
             <IconButton label={t("chat.deleteWaiting")} onClick={() => deleteWaiting(r.id, p.id)} className="-my-1 self-center">
               <Trash2 className="size-4" />
@@ -175,7 +203,7 @@ export function ChatPanel({
     anchor.current = row ? { row, fromEnd: inner.getBoundingClientRect().bottom - row.getBoundingClientRect().top } : null;
   };
 
-  useLayoutEffect(keepView, [messages, streaming, queued.length, agentId, activeRuns.length]);
+  useLayoutEffect(keepView, [messages, streaming, queued.length, agentId, activeRuns.length, outgoing.length]);
 
   // Heights also change on their own: pictures load, diagrams render, details open.
   useEffect(() => {
@@ -188,6 +216,8 @@ export function ChatPanel({
 
   useLayoutEffect(() => {
     stickToBottom.current = true;
+    setAway(false);
+    setSeenId(null);
     if (scroller.current) scroller.current.scrollTop = 0;
   }, [agentId]);
 
@@ -220,6 +250,9 @@ export function ChatPanel({
     const el = scroller.current;
     if (!el) return;
     stickToBottom.current = -el.scrollTop < 80;
+    setAway(-el.scrollTop > Math.max(400, el.clientHeight));
+    if (stickToBottom.current) setSeenId(null);
+    else if (seenId === null) setSeenId(messages[messages.length - 1]?.id ?? 0);
     // Back at the bottom, what was loaded far above is let go again: it comes back the same way.
     const conv = conversation.data;
     if (stickToBottom.current && conv && conv.messages.length > 400 && !fetchingOlder.current)
@@ -229,19 +262,21 @@ export function ChatPanel({
     loadOlder();
   };
 
+  const toEnd = () => scroller.current?.scrollTo({ top: 0, behavior: "smooth" });
+
   if (!agent) return null;
+  const newCount = seenId === null ? 0 : messages.filter((m) => m.id > seenId && said(m)).length;
   // On the full page, keep a comfortable reading width.
   const membersOff = !!agent && !agent.is_manager && !!settings.data && !settings.data.values.member_chat;
   const column = variant === "page" ? "mx-auto w-full max-w-3xl" : "";
   const contextText = `${formatTokens(conversation.data?.context_tokens ?? agent.context_tokens)} / ${formatTokens(agent.context_limit_tokens)}`;
-  const hasFiles = (e: DragEvent) => e.dataTransfer.types.includes("Files");
   const onDragOver = (e: DragEvent) => {
-    if (hasFiles(e)) e.preventDefault();
+    if (dragsFiles(e)) e.preventDefault();
   };
   const onDrop = (e: DragEvent) => {
-    if (!hasFiles(e)) return;
+    if (!dragsFiles(e)) return;
     e.preventDefault();
-    if (agent.enabled) setFiles((cur) => [...cur, ...Array.from(e.dataTransfer.files)]);
+    if (agent.enabled) setFiles((cur) => [...cur, ...droppedFiles(e)]);
   };
 
   return (
@@ -277,6 +312,7 @@ export function ChatPanel({
         {onClose && <ChatPanelToggle where="chat" />}
       </header>
 
+      <div className="relative flex min-h-0 flex-1 flex-col">
       <div ref={scroller} onScroll={onScroll} className="scroll-thin flex min-h-0 flex-1 flex-col-reverse overflow-x-hidden overflow-y-auto [overflow-anchor:none]">
         <div ref={content} className={clsx(column, "mb-auto")}>
         {conversation.isLoading && (
@@ -289,11 +325,11 @@ export function ChatPanel({
             <Spinner />
           </div>
         )}
-        {!conversation.isLoading && messages.length === 0 && !queued.length && (
+        {!conversation.isLoading && messages.length === 0 && !queued.length && !outgoing.length && (
           <ChatIntro isManager={agent.is_manager} onPick={canWrite && agent.enabled ? (text) => setSeed((last) => ({ text, n: (last?.n ?? 0) + 1 })) : undefined} />
         )}
         {timeline.map(({ message, run: r }) =>
-          message ? <MessageItem key={message.id} message={message} agent={agent} details={details} follows={follows.has(message.id)} /> : r && waitingRow(r),
+          message ? <MessageItem key={message.id} message={message} agent={agent} details={details} follows={follows.has(message.id)} interim={interim.has(message.id)} /> : r && waitingRow(r),
         )}
         {hold && !running && (
           <div data-part="hold" role="status" className={clsx(CHAT_ROW, "bg-sunk text-muted")}>
@@ -328,7 +364,42 @@ export function ChatPanel({
           </div>
         )}
         {unread.map(waitingRow)}
+        {outgoing.map((o) => (
+          <div key={`out-${o.key}`} data-part="msg" data-role="queued" className={clsx(CHAT_ROW, "bg-sunk")}>
+            <Head name={me?.name || t("chat.you")} avatar={me?.name ? <Avatar name={me.name} person={people.get(me.name.toLowerCase())} /> : undefined}>
+              <Loader2 className="size-4 shrink-0 self-center text-fg-3 motion-safe:animate-spin" />
+              <span className="min-w-0 flex-1 truncate text-fg-3">{t("chat.sending")}</span>
+            </Head>
+            {o.text && <div className="break-words whitespace-pre-wrap text-fg-2">{o.text}</div>}
+            {o.files > 0 && (
+              <span className="mt-1 flex items-center gap-1 text-fg-3">
+                <Paperclip className="size-4" />
+                {t("chat.fileCount", { count: o.files })}
+              </span>
+            )}
+          </div>
+        ))}
         </div>
+      </div>
+      {(away || newCount > 0) && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-3">
+          <div className={clsx(column, "flex justify-end px-3")}>
+            <IconButton
+              data-part="chat-to-end"
+              label={newCount ? t("chat.toEndNew", { count: newCount }) : t("chat.toEnd")}
+              onClick={toEnd}
+              className="pointer-events-auto relative size-10! rounded-full! bg-bg text-fg-2 shadow-lg ring-1 ring-line-2 touch:size-11!"
+            >
+              <ArrowDown className="size-5" />
+              {newCount > 0 && (
+                <span className="absolute -top-1.5 -right-1.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-fg px-1 text-xs font-bold text-bg tabular-nums">
+                  {newCount > 99 ? "99+" : newCount}
+                </span>
+              )}
+            </IconButton>
+          </div>
+        </div>
+      )}
       </div>
 
       {membersOff ? (
@@ -349,7 +420,9 @@ export function ChatPanel({
           activeRuns.length > 0
             ? running && copying
               ? t("chat.copying", { name: agent.name, done: copying.done, total: copying.total })
-              : t(running ? "chat.working" : "chat.waiting", { name: agent.name })
+              : running
+                ? t("chat.working", { name: agent.name })
+                : waitingText
             : agent.running_jobs > 0
               ? t("chat.jobsRunning", { count: agent.running_jobs })
               : undefined
@@ -359,6 +432,7 @@ export function ChatPanel({
         files={files}
         onFilesChange={setFiles}
         arrived={arrived}
+        onUploading={setUploading}
       />
       )}
     </div>
@@ -527,6 +601,7 @@ function Composer({
   files,
   onFilesChange,
   arrived,
+  onUploading,
 }: {
   /** A text to start from, put into the field when it changes. */
   seed?: { text: string; n: number } | null;
@@ -540,8 +615,10 @@ function Composer({
   runningSince?: string;
   files: File[];
   onFilesChange: (files: File[]) => void;
-  /** Keys of sent messages the server has. */
+  /** Keys of sent messages the chat shows. */
   arrived: Set<string>;
+  /** A message whose files are being uploaded before it goes out; null when done. */
+  onUploading: (message: { text: string; files: number } | null) => void;
 }) {
   const { t } = useTranslation();
   const { project } = useShell();
@@ -597,6 +674,7 @@ function Composer({
       return;
     }
     setSending(true);
+    onUploading({ text: value, files: pending.length });
     try {
       const form = new FormData();
       for (const file of pending) form.append("files", file, file.name || "pasted.png");
@@ -609,6 +687,7 @@ function Composer({
       setError(errorMessage(err));
     } finally {
       setSending(false);
+      onUploading(null);
     }
   };
 
@@ -643,14 +722,14 @@ function Composer({
     <div className="shrink-0 border-t border-line px-3 pt-2.5 pb-3">
       <div className={className}>
       {error && <p className="mb-2 text-you-fg">{error}</p>}
-      {waiting && outgoing.some((i) => !i.error) && (
+      {waiting && outgoing.some((i) => !i.error && !i.sent) && (
         <div role="status" data-part="outbox" className="mb-2 flex flex-col gap-1">
           <p className="flex items-center gap-2 font-semibold">
             <Loader2 className="size-4 shrink-0 motion-safe:animate-spin" />
             {t("chat.waitingForServer")}
           </p>
           {outgoing
-            .filter((i) => !i.error)
+            .filter((i) => !i.error && !i.sent)
             .map((i) => (
               <div key={i.key} className="flex items-center gap-2 text-fg-2">
                 <span className="min-w-0 flex-1 truncate">{i.text || t("chat.filesOnly", { count: i.attachment_ids.length })}</span>

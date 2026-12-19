@@ -16,14 +16,14 @@ import {
 import { arrayMove, SortableContext, sortableKeyboardCoordinates, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
-import { Archive, Check, ChevronDown, Columns3, Plus, Search } from "lucide-react";
+import { Archive, ArrowDownUp, Check, ChevronDown, Columns3, Plus, Search } from "lucide-react";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../../api/client";
-import { qk, useColumns, useEpics, useTasks } from "../../api/queries";
+import { qk, useColumns, useEpics, useMe, useTasks } from "../../api/queries";
 import type { BoardColumn, Task, TaskStatus } from "../../api/types";
-import { Button, ChatPanelToggle, IconButton, Input, Spinner } from "../../components/ui";
-import { useAutoGrow, useMediaQuery, useStored } from "../../lib/hooks";
+import { Button, ChatPanelToggle, IconButton, Input, Select, Spinner } from "../../components/ui";
+import { useAutoGrow, useMediaQuery, useSharedStored, useStored } from "../../lib/hooks";
 import { useShell } from "../layout/shell-context";
 import { ArchiveDialog } from "./ArchiveDialog";
 import { ColumnsDialog } from "./ColumnsDialog";
@@ -36,7 +36,13 @@ import { useTicketFilter } from "./ticketFilter";
 
 export const STATUSES: TaskStatus[] = ["backlog", "todo", "in_progress", "review", "done"];
 
+/** How cards stand in a column: by their saved position, or the most recently changed first. */
+type BoardOrder = "manual" | "updated";
+const ORDERS: BoardOrder[] = ["manual", "updated"];
+
 const taskKey = (id: number) => `t-${id}`;
+/** In the "updated" order cards never shift aside while one is dragged: only a move to another column counts. */
+const noSorting = () => null;
 /** A drop target: the plain part of a status, or one of its custom columns (#26). */
 const laneKey = (status: TaskStatus, column: BoardColumn | null) => (column ? `k-${column.id}` : `c-${status}`);
 
@@ -67,6 +73,9 @@ export function Board() {
   // Side by side from here; below, the statuses stack and can be folded.
   const columnsLayout = useMediaQuery("(min-width: 768px)");
   const [shut, setShut] = useStored<TaskStatus[]>("plainboard.boardShut", ["backlog", "done"]);
+  const me = useMe();
+  const [order, setOrder] = useSharedStored<BoardOrder>(`plainboard.boardOrder.${me?.id ?? 0}.${project.id}`, "manual");
+  const manual = order !== "updated";
   const [filter, setFilter] = useState("");
   // The label filter (#38), kept per project in this browser.
   const [labelFilter, setLabelFilter] = useStored<string[]>(`plainboard.boardLabels.${project.id}`, []);
@@ -110,12 +119,14 @@ export function Board() {
       const key = laneKey(task.status, columnOf(task));
       byStatus[task.status]?.find((lane) => lane.key === key)?.tasks.push(task);
     }
-    // Done: the most recently finished first; its manual order is ignored.
+    // Manual order: saved positions, but Done the most recently finished first. "updated": the most recently changed first.
     const finished = (task: Task) => Date.parse(task.done_at ?? task.updated_at) || 0;
+    const updated = (a: Task, b: Task) => Date.parse(b.updated_at) - Date.parse(a.updated_at) || b.id - a.id;
     for (const s of STATUSES)
-      for (const lane of byStatus[s]) lane.tasks.sort(s === "done" ? (a, b) => finished(b) - finished(a) || b.id - a.id : (a, b) => a.position - b.position);
+      for (const lane of byStatus[s])
+        lane.tasks.sort(!manual ? updated : s === "done" ? (a, b) => finished(b) - finished(a) || b.id - a.id : (a, b) => a.position - b.position);
     return byStatus;
-  }, [visible, customColumns.data, columnOf]);
+  }, [visible, customColumns.data, columnOf, manual]);
 
   const findTask = (key: string | number) => tasks.data?.find((task) => taskKey(task.id) === key);
   const findLane = (key: string) => STATUSES.flatMap((s) => lanes[s]).find((lane) => lane.key === key);
@@ -145,6 +156,19 @@ export function Board() {
     const { status } = lane;
     const column_id = lane.column?.id ?? null;
     const sameLane = lane.key === laneKey(task.status, columnOf(task));
+    if (!manual) {
+      // Only the column changes; the server puts the card at the end of the saved order there.
+      if (sameLane) return;
+      const now = new Date().toISOString();
+      const done = status === "done" ? (task.status === "done" ? task.done_at : now) : null;
+      qc.setQueryData<Task[]>(qk.tasks(project.id), (old) => old?.map((x) => (x.id === task.id ? { ...x, status, column_id, done_at: done, updated_at: now } : x)));
+      try {
+        await api.patch(`/tasks/${task.id}`, { status, column_id });
+      } finally {
+        qc.invalidateQueries({ queryKey: qk.tasks(project.id) });
+      }
+      return;
+    }
     if (status === "done" && sameLane) return; // Done is ordered by finish date
 
     let list = lane.tasks.filter((x) => x.id !== task.id);
@@ -194,6 +218,24 @@ export function Board() {
         <LabelFilter labels={boardLabels} colors={project.label_colors} selected={labelFilter} onChange={setLabelFilter} />
         <EpicFilter value={epicShown} onChange={setEpicFilter} />
         <div className="hidden flex-1 sm:block" />
+        <Select
+          value={order}
+          aria-label={t("board.order.label")}
+          className="!w-auto shrink-0"
+          onChange={(e) => setOrder(e.target.value as BoardOrder)}
+          trigger={
+            <span data-part="board-order" title={manual ? undefined : t("board.order.updatedHint")} className="flex h-8 items-center justify-center gap-1.5 rounded-sm px-3 font-medium text-fg-2 transition-colors hover:bg-sunk hover:text-fg @max-4xl:w-11 @max-4xl:px-0 touch:h-11">
+              <ArrowDownUp className="size-4 shrink-0" />
+              <span className="label-line @max-4xl:hidden">{t(`board.order.${order}`)}</span>
+            </span>
+          }
+        >
+          {ORDERS.map((o) => (
+            <option key={o} value={o}>
+              {t(`board.order.${o}`)}
+            </option>
+          ))}
+        </Select>
         {isOwner && (
           <Button variant="ghost" className="@max-4xl:aspect-square @max-4xl:px-0" icon={<Columns3 className="size-4" />} aria-label={t("board.columns.title")} onClick={() => setColumnsOpen(true)}>
             <span className="label-line @max-4xl:hidden">{t("board.columns.title")}</span>
@@ -243,6 +285,7 @@ export function Board() {
               folded={folded(status)}
               foldable={!columnsLayout}
               onToggle={() => toggle(status)}
+              manual={manual}
               adding={adding === status}
               setAdding={(on) => setAdding(on ? status : null)}
             />
@@ -262,6 +305,7 @@ function Column({
   folded,
   foldable,
   onToggle,
+  manual,
   adding,
   setAdding,
 }: {
@@ -270,6 +314,7 @@ function Column({
   folded: boolean;
   foldable: boolean;
   onToggle: () => void;
+  manual: boolean;
   adding: boolean;
   setAdding: (on: boolean) => void;
 }) {
@@ -318,18 +363,18 @@ function Column({
         (split ? (
           <div data-part="column-lanes" className="md:flex md:min-h-0 md:flex-1">
             {lanes.map((lane) => (
-              <LaneBody key={lane.key} lane={lane} split adding={adding && lane.column === null} setAdding={setAdding} />
+              <LaneBody key={lane.key} lane={lane} split manual={manual} adding={adding && lane.column === null} setAdding={setAdding} />
             ))}
           </div>
         ) : (
-          <LaneBody lane={lanes[0]} split={false} adding={adding} setAdding={setAdding} />
+          <LaneBody lane={lanes[0]} split={false} manual={manual} adding={adding} setAdding={setAdding} />
         ))}
     </section>
   );
 }
 
 /** The cards of one part of a status; with custom columns, each part has a small head with its name and count. */
-function LaneBody({ lane, split, adding, setAdding }: { lane: Lane; split: boolean; adding: boolean; setAdding: (on: boolean) => void }) {
+function LaneBody({ lane, split, manual, adding, setAdding }: { lane: Lane; split: boolean; manual: boolean; adding: boolean; setAdding: (on: boolean) => void }) {
   const { t } = useTranslation();
   const { setNodeRef, isOver } = useDroppable({ id: lane.key });
   const body = (
@@ -341,7 +386,7 @@ function LaneBody({ lane, split, adding, setAdding }: { lane: Lane; split: boole
       className={clsx("min-h-6 md:scroll-thin md:min-h-0 md:flex-1 md:overflow-y-auto", isOver && "bg-sunk")}
     >
       {adding && <NewTicket status={lane.status} onDone={() => setAdding(false)} />}
-      <SortableContext items={lane.tasks.map((x) => taskKey(x.id))} strategy={verticalListSortingStrategy}>
+      <SortableContext items={lane.tasks.map((x) => taskKey(x.id))} strategy={manual ? verticalListSortingStrategy : noSorting}>
         {lane.tasks.map((task) => (
           <TaskCard key={task.id} task={task} done={lane.status === "done"} />
         ))}

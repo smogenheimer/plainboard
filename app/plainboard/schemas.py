@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
@@ -48,6 +49,8 @@ class UserOut(ORM):
     avatar_version: int = 0  # 0: no picture; otherwise part of its address (/api/avatars/{id}?v=...)
     show_mentions: bool = True
     created_at: UTCDateTime
+    oidc_linked: bool = False  # an identity of the configured OIDC provider is linked (services/oidc.py)
+    admin_from_oidc: bool = False  # is_admin comes from the provider's groups, not from here
 
 
 class PersonOut(ORM):
@@ -160,6 +163,26 @@ class RepositoryCreate(BaseModel):
     ssh_private_key: str | None = None  # write-only; empty with auth "ssh": a key pair is created
 
 
+class RenameChange(BaseModel):
+    what: Literal["name", "folder", "repository", "url"]
+    old: str
+    new: str
+
+
+class RenameOut(BaseModel):
+    """What a rename changed (services/renames.py): the folders moved on the runner, and where the old path
+    or address is still named."""
+
+    changes: list[RenameChange] = []
+    moved: int = 0
+    mentions: list[str] = []
+
+
+class ProjectRename(BaseModel):
+    name: str | None = Field(default=None, max_length=200)
+    folder: str | None = Field(default=None, max_length=60)  # its short name and folder below the workspaces root
+
+
 class RepositoryUpdate(BaseModel):
     url: str | None = Field(default=None, min_length=1, max_length=500)
     name: str | None = Field(default=None, max_length=100)
@@ -241,6 +264,8 @@ class ProjectUsageOut(BaseModel):
     name: str
     agents: list[AgentUsageOut]
     uploads: int  # its attachments
+    dashboards: int = 0  # values and history of its dashboards (#217), in the database
+    doc_questions: int = 0  # visitors' questions to its doc sites' assistants (#225), in the database
     other_disk: int  # a folder all its agents share, folders of former agents, the clones its branches land in
     other_memory: int
     other_cpu: float = 0  # the same for what runs in no agent's folder of it: shared folder, former agents, landing checks
@@ -263,7 +288,7 @@ class CleanupOut(BaseModel):
     """A cleanup (services/cleanup.py): by the manager, in an emergency by itself, or servers stopped for memory."""
 
     at: UTCDateTime
-    level: str  # manager | emergency | trim | routine | after | builds | memory
+    level: str  # manager | emergency | trim | routine | after | builds | gap | memory
     freed: int = 0
     free_before: int = 0
     total: int = 0
@@ -528,6 +553,7 @@ class RepositoryOut(ORM):
     has_token: bool = False
     ssh_public_key: str = ""  # to add at the git host, e.g. as a deploy key
     red_base: str | None = None  # the base branch, while its checks fail
+    renamed: RenameOut | None = None  # the answer to a change that renamed it (services/renames.py)
     created_at: UTCDateTime
 
 
@@ -564,11 +590,13 @@ class ProjectUpdate(BaseModel):
     limit_pause: bool | None = None
     budgets: Budgets | None = Field(default=None, max_length=50)  # Plain Budget (#24): lowers its subscriptions'; replaces all
     parallel_agents: int | None = Field(default=None, ge=0, le=20)  # null: the number from the settings again
+    agent_limit: int | None = Field(default=None, ge=0, le=1000)  # team members it may have; null: no limit
     account_id: int | None = None  # null: the subscription with the most room again
     auto_archive_days: int | None = Field(default=None, ge=0, le=3650)
     review_days: int | None = Field(default=None, ge=0, le=365)
     attachment_retention_days: int | None = Field(default=None, ge=0, le=3650)  # files of done tickets; 0: never deleted; null: the PlainBoard default
     attachment_retention_min_mb: int | None = Field(default=None, ge=0, le=100000)  # only files from this size; 0: all; null: the default
+    signal_retention_days: int | None = Field(default=None, ge=0, le=3650)  # signals nobody handled; 0: never deleted
     ask_provider: str | None = Field(default=None, max_length=50)  # questions: "" the default again
     ask_model: str | None = Field(default=None, max_length=100)
     ask_effort: str | None = Field(default=None, max_length=20)
@@ -605,6 +633,7 @@ class ProjectOut(ORM):
     fast_checks: bool = True
     semantic_search: bool = True
     parallel_agents: int | None = None
+    agent_limit: int | None = None  # team members it may have (manager and doc agents do not count); None: no limit
     account_id: int | None = None
     account_ids: list[int] = []  # the only accounts it may use, set by an admin; empty: any
     runner_id: int | None = None  # its external runner; None: the built-in one
@@ -613,6 +642,7 @@ class ProjectOut(ORM):
     review_days: int = 3
     attachment_retention_days: int | None = None  # None: follows the PlainBoard default (settings)
     attachment_retention_min_mb: int | None = None
+    signal_retention_days: int = 30
     ask_provider: str = ""
     ask_model: str = ""
     ask_effort: str = ""
@@ -737,6 +767,8 @@ class AgentOut(ORM):
 
     # live state
     status: Literal["idle", "queued", "running", "background"] = "idle"
+    # queued: what its turn waits for, if not for another turn of it (a summary, a pause, its runner away or updating)
+    waits_for: Literal["summary", "paused", "runner", "update"] | None = None
     running_jobs: int = 0
     job_commands: list[str] = Field(default_factory=list)  # what the running jobs are (shortened)
     limit_wait: dict | None = None  # its open assignment waits for a usage limit or an overload: reason, account, until
@@ -869,6 +901,17 @@ class UserActionDone(BaseModel):
     attachment_ids: list[int] = Field(default_factory=list)
 
 
+class TaskIssue(BaseModel):
+    """The issue a ticket was made of (#252)."""
+
+    id: int
+    title: str
+    url: str
+    number: str | None
+    source_name: str
+    source_kind: str
+
+
 class TaskOut(ORM):
     id: int
     project_id: int
@@ -910,6 +953,7 @@ class TaskOut(ORM):
     work_seconds: int = 0
     working_since: list[UTCDateTime] = Field(default_factory=list)
     waiting_job: str | None = None  # the job its open assignments wait for while no turn works
+    issue: TaskIssue | None = None  # the issue it was made of (#252)
 
 
 class StatsDay(BaseModel):
@@ -1008,6 +1052,7 @@ class PublicTask(BaseModel):
     description: str
     status: str
     updated_at: UTCDateTime
+    archived_at: UTCDateTime | None = None  # off the board (only with ?archived=include|only)
 
 
 class PublicBoard(BaseModel):
@@ -1015,6 +1060,23 @@ class PublicBoard(BaseModel):
     languages: list[str]  # the customer languages, the default first
     default_language: str
     tasks: list[PublicTask]
+
+
+class PublicIdea(BaseModel):
+    id: int
+    lang: str  # the language of title and description: the one asked for, else the default
+    title: str
+    description: str
+    votes: int
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
+
+
+class PublicIdeas(BaseModel):
+    project: str
+    languages: list[str]
+    default_language: str
+    ideas: list[PublicIdea]
 
 
 class PublicApiKeyIn(BaseModel):
@@ -1094,6 +1156,191 @@ class AttachmentOut(ORM):
     replaces_id: int | None = None
     version: int = 1
     replaced_by: int | None = None
+
+
+class SignalOut(ORM):
+    id: int
+    source: str
+    category: str
+    title: str
+    severity: str
+    dedupe_key: str | None
+    count: int
+    status: str
+    created_at: UTCDateTime
+    last_at: UTCDateTime
+    files: int = 0
+
+
+class SignalPage(BaseModel):
+    items: list[SignalOut]
+    total: int
+    counts: dict[str, int]  # the whole inbox per severity
+    categories: list[str]
+    sources: list[str]
+
+
+class SignalDetail(SignalOut):
+    body: str
+    attachments: list[AttachmentOut]
+
+
+class SignalTicketIn(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=500)
+    title: str = Field(default="", max_length=300)
+    ticket_number: int | None = None  # add them to this ticket instead
+
+
+class SignalIdsIn(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=500)
+
+
+class SignalKeyIn(BaseModel):
+    label: str = Field(default="", max_length=200)
+    expires_at: datetime | None = None
+
+
+class SignalKeyOut(ORM):
+    """In the shape of ``ApiKey`` (the UI's key list): ``label`` is the key's name."""
+
+    id: int
+    label: str
+    hint: str
+    created_by: str = ""
+    created_at: UTCDateTime
+    expires_at: UTCDateTime | None = None
+    last_used_at: UTCDateTime | None = None
+    key: str | None = None
+
+
+class IssueSourceIn(BaseModel):
+    kind: Literal["github", "api"]
+    name: str = Field(default="", max_length=200)
+    repo: str = Field(default="", max_length=200)  # github: owner/name
+    repository_id: int | None = None  # github: a repository of the project (its token, its GitHub name)
+    token: str | None = Field(default=None, max_length=500)  # github: its own token (issues read and write)
+    pulls: bool = False  # github: read its pull requests too (#258)
+
+
+class IssueSourcePatch(BaseModel):
+    name: str | None = Field(default=None, max_length=200)
+    enabled: bool | None = None
+    token: str | None = Field(default=None, max_length=500)  # github: its own token; "" removes it
+    pulls: bool | None = None
+
+
+class IssueSourceOut(BaseModel):
+    id: int
+    kind: str
+    name: str
+    repo: str
+    repository_id: int | None
+    enabled: bool
+    last_sync_at: UTCDateTime | None
+    last_error: str
+    issue_count: int = 0
+    open_count: int = 0
+    new_count: int = 0
+    hint: str
+    webhook_url: str = ""
+    token_set: bool = False  # github: an own token (never shown)
+    token_login: str = ""  # its GitHub account, read when it was saved
+    pulls: bool = False  # github: its pull requests are read too
+    created_at: UTCDateTime
+    secret: str | None = None  # this once, when made or renewed
+
+
+class IssuePull(BaseModel):
+    """A pull request's state (#258): its branches, draft, merged, its checks (success|failure|pending|"")."""
+
+    head: str = ""
+    base: str = ""
+    draft: bool = False
+    merged: bool = False
+    checks: str = ""
+
+
+class IssueOut(BaseModel):
+    id: int
+    source_id: int
+    source_name: str
+    source_kind: str
+    number: str | None
+    title: str
+    state: str
+    new: bool
+    author: str
+    url: str
+    labels: list[str]
+    assignee: str
+    comment_count: int
+    task_id: int | None
+    task_number: int | None = None
+    task_status: str | None = None
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
+    kind: str = "issue"  # issue | pull
+    pull: IssuePull | None = None
+
+
+class IssueCommentOut(BaseModel):
+    id: int
+    author: str
+    body: str
+    created_at: UTCDateTime
+    url: str
+    outgoing: bool
+    sent: bool | None = None
+    attachments: list[AttachmentOut] = Field(default_factory=list)
+
+
+class IssueDetail(IssueOut):
+    body: str
+    comments: list[IssueCommentOut]
+    attachments: list[AttachmentOut]
+
+
+class IssuePage(BaseModel):
+    items: list[IssueOut]
+    total: int
+    counts: dict[str, int]
+
+
+class IssueTicketIn(BaseModel):
+    title: str = Field(default="", max_length=300)
+    priority: Literal["low", "medium", "high", "urgent"] = "medium"
+    status: Literal["backlog", "todo"] = "backlog"
+    ticket_number: int | None = None  # link to this ticket instead of making one
+
+
+class IssueReplyIn(BaseModel):
+    body: str = Field(min_length=1, max_length=65000)
+
+
+class IssueIdsIn(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=500)
+
+
+class IssueTemplates(BaseModel):
+    accepted: str | None = Field(default=None, max_length=4000)
+    in_progress: str | None = Field(default=None, max_length=4000)
+    done: str | None = Field(default=None, max_length=4000)
+
+
+class IssueSettingsIn(BaseModel):
+    auto_reply: bool | None = None
+    templates: IssueTemplates | None = None
+    set_assignee: bool | None = None
+    manager_manages: bool | None = None
+    pull_templates: IssueTemplates | None = None  # pull requests: each sent only with a text (#258)
+
+
+class IssueSettingsOut(BaseModel):
+    auto_reply: bool
+    templates: dict[str, str]
+    set_assignee: bool
+    manager_manages: bool
+    pull_templates: dict[str, str]
 
 
 class RetentionCount(BaseModel):
@@ -1790,6 +2037,9 @@ class IdeaUpdate(BaseModel):
     x: float | None = None
     y: float | None = None
     votes: int | None = Field(default=None, ge=0, le=1000000)
+    customer_title: str | None = Field(default=None, max_length=CUSTOMER_TITLE_MAX)
+    customer_description: str | None = Field(default=None, max_length=CUSTOMER_DESCRIPTION_MAX)
+    customer_texts: dict[LanguageCode, CustomerTextIn] | None = None  # merged per language and field
 
 
 class IdeaOption(BaseModel):
@@ -1826,6 +2076,9 @@ class IdeaOut(ORM):
     closed_at: UTCDateTime | None
     closed_reason: str
     handed_over_at: UTCDateTime | None = None  # handed to the manager, not yet taken or left out (#163)
+    customer_title: str = ""  # public via the API while open (#220)
+    customer_description: str = ""
+    customer_texts: dict[str, CustomerText] = Field(default_factory=dict)  # the other customer languages
     attachments: list[AttachmentOut] = Field(default_factory=list)
     created_at: UTCDateTime
     updated_at: UTCDateTime
@@ -2042,7 +2295,74 @@ class DocSiteUpdate(BaseModel):
     assistant_daily_messages: int | None = Field(default=None, ge=1, le=100000)
     assistant_daily_cost: float | None = Field(default=None, ge=0, le=100000)  # USD per day; 0: no cap
     assistant_max_tokens: int | None = Field(default=None, ge=128, le=8192)
+    assistant_keep_days: int | None = Field(default=None, ge=1, le=3650)  # its stored questions (#225)
+    assistant_check: Literal["", "model", "jev"] | None = None  # its check of questions (#226): off, own model, Jev AI
+    assistant_check_model: str | None = Field(default=None, max_length=100)  # "": the provider's small one
+    assistant_check_threshold: float | None = Field(default=None, gt=0, le=1)  # confidence from which a question is refused
+    assistant_check_fail_open: bool | None = None  # the check failed: answer anyway (else refused)
     theme: DocTheme | None = None  # its look (#121); DocTheme() as it is: none
+
+
+class DocQuestionOut(BaseModel):
+    """A visitor's question to a doc site's assistant (#225); ``answer`` only when one is asked for."""
+
+    id: int
+    at: UTCDateTime
+    status: str  # answered | declined (the docs did not answer) | blocked (its check, #226) | error | limit | cancelled
+    category: str = ""  # blocked: why; "check_failed": the check failed
+    check_error: str = ""
+    question: str
+    answer: str = ""
+    lang: str = ""
+    release: str = ""
+    page: str = ""
+    conversation: str = ""  # a keyed hash: the questions of one conversation share it
+    seconds: float = 0.0
+    tokens: int = 0
+    cost_usd: float = 0.0
+    model: str = ""
+
+
+class DocQuestionsOut(BaseModel):
+    items: list[DocQuestionOut]
+    total: int
+
+
+class DocAssistantDayOut(BaseModel):
+    date: str  # YYYY-MM-DD, UTC
+    questions: int = 0
+    conversations: int = 0
+    visitors: int = 0
+    declined: int = 0
+    blocked: int = 0  # refused by its check (#226)
+    failed: int = 0  # errors and limits
+    cost_usd: float = 0.0
+
+
+class DocAssistantTopicOut(BaseModel):
+    """Questions about the same thing, grouped by meaning or words without a model call."""
+
+    question: str  # the one asked most in this group
+    count: int
+    declined: int = 0
+    failed: int = 0
+    last_at: UTCDateTime
+    examples: list[str] = Field(default_factory=list)  # other wordings
+
+
+class DocAssistantStatsOut(BaseModel):
+    days: list[DocAssistantDayOut]
+    questions: int
+    conversations: int
+    visitors: int
+    cost_usd: float
+    statuses: dict[str, int]
+    categories: dict[str, int] = Field(default_factory=dict)  # of the blocked questions, and "check_failed" (#226)
+    median_seconds: float | None = None
+    daily_messages: int  # the site's caps per day
+    daily_cost: float
+    keep_days: int
+    topics: list[DocAssistantTopicOut] = Field(default_factory=list)
 
 
 class DocTranslationModelOut(BaseModel):
@@ -2060,6 +2380,7 @@ class DocKeysIn(BaseModel):
 
     deepl: str | None = Field(default=None, max_length=200)
     google: str | None = Field(default=None, max_length=200)
+    jev: str | None = Field(default=None, max_length=500)  # the assistant's question check through DefAPI (#226)
 
 
 class DocTranslationItem(BaseModel):
@@ -2172,6 +2493,13 @@ class DocSiteOut(ORM):
     assistant_daily_messages: int = 300
     assistant_daily_cost: float = 0.0
     assistant_max_tokens: int = 1024
+    assistant_keep_days: int = 90  # its visitors' questions are kept this long (#225)
+    assistant_check: str = ""  # #226: "" off, "model", "jev"
+    assistant_check_model: str = ""
+    assistant_check_threshold: float = 0.7
+    assistant_check_fail_open: bool = False
+    assistant_check_key_set: bool = False  # its Jev AI key (DefAPI), write-only
+    assistant_check_warning: str = ""  # with Jev, every question goes to a third party: shown beside the choice
     assistant_warning: str = ""  # what reading the code and the board risks: shown beside assistant_code
     theme: DocTheme = Field(default_factory=DocTheme)
     agent: DocAgentOut | None = None  # its doc agent, the only agent that writes it
@@ -2427,3 +2755,412 @@ class ProposalDecision(BaseModel):
 class ProposalDecided(BaseModel):
     proposal: ProposalOut
     sent: SupervisorSent | None = None
+
+
+# --- actions (#213): saved scripts people start with one click
+
+
+class ActionOption(BaseModel):
+    """Set before a run; reaches the script as the environment variable ``key``."""
+
+    key: str = Field(pattern=r"^[A-Z][A-Z0-9_]{0,63}$", description="Env var name, e.g. VERSION")
+    label: str = Field(default="", max_length=100)
+    type: Literal["text", "choice", "switch"] = "text"
+    choices: list[str] = Field(default_factory=list, max_length=50, description="choice: the values")
+    default: str = Field(default="", max_length=1000, description="switch: true or false")
+
+
+class ActionOut(ORM):
+    id: int
+    project_id: int
+    agent_id: int | None
+    name: str
+    description: str
+    command: str
+    repository: str
+    options: list[dict[str, Any]]
+    changes: list[dict[str, Any]]
+    next_ids: list[int] = Field(default_factory=list)
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
+
+
+class ActionRunOut(ORM):
+    id: int
+    action_id: int
+    after_run_id: int | None
+    status: str
+    exit_code: int | None
+    values: dict[str, Any]
+    started_by: str
+    output: str
+    created_at: UTCDateTime
+    finished_at: UTCDateTime | None
+
+
+class ActionRunIn(BaseModel):
+    values: dict[str, str | bool] = Field(default_factory=dict)
+
+
+class ActionsOut(BaseModel):
+    actions: list[ActionOut]
+    runs: list[ActionRunOut]
+
+
+class ActionOutput(BaseModel):
+    text: str
+    running: bool
+
+
+# --- dashboards (#217): a spec the AI writes, filled by sources without a model
+
+DASHBOARD_BLOCK_TYPES = ("kpi", "line", "area", "bar", "pie", "heatmap", "table", "list", "status", "progress", "markdown", "action", "link", "tickets", "log", "tabs", "section", "group", "row")
+DASHBOARD_CHARTS = ("line", "area", "bar", "pie", "heatmap")  # their sources keep a history (and a kpi with options.spark)
+DASHBOARD_QUERIES = ("tickets", "ticket_counts", "durations", "landings", "costs", "agents", "action_runs")
+DashboardBlockType = Literal["kpi", "line", "area", "bar", "pie", "heatmap", "table", "list", "status", "progress", "markdown", "action", "link", "tickets", "log", "tabs", "section", "group", "row"]
+SPEC_ID = r"^[A-Za-z0-9_-]{1,40}$"
+
+
+class DashboardFilterOption(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    value: str = Field(max_length=200)
+    label: str = Field(default="", max_length=200)
+
+
+class DashboardFilter(BaseModel):
+    """A filter for the whole page; its value reaches scripts as the environment variable FILTER_<KEY>."""
+
+    model_config = ConfigDict(extra="forbid")
+    key: str = Field(pattern=r"^[a-z][a-z0-9_]{0,40}$")
+    type: Literal["select", "multiselect", "range", "search", "switch"]
+    label: str = Field(default="", max_length=100)
+    options: list[DashboardFilterOption] = Field(default_factory=list, max_length=200)
+    default: str | bool | list[str] | None = None
+
+
+class DashboardTab(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(max_length=100)
+    blocks: list[DashboardBlock] = Field(default_factory=list)
+
+
+class DashboardBlock(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(pattern=SPEC_ID)
+    type: DashboardBlockType
+    title: str = Field(default="", max_length=200)
+    w: int = Field(default=12, ge=1, le=12)
+    h: int | None = Field(default=None, ge=1, le=24)
+    source: str | None = Field(default=None, pattern=SPEC_ID)
+    path: str = Field(default="", max_length=300)
+    options: dict[str, Any] = Field(default_factory=dict)
+    tabs: list[DashboardTab] | None = None  # type tabs
+    blocks: list[DashboardBlock] | None = None  # section, group, row
+
+
+class DashboardSource(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["script", "http", "plainboard", "static"]
+    interval: int = Field(default=300, ge=60, le=86400, description="Seconds between fetches")
+    command: str = Field(default="", max_length=20000, description="script: bash, prints JSON on stdout")
+    timeout: int = Field(default=30, ge=1, le=30)
+    url: str = Field(default="", max_length=2000)
+    headers: dict[str, str] = Field(default_factory=dict, description='http: value or "secret:NAME"')
+    jsonpath: str = Field(default="", max_length=300)
+    query: Literal["tickets", "ticket_counts", "durations", "landings", "costs", "agents", "action_runs"] | None = None
+    params: dict[str, Any] = Field(default_factory=dict)
+    data: Any = None  # static
+
+    @model_validator(mode="after")
+    def _complete(self) -> DashboardSource:
+        if self.kind == "script" and not self.command.strip():
+            raise ValueError("a script source needs its command")
+        if self.kind == "http" and not self.url.startswith(("http://", "https://")):
+            raise ValueError("an http source needs an http(s) url")
+        if self.kind == "plainboard" and self.query is None:
+            raise ValueError(f"a plainboard source needs its query: {', '.join(DASHBOARD_QUERIES)}")
+        return self
+
+
+MAX_DASHBOARD_BLOCKS = 50
+MAX_DASHBOARD_SOURCES = 30
+
+
+class DashboardSpec(BaseModel):
+    """What a dashboard shows: checked as this model's JSON schema before it is saved."""
+
+    model_config = ConfigDict(extra="forbid")
+    filters: list[DashboardFilter] = Field(default_factory=list, max_length=20)
+    tabs: list[DashboardTab] = Field(default_factory=list, max_length=20)
+    sources: dict[str, DashboardSource] = Field(default_factory=dict)
+    history: bool = False  # keep chart sources fresh and their history also while nobody looks
+
+    def blocks(self) -> list[DashboardBlock]:
+        found: list[DashboardBlock] = []
+
+        def walk(blocks: list[DashboardBlock], depth: int) -> None:
+            if depth > 4:
+                raise ValueError("blocks are nested deeper than 4 levels")
+            for block in blocks:
+                found.append(block)
+                for tab in block.tabs or []:
+                    walk(tab.blocks, depth + 1)
+                walk(block.blocks or [], depth + 1)
+
+        for tab in self.tabs:
+            walk(tab.blocks, 1)
+        return found
+
+    @model_validator(mode="after")
+    def _consistent(self) -> DashboardSpec:
+        blocks = self.blocks()
+        if len(blocks) > MAX_DASHBOARD_BLOCKS:
+            raise ValueError(f"at most {MAX_DASHBOARD_BLOCKS} blocks")
+        if len(self.sources) > MAX_DASHBOARD_SOURCES:
+            raise ValueError(f"at most {MAX_DASHBOARD_SOURCES} sources")
+        for sid in self.sources:
+            if not re.fullmatch(SPEC_ID, sid):
+                raise ValueError(f"source id {sid!r}: letters, digits, _ and - only")
+        ids: set[str] = set()
+        for block in blocks:
+            if block.id in ids:
+                raise ValueError(f"block id {block.id} is there twice")
+            ids.add(block.id)
+            if block.source and block.source not in self.sources:
+                raise ValueError(f"block {block.id}: no source {block.source}")
+            if block.type == "tabs" and not block.tabs:
+                raise ValueError(f"block {block.id}: a tabs block needs its tabs")
+            if block.type == "action" and not isinstance(block.options.get("action_id"), int):
+                raise ValueError(f"block {block.id}: an action block needs options.action_id")
+            if block.type == "link" and not str(block.options.get("url", "")).startswith(("http://", "https://", "/")):
+                raise ValueError(f"block {block.id}: a link needs options.url (http, https or a path)")
+        keys = [f.key for f in self.filters]
+        if len(keys) != len(set(keys)):
+            raise ValueError("a filter key is there twice")
+        return self
+
+
+DashboardTab.model_rebuild()
+DashboardBlock.model_rebuild()
+
+
+class DashboardDraft(BaseModel):
+    spec: dict[str, Any]
+    summary: str = ""
+    by: str = ""
+    at: str = ""
+
+
+class DashboardSummary(ORM):
+    id: int
+    project_id: int
+    name: str
+    version: int
+    created_by: str
+    updated_at: UTCDateTime
+    has_draft: bool = False
+
+
+class DashboardOut(DashboardSummary):
+    spec: dict[str, Any]
+    draft: DashboardDraft | None = None
+    share_token: str | None = None
+
+
+class DashboardCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    spec: dict[str, Any] | None = None
+
+
+class DashboardUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    spec: dict[str, Any] | None = None
+
+
+class DashboardVersionOut(ORM):
+    version: int
+    at: UTCDateTime
+    by: str
+    summary: str
+
+
+class DashboardVersionSpec(BaseModel):
+    version: int
+    spec: dict[str, Any]
+
+
+class DashboardSourceValue(BaseModel):
+    data: Any = None
+    at: UTCDateTime | None = None
+    error: str | None = None
+    error_at: UTCDateTime | None = None
+    running: bool = False
+    interval: int | None = None
+
+
+class DashboardValues(BaseModel):
+    sources: dict[str, DashboardSourceValue]
+
+
+class DashboardRefresh(BaseModel):
+    filters: dict[str, Any] = Field(default_factory=dict)
+    source: str | None = None
+
+
+class DashboardPointOut(BaseModel):
+    at: UTCDateTime
+    value: float
+
+
+class DashboardHistory(BaseModel):
+    points: list[DashboardPointOut]
+
+
+class DashboardShare(BaseModel):
+    share_token: str
+
+
+class PublicDashboard(BaseModel):
+    name: str
+    spec: dict[str, Any]
+    values: DashboardValues
+
+
+# --- support agents (#253, services/support.py) ---------------------------------------------
+
+
+class SupportPermissions(BaseModel):
+    """What a support agent may look at; all off by default. Only people of the project set them."""
+
+    code: bool = False  # the code, read only
+    tickets: bool = False
+    search: bool = False  # the project's search (history by meaning)
+    notes: bool = False  # project notes and doc pages
+    ask_manager: bool = False
+
+
+class SupportAgentConfig(BaseModel):
+    """What the manager may set too (tools/support.py)."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    model: str | None = Field(default=None, max_length=100)  # "": the provider's small model
+    effort: str | None = Field(default=None, max_length=20)  # "": the provider's default
+    instructions: str | None = Field(default=None, max_length=20000)
+    notes: list[Annotated[str, Field(max_length=1000)]] | None = Field(default=None, max_length=50)
+    enabled: bool | None = None
+    only_relevant: bool | None = None  # answers only fitting questions, ends others as no_reply
+    context_tokens: int | None = Field(default=None, ge=5000, le=1_000_000)  # a conversation's session beyond this starts fresh
+    idle_minutes: int | None = Field(default=None, ge=1, le=1440)  # ... as after this long without a turn
+    batch_seconds: int | None = Field(default=None, ge=0, le=300)  # messages this close together make one turn
+
+
+class SupportAgentUpdate(SupportAgentConfig):
+    """Everything, for people of the project."""
+
+    provider: str | None = Field(default=None, max_length=50)
+    permissions: SupportPermissions | None = None
+    rate_per_minute: int | None = Field(default=None, ge=1, le=600)
+    rate_per_day: int | None = Field(default=None, ge=1, le=100000)
+    messages_per_day: int | None = Field(default=None, ge=1, le=1_000_000)
+    keep_days: int | None = Field(default=None, ge=1, le=3650)
+    webhook_url: str | None = Field(default=None, max_length=500)
+
+
+class SupportAgentCreate(SupportAgentUpdate):
+    name: str = Field(min_length=1, max_length=100)
+
+
+class SupportAgentOut(ORM):
+    id: int
+    project_id: int
+    name: str
+    provider: str
+    model: str | None = None
+    effort: str | None = None
+    instructions: str
+    notes: list[str]
+    enabled: bool
+    only_relevant: bool = False
+    permissions: SupportPermissions
+    rate_per_minute: int
+    rate_per_day: int
+    messages_per_day: int = 20000
+    context_tokens: int = 40000
+    idle_minutes: int = 10
+    batch_seconds: int = 5
+    keep_days: int = 30
+    webhook_url: str
+    webhook_secret: str
+    key_hint: str | None = None
+    key_created_at: UTCDateTime | None = None
+    last_used_at: UTCDateTime | None = None
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
+    key: str | None = None  # only right after it was made
+
+    @model_validator(mode="before")
+    @classmethod
+    def _shown(cls, data: Any) -> Any:
+        if isinstance(data, BaseModel) or not hasattr(data, "key_hash"):
+            return data
+        values = {name: getattr(data, name) for name in cls.model_fields if hasattr(data, name)}
+        values["model"] = data.model or None
+        values["key_hint"] = data.key_hint if data.key_hash else None
+        values["permissions"] = data.permissions or {}
+        return values
+
+
+class SupportKeyOut(BaseModel):
+    key: str
+
+
+class SupportRequestIn(BaseModel):
+    question: str = Field(min_length=1, max_length=4000)
+    conversation: str = Field(default="", max_length=200)  # the platform's conversation: follow-ups go on in the same session
+    wait: int = Field(default=0, ge=0, le=60)  # seconds to wait for the answer
+
+
+class SupportMessageIn(BaseModel):
+    """A message of the conversation as the platform has it (#256)."""
+
+    id: str = Field(default="", max_length=100)  # the platform's id: the answer names it in reply_to; a known one is skipped
+    author: str = Field(default="", max_length=100)
+    at: UTCDateTime | None = None  # when it was written; default now
+    text: str = Field(min_length=1, max_length=4000)
+
+
+class SupportMessagesIn(BaseModel):
+    """Messages of one conversation (#256). With ``answer`` they are considered for an answer: messages close together
+    and those that come while a turn runs make one turn after it. Without, they are only read along (no turn)."""
+
+    conversation: str = Field(min_length=1, max_length=200)
+    messages: list[SupportMessageIn] = Field(min_length=1, max_length=100)
+    answer: bool = True
+    wait: int = Field(default=0, ge=0, le=60)
+
+
+class SupportRequestOut(BaseModel):
+    id: str
+    status: str  # queued | working | asking_manager | answered | no_reply | failed | cancelled
+    activity: str = ""
+    question: str
+    answer: str = ""
+    error: str = ""
+    conversation: str = ""
+    reply_to: str = ""  # the message (its id) the answer refers to: the bot replies to it
+    created_at: UTCDateTime
+    finished_at: UTCDateTime | None = None
+
+
+class SupportRequestRow(SupportRequestOut):
+    """For people of the project: what it cost and on which model."""
+
+    model: str = ""
+    cost_usd: float = 0.0
+
+
+class SupportMessagesOut(BaseModel):
+    stored: int  # new messages (known ids are skipped)
+    request: SupportRequestOut | None = None  # the turn that will consider them; none: only read along, or limited
+    limited: str = ""  # why no turn was started (its limits); the messages are kept for the next one
+    retry_after: int = 0

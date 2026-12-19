@@ -16,11 +16,17 @@ import type {
   McpServer,
   Meta,
   Note,
+  SignalPage,
   OwnNote,
   Project,
   Repository,
   Run,
   Schedule,
+  ActionsData,
+  Dashboard,
+  DashboardSummary,
+  DashValues,
+  DashVersion,
   Secret,
   SettingsResponse,
   FlowFinding,
@@ -30,11 +36,14 @@ import type {
   Promotion,
   PromotionPreview,
   Idea,
+  IssueSource,
   IdeasData,
   IdeaVersion,
   Stats,
   BoardColumn,
   Epic,
+  SupportAgent,
+  SupportRequest,
   Task,
   TaskDetail,
   TodoPage,
@@ -68,7 +77,14 @@ export const qk = {
   flow: (pid: number) => ["flow", pid] as const,
   assignments: (pid: number) => ["assignments", pid] as const,
   notes: (pid: number) => ["notes", pid] as const,
+  signals: (pid: number) => ["signals", pid] as const,
+  issues: (pid: number) => ["issues", pid] as const,
   schedules: (pid: number) => ["schedules", pid] as const,
+  actions: (pid: number) => ["actions", pid] as const,
+  dashboards: (pid: number) => ["dashboards", pid] as const,
+  dashboard: (pid: number, id: number) => ["dashboard", pid, id] as const,
+  dashValues: (pid: number, id: number) => ["dashValues", pid, id] as const,
+  dashVersions: (pid: number, id: number) => ["dashVersions", pid, id] as const,
   mcp: (pid: number) => ["mcp", pid] as const,
   repos: (pid: number) => ["repos", pid] as const,
   previews: (pid: number) => ["previews", pid] as const,
@@ -80,12 +96,16 @@ export const qk = {
   ideasAll: (pid: number) => ["ideas", pid, "all"] as const,
   ideaQuestions: (pid: number) => ["ideaQuestions", pid] as const,
   ideaVersions: (id: number) => ["ideaVersions", id] as const,
+  supportAgents: (pid: number) => ["supportAgents", pid] as const,
+  supportRequests: (pid: number, id: number) => ["supportAgents", pid, id, "requests"] as const,
 };
 
 export interface AuthStatus {
   /** No user yet: the first admin is created in the browser. */
   setup_required: boolean;
   setup_password_required: boolean;
+  oidc_mode?: "linked" | "native";
+  local_admin_fallback?: boolean;
   user: User | null;
 }
 
@@ -127,6 +147,15 @@ export async function putSettings(qc: QueryClient, values: Record<string, unknow
 export const useProjects = () => useQuery({ queryKey: qk.projects, queryFn: () => api.get<Project[]>("/projects") });
 export const useAgents = (pid: number) =>
   useQuery({ queryKey: qk.agents(pid), queryFn: () => api.get<Agent[]>(`/projects/${pid}/agents`) });
+export const useSupportAgents = (pid: number) =>
+  useQuery({ queryKey: qk.supportAgents(pid), queryFn: () => api.get<SupportAgent[]>(`/projects/${pid}/support-agents`) });
+/** A support agent's last questions, newest first; looked at again while one is open. */
+export const useSupportRequests = (pid: number, id: number) =>
+  useQuery({
+    queryKey: qk.supportRequests(pid, id),
+    queryFn: () => api.get<SupportRequest[]>(`/projects/${pid}/support-agents/${id}/requests?limit=50`),
+    refetchInterval: (q) => (q.state.data?.some((r) => !r.finished_at) ? 5000 : false),
+  });
 /** Whether everything is paused. On the way to rest it is asked often: that is what tells when the server can be restarted. */
 export const usePause = () =>
   useQuery({
@@ -187,8 +216,37 @@ export const useAssignments = (pid: number) =>
   useQuery({ queryKey: qk.assignments(pid), queryFn: () => api.get<Assignment[]>(`/projects/${pid}/assignments?limit=100`) });
 export const useNotes = (pid: number) =>
   useQuery({ queryKey: qk.notes(pid), queryFn: () => api.get<Note[]>(`/projects/${pid}/notes`) });
+/** The project's issue sources (#252). */
+export const useIssueSources = (pid: number) =>
+  useQuery({ queryKey: [...qk.issues(pid), "sources"], queryFn: () => api.get<IssueSource[]>(`/projects/${pid}/issue-sources`) });
+
+/** New and open issues, for the menu's counter. */
+export const useIssueCount = (pid: number) =>
+  useQuery({ queryKey: [...qk.issues(pid), "count"], queryFn: () => api.get<{ new: number; open: number; total: number }>(`/projects/${pid}/issues/count`) });
+
+/** How many signals are in the inbox, per severity: for the menu's counter. */
+export const useSignalCounts = (pid: number) =>
+  useQuery({ queryKey: [...qk.signals(pid), "count"], queryFn: () => api.get<SignalPage["counts"]>(`/projects/${pid}/signals/count`) });
 export const useSchedules = (pid: number) =>
   useQuery({ queryKey: qk.schedules(pid), queryFn: () => api.get<Schedule[]>(`/projects/${pid}/schedules`) });
+export const useActions = (pid: number) =>
+  useQuery({ queryKey: qk.actions(pid), queryFn: () => api.get<ActionsData>(`/projects/${pid}/actions`) });
+export const useDashboards = (pid: number) =>
+  useQuery({ queryKey: qk.dashboards(pid), queryFn: () => api.get<DashboardSummary[]>(`/projects/${pid}/dashboards`) });
+export const useDashboard = (pid: number, id: number | null) =>
+  useQuery({ queryKey: qk.dashboard(pid, id ?? 0), queryFn: () => api.get<Dashboard>(`/projects/${pid}/dashboards/${id}`), enabled: !!id });
+/** The values of a dashboard's sources for these filter values. Asking also tells the server someone looks, which
+ *  keeps the sources fresh: so it asks again every minute, and at once when a source has new values. */
+export const useDashValues = (pid: number, id: number | null, filters: string, draft: boolean) =>
+  useQuery({
+    queryKey: [...qk.dashValues(pid, id ?? 0), filters, draft],
+    queryFn: () => api.get<DashValues>(`/projects/${pid}/dashboards/${id}/values?filters=${encodeURIComponent(filters)}&draft=${draft}`),
+    enabled: !!id,
+    refetchInterval: 60_000,
+    placeholderData: (previous) => previous,
+  });
+export const useDashVersions = (pid: number, id: number, enabled: boolean) =>
+  useQuery({ queryKey: qk.dashVersions(pid, id), queryFn: () => api.get<DashVersion[]>(`/projects/${pid}/dashboards/${id}/versions`), enabled });
 export const useMcpServers = (pid: number) =>
   useQuery({ queryKey: qk.mcp(pid), queryFn: () => api.get<McpServer[]>(`/projects/${pid}/mcp-servers`) });
 

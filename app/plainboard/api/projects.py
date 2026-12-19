@@ -12,7 +12,7 @@ from starlette.background import BackgroundTask
 from ..events import bus
 from ..models import ACTIVE_RUN_STATUSES, ProjectRole, Run, utcnow
 from ..orchestration.runner_client import RunnerError
-from ..schemas import AgentCreate, AgentOut, AgentUpdate, CheckOut, ExportIn, ImportOut, PreviewOut, ProjectAccountBlockIn, ProjectAccountGiveIn, ProjectAccountOut, ProjectAccountsIn, ProjectCreate, ProjectOut, ProjectUpdate, PublicApiKeyIn, PublicApiKeyOut, RetentionPreviewOut
+from ..schemas import AgentCreate, AgentOut, AgentUpdate, CheckOut, ExportIn, ImportOut, PreviewOut, ProjectAccountBlockIn, ProjectAccountGiveIn, ProjectAccountOut, ProjectAccountsIn, ProjectCreate, ProjectOut, ProjectRename, ProjectUpdate, PublicApiKeyIn, PublicApiKeyOut, RenameOut, RetentionPreviewOut
 from ..services import accounts as account_service
 from ..services import agents as agent_service
 from ..services import api_keys as api_key_service
@@ -23,6 +23,7 @@ from ..services import permissions
 from ..services import preview as preview_service
 from ..services import projects as project_service
 from ..services import repositories as repo_service
+from ..services import renames
 from ..services import retention as retention_service
 from ..services import transfer as transfer_service
 from ..services.errors import ServiceError
@@ -91,6 +92,15 @@ async def update_project(project_id: int, body: ProjectUpdate, session: Session,
     return out
 
 
+@router.post("/projects/{project_id}/rename", response_model=RenameOut)
+async def rename_project(project_id: int, body: ProjectRename, session: Session, runs: Runs) -> RenameOut:
+    """A new name and, if given, a new folder: renamed in place on the runner, nothing is cloned again."""
+    project = await project_service.get(session, project_id)
+    renamed = await renames.rename_project(session, runs.runners, project, body.name, body.folder)
+    runs.recheck()  # what waited while its folders were renamed
+    return renames.to_out(renamed)
+
+
 @router.get("/projects/{project_id}/attachment-retention", response_model=RetentionPreviewOut)
 async def retention_preview(project_id: int, session: Session, days: int = Query(ge=0, le=3650), min_mb: int = Query(default=0, ge=0, le=100000)) -> RetentionPreviewOut:
     """What a retention setting would delete, before it is saved."""
@@ -101,9 +111,8 @@ async def retention_preview(project_id: int, session: Session, days: int = Query
 async def usable_accounts(project_id: int, session: Session, runs: Runs) -> list[int]:
     """The subscriptions this project's agents may run on: its own limit and what its owner may use, with a
     working sign-in on the project's runner (``accounts.unusable``)."""
-    allowed = await permissions.account_ids(session, await project_service.get(session, project_id)) or set()
-    where = runs.runners.where(project_id)
-    return [a.id for a in await account_service.list_accounts(session) if a.id in allowed and not account_service.unusable(a, where)]
+    project = await project_service.get(session, project_id)
+    return [a.id for a in await account_service.for_project(session, project, runs.runners.where(project_id))]
 
 
 @router.put("/projects/{project_id}/accounts", response_model=ProjectOut)

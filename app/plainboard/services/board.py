@@ -39,12 +39,13 @@ from ..models import (
     Task,
     TaskStatus,
     TaskTransition,
+    Todo,
     Train,
     TrainStatus,
     User,
     utcnow,
 )
-from ..schemas import AssignmentOut, AttachmentOut, CommentOut, DecisionOut, PublicBoard, PublicTask, TaskCreate, TaskDetail, TaskOut, TaskUpdate
+from ..schemas import AssignmentOut, AttachmentOut, CommentOut, DecisionOut, PublicBoard, PublicTask, TaskCreate, TaskDetail, TaskIssue, TaskOut, TaskUpdate
 from . import customer_texts, flow_log, ticket_state
 from . import epics as epic_service
 from . import mentions as mention_service
@@ -114,22 +115,21 @@ async def create_tasks(session: AsyncSession, project_id: int, items: list[TaskC
     return tasks
 
 
-async def public_board(session: AsyncSession, project: Project, lang: str | None = None) -> PublicBoard:
+async def public_board(session: AsyncSession, project: Project, lang: str | None = None, archived: str = "exclude") -> PublicBoard:
     """What customers may see: only tickets with a customer title in the default language, and nothing
-    else about them. Texts in ``lang`` where a ticket has them, else in the default language."""
+    else about them. Texts in ``lang`` where a ticket has them, else in the default language. ``archived``:
+    exclude (the board, as before), include (the board, then the archive, newest first) or only."""
     languages = customer_texts.languages(project)
-    first = languages[0]
+    tasks = [] if archived == "only" else await list_tasks(session, project.id)
+    if archived in ("include", "only"):
+        tasks += await list_tasks(session, project.id, archived=True)
     out = []
-    for t in await list_tasks(session, project.id):
+    for t in tasks:
         if not t.customer_title.strip():
             continue
-        served, (title, description) = first, (t.customer_title, t.customer_description)
-        if lang and lang != first and lang in languages:
-            other = customer_texts.texts(t, lang, project)
-            if other[0].strip():
-                served, (title, description) = lang, other
-        out.append(PublicTask(number=t.number, lang=served, title=title.strip(), description=description.strip(), status=t.status, updated_at=t.updated_at))
-    return PublicBoard(project=project.name, languages=languages, default_language=first, tasks=out)
+        served, title, description = customer_texts.served(t, project, lang)
+        out.append(PublicTask(number=t.number, lang=served, title=title, description=description, status=t.status, updated_at=t.updated_at, archived_at=t.archived_at))
+    return PublicBoard(project=project.name, languages=languages, default_language=languages[0], tasks=out)
 
 
 async def check_preferred(session: AsyncSession, project_id: int, agent_id: int) -> Agent:
@@ -150,28 +150,74 @@ async def update_task(session: AsyncSession, task: Task, data: TaskUpdate, agent
     return task, previous
 
 
+async def automatic_completion(session: AsyncSession, assignment: Assignment) -> Task | None:
+    """A confirmed whole ticket can wait for its one branch, or close if it already landed.
+    None means the manager must see it now. Recheck the same conditions at both events."""
+    if not assignment.finish_on_landing_at or assignment.status != AssignmentStatus.DONE or not assignment.task_id:
+        return None
+    task_id = assignment.task_id
+    branches = list(await session.scalars(select(Landing).where(Landing.task_id == task_id).limit(2).execution_options(populate_existing=True)))
+    if len(branches) != 1:
+        return None
+    branch = branches[0]
+    if branch.assignment_id != assignment.id or branch.agent_id != assignment.agent_id or branch.hold or branch.failures:
+        return None
+    landed = branch.status == LandingStatus.MERGED
+    if landed and branch.train_id:
+        train = await session.get(Train, branch.train_id)
+        if not train or train.status != TrainStatus.LANDED:
+            return None
+    elif not landed and branch.status not in (LandingStatus.WAITING, LandingStatus.TRAIN):
+        return None
+
+    unchanged = (
+        Task.id == task_id, Task.project_id == assignment.project_id, Task.status == TaskStatus.IN_PROGRESS,
+        Task.updated_at == assignment.finish_on_landing_at, Task.archived_at.is_(None),  # an open user action is an open decision (fork #17), checked below
+        ~select(Assignment.id).where(Assignment.task_id == task_id, Assignment.id != assignment.id).exists(),
+        ~select(Run.id).where(Run.task_id == task_id, Run.status.in_(ACTIVE_RUN_STATUSES)).exists(),
+        ~select(Job.id).where(Job.assignment_id == assignment.id, Job.status != JobStatus.SUCCEEDED).exists(),
+        ~select(Landing.id).where(Landing.task_id == task_id, Landing.id != branch.id).exists(),
+        ~select(Landing.id).where(Landing.carried_by == branch.id).exists(),
+        ~select(Decision.id).where(Decision.task_id == task_id, Decision.status == DecisionStatus.OPEN).exists(),
+        ~select(Comment.id).where(Comment.task_id == task_id, Comment.author_kind != "system", Comment.created_at >= assignment.created_at).exists(),
+        ~select(Attachment.id).where(Attachment.task_id == task_id, Attachment.created_at >= assignment.created_at).exists(),
+        ~select(Todo.id).where(Todo.agent_id == assignment.agent_id, Todo.done_at.is_(None)).exists(),
+    )
+    if not landed:
+        return await session.scalar(select(Task).where(*unchanged))
+    # Claim the unchanged ticket before moving it, including on SQLite where FOR UPDATE has no effect.
+    claimed = await session.scalar(update(Task).where(*unchanged).values(updated_at=Task.updated_at).returning(Task).execution_options(populate_existing=True))
+    if not claimed:
+        return None
+    await flow_log.record(session, claimed.project_id, "ticket.completed_on_landing", task_id=task_id, assignment_id=assignment.id, landing_id=branch.id, commit=False)
+    await update_task(session, claimed, TaskUpdate(status=TaskStatus.DONE))
+    return claimed
+
+
 async def update_tasks(
     session: AsyncSession,
     project_id: int,
-    numbers: list[int],
-    data: TaskUpdate,
+    changes: dict[int, TaskUpdate],
     *,
     add_labels: list[str] | None = None,
     remove_labels: list[str] | None = None,
     agent_id: int | None = None,
 ) -> tuple[list[Task], list[int]]:
-    """Applies the same change to several tickets at once. Returns the updated tickets and the numbers not found."""
-    found = await _by_number(session, project_id, numbers)
-    tasks = [found[n] for n in dict.fromkeys(numbers) if n in found]
+    """Apply one change per ticket in input order, in one transaction."""
+    found = await tasks_by_number(session, project_id, list(changes))
+    tasks = [found[n] for n in changes if n in found]
     removed = {label.lower() for label in remove_labels or []}
     done_in: dict[int, Task] = {}  # epic id → a ticket of it this change made done
     for task in tasks:
-        fields = data.model_dump(exclude_unset=True)
+        fields = changes[task.number].model_dump(exclude_unset=True)
         if add_labels or remove_labels:
             labels = [label for label in fields.get("labels", task.labels) if label.lower() not in removed]
             have = {label.lower() for label in labels}
             fields["labels"] = labels + [label for label in add_labels or [] if label.lower() not in have]
-        previous = await _apply_update(session, task, fields, agent_id, check_epic=False)
+        try:
+            previous = await _apply_update(session, task, fields, agent_id, check_epic=False)
+        except ServiceError as exc:
+            raise ServiceError(f"Nothing updated. #{task.number}: {exc}") from exc
         if task.status != previous and task.status == TaskStatus.DONE and task.epic_id:
             done_in[task.epic_id] = task
         await session.flush()  # the next ticket moved into the same column goes below this one
@@ -181,7 +227,7 @@ async def update_tasks(
     await session.commit()
     for task in tasks:
         await publish_task(session, task)
-    return tasks, [n for n in dict.fromkeys(numbers) if n not in found]
+    return tasks, [n for n in changes if n not in found]
 
 
 async def _apply_update(session: AsyncSession, task: Task, fields: dict, agent_id: int | None = None, *, check_epic: bool = True) -> str:
@@ -296,6 +342,19 @@ async def unmarked_in_review(session: AsyncSession, project_id: int) -> list[Tas
     return [t for t in tasks if t.id not in asked]
 
 
+async def asked(session: AsyncSession, task_ids: list[int]) -> dict[int, int]:
+    """Tickets with an open question for the user: ticket id -> the first open decision's id. Fork: an open request of
+    kind action is the ticket's user_action itself (#17), so it does not count (replacing its text stays possible)."""
+    if not task_ids:
+        return {}
+    rows = await session.execute(
+        select(Decision.task_id, Decision.id)
+        .where(Decision.task_id.in_(task_ids), Decision.status == DecisionStatus.OPEN, Decision.kind != DecisionKind.ACTION)
+        .order_by(Decision.id.desc())
+    )
+    return dict(rows.all())
+
+
 async def stale_reviews(session: AsyncSession) -> list[tuple[Project, Agent, list[Task]]]:
     """Tickets that lay in review unchanged for their project's review_days, per project with its manager,
     who decides what happens to them. Each comes once per stale period: again only after another
@@ -367,12 +426,12 @@ async def delete_tasks(session: AsyncSession, tasks: list[Task]) -> None:
         bus.publish(project_id, "task.deleted", {"id": task_id})
 
 
-async def _by_number(session: AsyncSession, project_id: int, numbers: list[int]) -> dict[int, Task]:
+async def tasks_by_number(session: AsyncSession, project_id: int, numbers: list[int]) -> dict[int, Task]:
     return {t.number: t for t in await session.scalars(select(Task).where(Task.project_id == project_id, Task.number.in_(numbers)))}
 
 
 async def get_tasks_by_number(session: AsyncSession, project_id: int, numbers: list[int]) -> list[Task]:
-    tasks = await _by_number(session, project_id, numbers)
+    tasks = await tasks_by_number(session, project_id, numbers)
     if missing := [n for n in dict.fromkeys(numbers) if n not in tasks]:
         raise NotFound(f"Not found: {', '.join(f'#{n}' for n in missing)}")
     return [tasks[n] for n in dict.fromkeys(numbers)]
@@ -747,6 +806,9 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
     pauses = await _pauses(session, {t.project_id for t in tasks})
     times = await ticket_times(session, ids, OPEN_ASSIGNMENT_STATUSES)
     done_at = await _done_times(session, [t for t in tasks if t.status == TaskStatus.DONE])
+    from .issues import issues_of_tasks
+
+    linked = await issues_of_tasks(session, ids)
     out = []
     for task in tasks:
         item = TaskOut.model_validate(task)
@@ -763,6 +825,9 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
         item.open_kinds = kinds.get(task.id, [])
         item.announced_requests = announced.get(task.id, 0)
         item.waiting_on, item.waiting_reason = waiting_on(item, pauses.get(task.project_id))
+        if found := linked.get(task.id):
+            issue, source = found
+            item.issue = TaskIssue(id=issue.id, title=issue.title, url=issue.url, number=issue.number, source_name=source.name, source_kind=source.kind)
         out.append(item)
     return out
 
@@ -1009,6 +1074,7 @@ async def store_attachment(
     task_id: int | None = None,
     idea_id: int | None = None,
     doc_site_id: int | None = None,
+    signal_id: int | None = None,
     agent_id: int | None = None,
 ) -> Attachment:
     """``data``: the content, or a file to read it from (an upload: never read whole into memory)."""
@@ -1019,6 +1085,7 @@ async def store_attachment(
         task_id=task_id,
         idea_id=idea_id,
         doc_site_id=doc_site_id,
+        signal_id=signal_id,
         filename=Path(filename).name[:300] or "file",
         content_type=content_type or "application/octet-stream",
         storage_name=f"{uuid.uuid4().hex}{suffix}",
@@ -1134,7 +1201,7 @@ async def list_attachments(session: AsyncSession, task_id: int) -> list[Attachme
 
 async def chat_attachments(session: AsyncSession, project_id: int, ids: list[int]) -> list[Attachment]:
     """Files of a chat message (they belong to the project, not to a ticket)."""
-    q = select(Attachment).where(Attachment.project_id == project_id, Attachment.task_id.is_(None), Attachment.idea_id.is_(None), Attachment.doc_site_id.is_(None), Attachment.id.in_(ids))
+    q = select(Attachment).where(Attachment.project_id == project_id, Attachment.task_id.is_(None), Attachment.idea_id.is_(None), Attachment.doc_site_id.is_(None), Attachment.signal_id.is_(None), Attachment.issue_id.is_(None), Attachment.id.in_(ids))
     return list((await session.scalars(q.order_by(Attachment.id))).all())
 
 
@@ -1181,11 +1248,12 @@ async def agent_names(session: AsyncSession, project_id: int) -> dict[int, str]:
     return {a.id: a.name for a in (await session.scalars(select(Agent).where(Agent.project_id == project_id))).all()}
 
 
-async def ticket_text(session: AsyncSession, task: Task, comment_limit: int = COMMENT_PAGE, path=None) -> str:  # noqa: ANN001
+async def ticket_text(session: AsyncSession, task: Task, comment_limit: int = COMMENT_PAGE, path=None, *, names: dict[int, str] | None = None) -> str:  # noqa: ANN001
     """Compact ticket description for prompts and tools. ``path``: where an attachment is (default: in the runner)."""
     from ..orchestration.prompts import ticket_brief
 
-    names = await agent_names(session, task.project_id)
+    if names is None:
+        names = await agent_names(session, task.project_id)
     decisions = await list_decisions(session, task.id)
     comments = await recent_comments(session, task.id, comment_limit)
     total = await count_comments(session, task.id)
