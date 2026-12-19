@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, CircleDashed, Hourglass, Lightbulb, Pencil, Play, Send, Trash2, X } from "lucide-react";
+import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, CircleDashed, CircleDot, ExternalLink, Hourglass, Lightbulb, Pencil, Play, Send, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { api, errorMessage } from "../../api/client";
@@ -30,7 +30,7 @@ const PRIORITIES: Priority[] = ["low", "medium", "high", "urgent"];
 
 export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => void }) {
   const { t } = useTranslation();
-  const { project, canWrite, agentById } = useShell();
+  const { project, canWrite, agentById, openIssue } = useShell();
   const qc = useQueryClient();
   const task = useTask(taskId);
   const epics = useEpicsWith(task.data?.epic_id);
@@ -249,6 +249,33 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
             </div>
           ) : (
             data.needs_visual_proof && <div className="text-fg-2">{t("ticket.visualProof")}</div>
+          )}
+          {data.issue && (
+            <SideField label={t("ticket.issue")}>
+              <div data-part="ticket-issue" className="flex items-start gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    openIssue(data.issue!.id);
+                  }}
+                  className="flex min-w-0 flex-1 items-start gap-1.5 text-left hover:underline"
+                  title={t("ticket.issueOpen")}
+                >
+                  <CircleDot className="mt-0.5 size-4 shrink-0 text-fg-3" />
+                  <span className="min-w-0 break-words">
+                    {data.issue.number && <span className="text-fg-3">#{data.issue.number} </span>}
+                    {data.issue.title}
+                    <span className="block text-fg-3">{data.issue.source_name}</span>
+                  </span>
+                </button>
+                {data.issue.url && (
+                  <a href={data.issue.url} target="_blank" rel="noreferrer" aria-label={t("ticket.issueExternal", { source: data.issue.source_name })} title={t("ticket.issueExternal", { source: data.issue.source_name })} className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-fg-3 hover:bg-sunk hover:text-fg touch:size-11">
+                    <ExternalLink className="size-4" />
+                  </a>
+                )}
+              </div>
+            </SideField>
           )}
           <div className="space-y-1 border-t border-line pt-3 text-fg-3">
             <div>{t("ticket.created", { when: timeAgo(data.created_at) })}</div>

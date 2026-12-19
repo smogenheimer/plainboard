@@ -15,7 +15,8 @@ const CUSTOM = "__custom__";
 /** Path globs of an area reviewer (#29), one per line or separated by spaces. Not by commas: a glob may hold one. */
 const globs = (text: string) => text.split(/\s+/).filter(Boolean);
 
-export function ModelSelect({ provider, value, onChange }: { provider?: ProviderInfo; value: string; onChange: (v: string) => void }) {
+/** `defaultLabel`: what no model means where the default is another than the PlainBoard settings' one. */
+export function ModelSelect({ provider, value, onChange, defaultLabel }: { provider?: ProviderInfo; value: string; onChange: (v: string) => void; defaultLabel?: string }) {
   const { t } = useTranslation();
   const known = provider?.models.some((m) => m.id === value) ?? false;
   const [custom, setCustom] = useState(!known && !!value);
@@ -31,7 +32,7 @@ export function ModelSelect({ provider, value, onChange }: { provider?: Provider
           }
         }}
       >
-        {!value && <option value="">{t("team.defaultModel")}</option>}
+        {!value && <option value="">{defaultLabel ?? t("team.defaultModel")}</option>}
         {provider?.models.map((m) => (
           <option key={m.id} value={m.id}>
             {m.label}
@@ -136,6 +137,12 @@ export function AgentEditor({ agent, onClose }: { agent?: Agent; onClose: () => 
           <Button onClick={onClose}>{t("common.close")}</Button>
         ) : (
         <>
+          {/* Above the buttons: a refusal (e.g. the project's agent limit) is seen at once, not at the end of the long form. */}
+          {!!error && (
+            <div className="w-full">
+              <ErrorText error={error} />
+            </div>
+          )}
           {agent && !agent.is_manager && (
             <Button variant="danger" className="mr-auto" onClick={remove}>
               {t("common.delete")}
@@ -325,7 +332,6 @@ export function AgentEditor({ agent, onClose }: { agent?: Agent; onClose: () => 
             </Field>
           </div>
         </details>
-        <ErrorText error={error} />
       </div>
       </fieldset>
     </Modal>
