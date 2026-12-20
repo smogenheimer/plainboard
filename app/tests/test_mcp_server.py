@@ -290,6 +290,8 @@ def test_files_move_through_one_time_signed_addresses(client, project, monkeypat
     monkeypatch.setattr(file_links, "MAX_AGE", 15 * 60)
     ok, text = call(client, reader, "upload_url", project="demo-project", number=ticket["number"], filename="x.png")
     assert not ok and "only read" in text
+    # The address is checked before the body is read: more than the guard's 1 MB for anybody passes.
+    assert client.put(address("two-mb.bin", number=other["number"]), content=b"\0" * (2 * 1024 * 1024)).status_code == 201
     # The size limit, the same as for every upload.
     monkeypatch.setenv("PLAINBOARD_MAX_UPLOAD_MB", "1")
     config.get_config.cache_clear()
