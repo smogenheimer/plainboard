@@ -121,6 +121,8 @@ async def lifespan(app: FastAPI):
 # Every route of these is checked against its rule in services/access.py before it runs.
 API_MODULES = (auth, system, supervisor, telegram, telegram_app, accounts, actions, dashboards, users, tokens, projects, public, files, docs_public, docs_api, repositories, runners, secrets, signals, support, issues, tasks, columns, epics, todos, chat, questions, ideas, docs, knowledge, internal)
 
+TG_FRAME_ANCESTORS = "frame-ancestors 'self' https://web.telegram.org"
+
 
 def create_app() -> FastAPI:
     # No /docs, /redoc or /openapi.json: nothing uses them, and without a login they map the whole API for anyone.
@@ -173,7 +175,8 @@ def _mount_spa(app: FastAPI, static_dir: Path) -> None:
         if path and candidate.is_file() and static_dir.resolve() in candidate.parents:
             return FileResponse(candidate, headers=headers)
         if path.rstrip("/") == "tg" and (static_dir / "tg.html").exists():  # the Telegram Mini App (#26)
-            return FileResponse(static_dir / "tg.html", headers=headers)
+            # Telegram Web shows a Mini App in a frame of its own origin; the guard's default allows only 'self'.
+            return FileResponse(static_dir / "tg.html", headers={**headers, "Content-Security-Policy": TG_FRAME_ANCESTORS})
         return FileResponse(index, headers=headers)
 
 

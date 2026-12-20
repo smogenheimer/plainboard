@@ -34,7 +34,7 @@ UPLOADS = re.compile(r"^/api/(tasks/\d+/attachments|agents/\d+/attachments|proje
 RUN_PATHS = re.compile(r"^/api/internal/runs/(\d+)/")
 RUN_UPLOADS = re.compile(r"^/api/internal/runs/\d+/(attachments|doc-files|chat-files)$")
 # These check their key or access before they read the body.
-KEY_FIRST = ("/api/v1/signals", "/api/v1/issues", preview.PREFIX + "/", preview.BASE_PREFIX + "/")
+KEY_FIRST = ("/api/v1/signals", "/api/v1/issues", "/api/public/files/upload/", preview.PREFIX + "/", preview.BASE_PREFIX + "/")
 HSTS = (b"strict-transport-security", b"max-age=31536000")
 # On every response of PlainBoard's own; a route's own value of one wins (a stricter CSP of a file, say).
 # Not on previews: they carry another server's pages, its own headers, and PlainBoard's page may frame them.
