@@ -86,6 +86,7 @@ TABLES: tuple[Table, ...] = (
     Table("epics"),
     Table("tasks", refs={**AGENT, "column_id": "board_columns", "preferred_agent_id": "agents", "epic_id": "epics"}),
     Table("task_transitions"),
+    Table("task_commit_refs", ("task_id", "tasks"), {"task_id": "tasks"}),
     # Doc sites (#118): slug and domain are the installation's, so a copy gets free ones (and verifies its domain again).
     Table("doc_sites", sealed=("cloudflare_token_enc", "deepl_key_enc", "google_key_enc", "assistant_check_key_enc"), reset={"domain_verified_at": None}),
     # Signals (#227): the inbox moves with its keys and rules (a key's secret is only its hash: it works on the other side too).

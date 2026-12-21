@@ -105,6 +105,8 @@ export interface AuthStatus {
   setup_required: boolean;
   setup_password_required: boolean;
   oidc_mode?: "linked" | "native";
+  oidc_auto_redirect?: boolean;
+  oidc_signed_in?: boolean;
   local_admin_fallback?: boolean;
   user: User | null;
 }
@@ -222,7 +224,7 @@ export const useIssueSources = (pid: number) =>
 
 /** New and open issues, for the menu's counter. */
 export const useIssueCount = (pid: number) =>
-  useQuery({ queryKey: [...qk.issues(pid), "count"], queryFn: () => api.get<{ new: number; open: number; total: number }>(`/projects/${pid}/issues/count`) });
+  useQuery({ queryKey: [...qk.issues(pid), "count"], queryFn: () => api.get<{ attention: number; pull_attention: number; new: number; open: number; total: number }>(`/projects/${pid}/issues/count`) });
 
 /** How many signals are in the inbox, per severity: for the menu's counter. */
 export const useSignalCounts = (pid: number) =>

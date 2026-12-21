@@ -431,16 +431,17 @@ class SignalRule(Base):
 
 
 class IssueSource(Timestamps, Base):
-    """Where a project's issues come from (#252, services/issues.py): a GitHub repository, polled by
+    """Where a project's issues come from (#252, services/issues.py): a GitHub (or Gitea, #283) repository, polled by
     orchestration/issues.py (optionally poked by its webhook), or "api": an own system (a Discord bot, a help desk)
     that sends issues with this source's key (``POST /api/v1/issues``) and reads PlainBoard's answers back."""
 
     __tablename__ = "issue_sources"
     id: Mapped[int] = mapped_column(primary_key=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
-    kind: Mapped[str] = mapped_column(String(20))  # github | api
+    kind: Mapped[str] = mapped_column(String(20))  # github | gitea | api
     name: Mapped[str] = mapped_column(String(200), default="")
-    repo: Mapped[str] = mapped_column(String(200), default="")  # github: owner/name
+    repo: Mapped[str] = mapped_column(String(200), default="")  # github, gitea: owner/name
+    base_url: Mapped[str] = mapped_column(String(300), default="", server_default="")  # gitea: its installation, one an admin trusts (#283)
     # github: the project's repository whose own token it uses (else the project's or installation's GitHub token)
     repository_id: Mapped[int | None] = mapped_column(ForeignKey("repositories.id", ondelete="SET NULL"))
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -479,6 +480,7 @@ class Issue(Timestamps, Base):
     external_id: Mapped[str] = mapped_column(String(200))  # github: its number; api: the sender's id
     kind: Mapped[str] = mapped_column(String(10), default="issue")  # issue | pull (a GitHub pull request, #258)
     # pull: head, base, sha, draft, merged, checks (success|failure|pending|""), checks_etag, news (changes not told yet)
+    # (an issue's pull holds only news: ["ticket done"], its finished ticket not told yet, #266)
     pull: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     number: Mapped[str | None] = mapped_column(String(50))  # shown as #number
     title: Mapped[str] = mapped_column(String(300))
@@ -491,6 +493,7 @@ class Issue(Timestamps, Base):
     comment_count: Mapped[int] = mapped_column(Integer, default=0)
     external_created_at: Mapped[datetime | None] = mapped_column(DateTime)
     external_updated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    attention_since: Mapped[datetime | None] = mapped_column(DateTime)  # shared triage, independent of seen and manager delivery
     seen: Mapped[bool] = mapped_column(Boolean, default=False)  # a person or the manager looked at it ("new" until then)
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime)  # its manager was told of it
     task_id: Mapped[int | None] = mapped_column(ForeignKey("tasks.id", ondelete="SET NULL"), index=True)
@@ -524,7 +527,7 @@ class IssueEvent(Base):
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     source_id: Mapped[int] = mapped_column(ForeignKey("issue_sources.id", ondelete="CASCADE"), index=True)
     issue_id: Mapped[int] = mapped_column(ForeignKey("issues.id", ondelete="CASCADE"), index=True)
-    kind: Mapped[str] = mapped_column(String(20))  # comment | ticket | assigned | state
+    kind: Mapped[str] = mapped_column(String(20))  # comment | ticket | assigned | state | status (GitHub's issue status, #269)
     data: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     done_at: Mapped[datetime | None] = mapped_column(DateTime)
@@ -599,11 +602,13 @@ class McpCall(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
     user_id: Mapped[int] = mapped_column(Integer, index=True)
-    token_id: Mapped[int] = mapped_column(Integer)
+    token_id: Mapped[int | None] = mapped_column(Integer)
     tool: Mapped[str] = mapped_column(String(60))
     project_id: Mapped[int | None] = mapped_column(Integer)
     ok: Mapped[bool] = mapped_column(Boolean, default=True)
     error: Mapped[str] = mapped_column(String(300), default="")
+    oauth_grant: Mapped[str | None] = mapped_column(String(64))  # an MCP OAuth connection (McpOAuthGrant.id) instead of a token
+    oauth_client: Mapped[str | None] = mapped_column(String(64))  # ... and its client
 
 
 class UsedNonce(Base):
@@ -625,6 +630,7 @@ class UserSession(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
     oidc: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())  # an OidcSession goes with it
+    mcp: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())  # an MCP connection's (McpOAuthGrant): never a login
 
 
 class OidcIdentity(Base):
@@ -643,7 +649,49 @@ class OidcTransaction(Base):
     verifier: Mapped[str] = mapped_column(String(128))
     nonce: Mapped[str] = mapped_column(String(128))
     link_session_id: Mapped[str | None] = mapped_column(String(64))
+    mcp_request: Mapped[str | None] = mapped_column(String(64))
     expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+
+
+class McpOAuthClient(Base):
+    __tablename__ = "mcp_oauth_clients"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    metadata_json: Mapped[dict] = mapped_column(JSON)
+    secret: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+
+
+class McpOAuthGrant(Base):
+    """One MCP authorization and its current credentials. Only credential hashes are stored."""
+
+    __tablename__ = "mcp_oauth_grants"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    client_id: Mapped[str] = mapped_column(ForeignKey("mcp_oauth_clients.id", ondelete="CASCADE"), index=True)
+    resource: Mapped[str] = mapped_column(String(512))
+    authorization: Mapped[dict] = mapped_column(JSON)
+    session_id: Mapped[str | None] = mapped_column(ForeignKey("oidc_sessions.session_id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    session_version: Mapped[int | None] = mapped_column(Integer)
+    read_only: Mapped[bool | None] = mapped_column(Boolean)
+    code_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
+    access_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
+    access_expires_at: Mapped[datetime | None] = mapped_column(DateTime)
+    refresh_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class McpOAuthSpentRefresh(Base):
+    """A used authorization code or rotated refresh credential (the last few of a grant). Reuse revokes the grant owning it."""
+
+    __tablename__ = "mcp_oauth_spent_refresh"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    grant_id: Mapped[str] = mapped_column(ForeignKey("mcp_oauth_grants.id", ondelete="CASCADE"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 class OidcSession(Base):
@@ -990,6 +1038,17 @@ class TaskTransition(Base):
     from_status: Mapped[str | None] = mapped_column(String(20))  # None: the ticket was created
     status: Mapped[str] = mapped_column(String(20))
     at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class TaskCommitRef(Base):
+    __tablename__ = "task_commit_refs"
+    __table_args__ = (UniqueConstraint("task_id", "repository", "sha"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"))
+    repository: Mapped[str] = mapped_column(String(255))
+    sha: Mapped[str] = mapped_column(String(64))
+    url: Mapped[str | None] = mapped_column(String(2083))
 
 
 class Comment(Base):

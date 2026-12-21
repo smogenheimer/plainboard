@@ -1,5 +1,5 @@
 """GitHub's REST API for issue sources (#252, services/issues.py): issues and comments of a repository read with
-ETags (a 304 costs no rate limit), a comment written, an assignee set. Only HTTP, no database; every failure is a
+ETags (a 304 costs no rate limit), a comment written, an assignee set, an issue's status set or the issue closed. Only HTTP, no database; every failure is a
 ``GitHubError`` that the caller records on the source and retries later, never one that stops other work."""
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import httpx
 
 API = "https://api.github.com"
 TIMEOUT = 20
+STATUS_API_VERSION = "2026-03-10"  # the REST version that documents issue statuses
 MAX_PAGES = 10  # 1000 issues or comments per poll; the rest come with the next one
 
 
@@ -43,6 +44,8 @@ def iso(at: datetime) -> str:
 
 
 class GitHub:
+    name = "GitHub"  # in its errors (services/gitea_issues.Gitea speaks the same for Gitea)
+
     def __init__(self, token: str | None, transport: httpx.AsyncBaseTransport | None = None):
         headers = {"Accept": "application/vnd.github+json", "User-Agent": "plainboard", "X-GitHub-Api-Version": "2022-11-28"}
         if token:
@@ -59,14 +62,14 @@ class GitHub:
         try:
             resp = await self._client.request(method, url, **kw)
         except httpx.HTTPError as exc:
-            raise GitHubError(f"GitHub is not reachable: {type(exc).__name__} {exc}".strip()) from exc
+            raise GitHubError(f"{self.name} is not reachable: {type(exc).__name__} {exc}".strip()) from exc
         if resp.status_code in (403, 429) and (resp.headers.get("x-ratelimit-remaining") == "0" or resp.headers.get("retry-after")):
             retry = None
             if reset := resp.headers.get("x-ratelimit-reset"):
                 retry = datetime.fromtimestamp(int(reset), UTC).replace(tzinfo=None)
             elif after := resp.headers.get("retry-after"):
                 retry = datetime.now(UTC).replace(tzinfo=None) + _seconds(after)
-            raise GitHubError("GitHub's rate limit is used up", retry)
+            raise GitHubError(f"{self.name}'s rate limit is used up", retry)
         if resp.status_code >= 400 and resp.status_code != 304 and resp.status_code not in ok:
             message = ""
             try:
@@ -74,7 +77,7 @@ class GitHub:
             except ValueError:
                 pass
             hint = " (the token may not read or write this repository's issues)" if resp.status_code in (401, 403, 404) else ""
-            raise GitHubError(f"GitHub answered {resp.status_code}{': ' + message[:200] if message else ''}{hint}")
+            raise GitHubError(f"{self.name} answered {resp.status_code}{': ' + message[:200] if message else ''}{hint}")
         return resp
 
     async def pages(self, url: str, params: dict[str, Any], etag: str = "") -> Page:
@@ -144,6 +147,18 @@ class GitHub:
 
     async def assign(self, repo: str, number: str, login: str) -> None:
         await self._send("POST", f"/repos/{repo}/issues/{number}/assignees", json={"assignees": [login]})
+
+    async def close(self, repo: str, number: str, reason: str = "completed", *, pull: bool = False) -> dict[str, Any]:
+        """Close an issue (with its reason) or a pull request (unmerged; it has no reason)."""
+        if pull:
+            return dict((await self._send("PATCH", f"/repos/{repo}/pulls/{number}", json={"state": "closed"})).json())
+        return dict((await self._send("PATCH", f"/repos/{repo}/issues/{number}", json={"state": "closed", "state_reason": reason})).json())
+
+    async def set_status(self, repo: str, number: str, status: str) -> str:
+        """GitHub's issue status (#269, public preview: Backlog, Todo, In progress, ...); returns the status the issue has
+        afterwards, "" for none: GitHub ignores ``status`` where the repository has no issue statuses."""
+        resp = await self._send("PATCH", f"/repos/{repo}/issues/{number}", json={"status": status}, headers={"X-GitHub-Api-Version": STATUS_API_VERSION})
+        return str((resp.json().get("status") or {}).get("name") or "")
 
 
 

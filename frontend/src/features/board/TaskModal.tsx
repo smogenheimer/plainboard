@@ -3,7 +3,7 @@ import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, CircleDashed, 
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { api, errorMessage } from "../../api/client";
-import { qk, useMe, useTask } from "../../api/queries";
+import { qk, useMe, useMeta, useTask } from "../../api/queries";
 import type { Assignment, Attachment, Comment, Priority, TaskDetail, TaskStatus } from "../../api/types";
 import { AttachmentGrid } from "../../components/AttachmentGrid";
 import { Lightbox } from "../../components/Lightbox";
@@ -31,6 +31,8 @@ const PRIORITIES: Priority[] = ["low", "medium", "high", "urgent"];
 export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => void }) {
   const { t } = useTranslation();
   const { project, canWrite, agentById, openIssue } = useShell();
+  // A runnerless board has no manager to hand to.
+  const canHandToManager = canWrite && !useMeta().data?.runnerless;
   const qc = useQueryClient();
   const task = useTask(taskId);
   const epics = useEpicsWith(task.data?.epic_id);
@@ -187,11 +189,28 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
               </div>
             </section>
           )}
+          {!!data.commit_refs?.length && (
+            <section>
+              <SectionTitle>{t("ticket.commitReferences")}</SectionTitle>
+              <ul className="divide-y divide-line">
+                {data.commit_refs.map(({ repository, sha, url }) => (
+                  <li key={`${repository} ${sha}`} className="flex flex-wrap items-baseline gap-x-2 py-2">
+                    <span className="min-w-0 break-all">{repository}</span>
+                    {url && /^https?:\/\//i.test(url) ? (
+                      <a className="font-mono underline" href={url} target="_blank" rel="noopener noreferrer" title={sha}>
+                        {sha.slice(0, 12)}
+                      </a>
+                    ) : <code title={sha}>{sha.slice(0, 12)}</code>}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
           <Assignments assignments={data.assignments} canWrite={canWrite} />
           <Comments key={taskId} taskId={taskId} comments={data.comments} total={data.comment_count} canWrite={canWrite} />
         </div>
         <aside className="order-first min-w-0 space-y-4 md:order-none">
-          {canWrite && (
+          {canHandToManager && (
             <>
               <Button variant="primary" className="w-full" icon={<Play className="size-3.5" />} onClick={handToManager} disabled={data.manager_active}>
                 {data.manager_active ? t("ticket.withManager") : t("ticket.handToManager")}
@@ -634,7 +653,7 @@ function WorkTime({ task }: { task: TaskDetail }) {
 
 function Assignments({ assignments, canWrite }: { assignments: Assignment[]; canWrite: boolean }) {
   const { t } = useTranslation();
-  const { agentById, openChat } = useShell();
+  const { agentById, openChat, chat } = useShell();
   const [open, setOpen] = useState<number | null>(null);
   if (!assignments.length) return null;
   return (
@@ -691,7 +710,7 @@ function Assignments({ assignments, canWrite }: { assignments: Assignment[]; can
                     </details>
                   )}
                   <div className="flex gap-2">
-                    {agent && (
+                    {agent && chat && (
                       <Button size="sm" icon={<Bot className="size-3.5" />} onClick={() => openChat(agent.id)}>
                         {t("ticket.openAgentChat")}
                       </Button>
@@ -887,7 +906,7 @@ function Comments({ taskId, comments, total, canWrite }: { taskId: number; comme
             c.author_kind === "agent"
               ? (agent?.name ?? t("ticket.agent"))
               : c.author_kind === "system"
-                ? t("ticket.system")
+                ? (c.author_name || t("ticket.system"))
                 : c.author_name && c.author_name !== me?.name
                   ? c.author_name
                   : t("ticket.you");

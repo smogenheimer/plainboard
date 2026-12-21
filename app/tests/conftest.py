@@ -110,6 +110,7 @@ class FakeRunner:
         self.specs: list[RunSpec] = []
         self.sign_in_outbox = {}
         self.completions: list[CompletionSpec] = []
+        self.completion_texts: list[str] = []  # given by the next completions before "SUMMARY #n"
         self.notices: list[tuple[int, str]] = []
         self.notice_keys: list[tuple[int, str]] = []  # notices whose reading a turn reports (READ)
         self.limit_windows: list[LimitWindow] = []
@@ -268,7 +269,8 @@ class FakeRunner:
         self.completions.append(spec)
         while self.summary_hold:
             await asyncio.sleep(0.01)
-        return CompletionResult(text=f"SUMMARY #{len(self.completions)}", input_tokens=100, output_tokens=10, cost_usd=0.0001)
+        text = self.completion_texts.pop(0) if self.completion_texts else f"SUMMARY #{len(self.completions)}"
+        return CompletionResult(text=text, input_tokens=100, output_tokens=10, cost_usd=0.0001)
 
     async def cancel(self, run_id: int) -> None:
         pass
@@ -883,6 +885,17 @@ def fresh_sign_in_brake(monkeypatch):
     from plainboard.services import users
 
     monkeypatch.setattr(users, "_brake", users.SignInBrake())
+
+
+@pytest.fixture(autouse=True)
+def fresh_mcp_oauth_limits(monkeypatch):
+    """Registrations and sign-ins of earlier tests (all from the test client's address) don't count for later ones."""
+    from plainboard.api import mcp_consent
+    from plainboard.services.personal_tokens import RateLimit
+
+    for name in ("registrations", "registrations_total", "sign_ins"):
+        limit = getattr(mcp_consent, name)
+        monkeypatch.setattr(mcp_consent, name, RateLimit(limit.rate, limit.window))
 
 
 @pytest.fixture(autouse=True)

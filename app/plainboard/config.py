@@ -19,12 +19,22 @@ class Config(BaseSettings):
     database: str = ""
     uploads_dir: Path = Path("/uploads")
     static_dir: Path = Path("/app/static")
+    runnerless: bool = False
     runner_url: str = "http://runner:8090"
     # How the runner reaches this app (tool calls from agents).
     internal_url: str = "http://app:8080"
     password: str | None = None
     oidc_mode: Literal["local", "linked", "native"] = "local"
+    oidc_auto_redirect: bool = False
     oidc_issuer: str = ""
+    mcp_rate_limit: int = Field(default=120, ge=0)
+    mcp_project_management: bool = False
+    mcp_oauth_resource: str = ""
+    mcp_oauth_simplified: bool = False
+    # How long an approved MCP connection may last, on its own OIDC session (not the browser's).
+    mcp_oauth_max_age_seconds: int = Field(default=2592000, gt=0, le=7776000)
+    # Hosts besides loopback (127.0.0.1, [::1], localhost) an MCP client may send the sign-in back to.
+    mcp_oauth_redirect_hosts: list[str] = Field(default_factory=lambda: ["claude.ai"])
     oidc_client_id: str = ""
     oidc_client_secret: SecretStr = SecretStr("")
     oidc_redirect_uri: str = ""
@@ -95,6 +105,14 @@ class Config(BaseSettings):
 
     @model_validator(mode="after")
     def _valid_oidc_configuration(self) -> "Config":
+        if self.mcp_oauth_resource:
+            resource = urlsplit(self.mcp_oauth_resource)
+            if (self.oidc_mode == "local" or resource.scheme != "https" or not resource.hostname
+                    or resource.username is not None or resource.path != "/mcp" or resource.query or resource.fragment):
+                raise ValueError("MCP OAuth requires OIDC and an absolute HTTPS resource URL ending in /mcp")
+            callback = urlsplit(self.oidc_redirect_uri)
+            if (resource.scheme, resource.hostname, resource.port or 443) != (callback.scheme, callback.hostname, callback.port or 443):
+                raise ValueError("MCP OAuth and the OIDC callback must use the same origin")
         if self.oidc_mode == "local":
             return self
         if not self.oidc_client_id or not self.oidc_client_secret.get_secret_value():

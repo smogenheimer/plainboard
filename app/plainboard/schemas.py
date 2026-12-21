@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from plainboard_protocol import LimitWindow
-from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_validator, model_validator
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, PlainSerializer, field_validator, model_validator
 
 from .models import ProjectRole
 
@@ -572,7 +572,7 @@ class ProjectCreate(BaseModel):
     account_id: int | None = None
     runner_id: int | None = None  # where it starts (None: the built-in runner); not sent: the owner's first allowed one
     repositories: list[RepositoryCreate] = Field(default_factory=list)
-    first_steps: bool = False  # start with the two tickets that set a new project up (services/projects.FIRST_STEPS)
+    first_steps: bool = False  # start with the three tickets that set a new project up (services/projects.FIRST_STEPS)
 
 
 class ProjectUpdate(BaseModel):
@@ -1119,6 +1119,17 @@ class PersonalTokenOut(ORM):
     token: str | None = None  # only in the answer that creates the token
 
 
+class McpConnectionOut(BaseModel):
+    """An MCP client a person let in through OAuth (services/mcp_oauth.py)."""
+    id: str
+    client: str  # its name; empty: it gave none
+    destination: str  # where its sign-in went back to
+    read_only: bool
+    created_at: UTCDateTime
+    last_used_at: UTCDateTime | None
+    expires_at: UTCDateTime
+
+
 class CommentCreate(BaseModel):
     body: str = Field(min_length=1)
 
@@ -1214,12 +1225,13 @@ class SignalKeyOut(ORM):
 
 
 class IssueSourceIn(BaseModel):
-    kind: Literal["github", "api"]
+    kind: Literal["github", "gitea", "api"]
     name: str = Field(default="", max_length=200)
-    repo: str = Field(default="", max_length=200)  # github: owner/name
+    repo: str = Field(default="", max_length=200)  # github, gitea: owner/name
+    base_url: str = Field(default="", max_length=300)  # gitea: its installation (one an admin trusts, #283)
     repository_id: int | None = None  # github: a repository of the project (its token, its GitHub name)
-    token: str | None = Field(default=None, max_length=500)  # github: its own token (issues read and write)
-    pulls: bool = False  # github: read its pull requests too (#258)
+    token: str | None = Field(default=None, max_length=500)  # github, gitea: its own token (issues read and write)
+    pulls: bool = False  # github, gitea: read its pull requests too (#258)
 
 
 class IssueSourcePatch(BaseModel):
@@ -1234,6 +1246,7 @@ class IssueSourceOut(BaseModel):
     kind: str
     name: str
     repo: str
+    base_url: str = ""  # gitea: its installation
     repository_id: int | None
     enabled: bool
     last_sync_at: UTCDateTime | None
@@ -1261,6 +1274,7 @@ class IssuePull(BaseModel):
 
 
 class IssueOut(BaseModel):
+    attention_since: UTCDateTime | None
     id: int
     source_id: int
     source_name: str
@@ -1294,10 +1308,17 @@ class IssueCommentOut(BaseModel):
     attachments: list[AttachmentOut] = Field(default_factory=list)
 
 
+class IssueGithubStatus(BaseModel):
+    status: str  # GitHub's issue status PlainBoard last set (#269): Backlog, Todo, In progress, In review
+    sent: bool
+    error: str = ""  # GitHub's refusal (no rights, no issue statuses in the repository)
+
+
 class IssueDetail(IssueOut):
     body: str
     comments: list[IssueCommentOut]
     attachments: list[AttachmentOut]
+    github_status: IssueGithubStatus | None = None
 
 
 class IssuePage(BaseModel):
@@ -1327,7 +1348,15 @@ class IssueTemplates(BaseModel):
     done: str | None = Field(default=None, max_length=4000)
 
 
+class IssueAttentionIn(BaseModel):
+    pending: bool
+
+
+IssueNotifications = Literal["off", "inbox", "wake"]
+
+
 class IssueSettingsIn(BaseModel):
+    manager_notifications: IssueNotifications | None = None
     auto_reply: bool | None = None
     templates: IssueTemplates | None = None
     set_assignee: bool | None = None
@@ -1336,6 +1365,7 @@ class IssueSettingsIn(BaseModel):
 
 
 class IssueSettingsOut(BaseModel):
+    manager_notifications: IssueNotifications
     auto_reply: bool
     templates: dict[str, str]
     set_assignee: bool
@@ -1404,7 +1434,33 @@ class DecisionOut(ORM):
     created_at: UTCDateTime
 
 
+CommitRepository = Annotated[str, Field(max_length=255, pattern=r"^[A-Za-z0-9][A-Za-z0-9._~:/-]*$")]
+CommitSha = Annotated[str, Field(pattern=r"^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$")]
+
+
+class CommitRefKey(BaseModel):
+    repository: CommitRepository
+    sha: CommitSha
+
+
+class CommitRefCreate(CommitRefKey):
+    url: AnyHttpUrl | None = None
+
+    @model_validator(mode="after")
+    def no_credentials_in_url(self) -> "CommitRefCreate":
+        if self.url is not None and (self.url.username is not None or self.url.password is not None):
+            raise ValueError("Use a commit URL without credentials")
+        return self
+
+
+class CommitRefOut(ORM):
+    repository: str
+    sha: str
+    url: str | None
+
+
 class TaskDetail(TaskOut):
+    commit_refs: list[CommitRefOut] = Field(default_factory=list)
     # Where the ticket stands, kept by PlainBoard from the reports ("" while it has only a few).
     state: str = ""
     state_updated_at: UTCDateTime | None = None

@@ -211,6 +211,7 @@ class DocsAssistant:
         the page the visitor was on."""
         if not site.assistant_enabled:
             raise NotFound("Not found")
+        self.runs.require_runner()
         self._forget_old()
         text = assistant.check_question(text)
         asked = docs_questions.Asked(
@@ -353,15 +354,16 @@ class DocsAssistant:
                 raise
             blocked = checked.verdict is not None and not checked.verdict.allowed
             if blocked or (checked.error and not chat.check.fail_open):
+                answer = docs_check.refusal(chat.lang) if blocked else ""
+                try:
+                    await asyncio.shield(self._record(chat, ctx, started, None, checked.error or None, False, answer, checked=checked))
+                except Exception:
+                    log.exception("Doc assistant check %s not stored for the statistics", spec.run_id)
                 if blocked:
-                    queue.put_nowait({"type": "done", "text": docs_check.refusal(chat.lang), "sources": [], "cut": False})
+                    queue.put_nowait({"type": "done", "text": answer, "sources": [], "cut": False})
                 else:
                     queue.put_nowait({"type": "error", "message": assistant.FAILED})
                 queue.put_nowait(None)
-                try:
-                    await asyncio.shield(self._record(chat, ctx, started, None, checked.error or None, False, docs_check.refusal(chat.lang) if blocked else "", checked=checked))
-                except Exception:
-                    log.exception("Doc assistant check %s not stored for the statistics", spec.run_id)
                 return
         await self._answer(chat, spec, ctx, queue, started, max_chars, checked)
 
@@ -415,10 +417,11 @@ class DocsAssistant:
                 chat.session_id = result.session_id
             if cut or (error and _session_lost(error)):
                 chat.session_id = None  # a cut answer is no context to go on from
+            completion = None
             if not cancelled:
                 if error and not cut:
                     log.warning("Doc assistant of site %s: %s", chat.site_id, truncate(error, 300))
-                    queue.put_nowait({"type": "error", "message": assistant.FAILED})
+                    completion = {"type": "error", "message": assistant.FAILED}
                 else:
                     raw = (result.text if result is not None and not cut else "") or step
                     declined = docs_questions.NO_ANSWER in raw
@@ -426,13 +429,16 @@ class DocsAssistant:
                     if cut:
                         text = text.rstrip() + " …"
                     sources = [{"title": title, "url": url} for url, title in chat.seen.items() if f"({url})" in text or f"({url}#" in text]
-                    queue.put_nowait({"type": "done", "text": text, "sources": sources, "cut": cut})
+                    completion = {"type": "done", "text": text, "sources": sources, "cut": cut}
                     answer = text
-                queue.put_nowait(None)
+            # The next question checks the day's usage as soon as this one finishes.
             try:
                 await asyncio.shield(self._record(chat, ctx, started, result, None if cut else error, cancelled, answer, declined, checked))
             except Exception:
                 log.exception("Doc assistant turn %s not stored for the statistics", spec.run_id)
+            if completion is not None:
+                queue.put_nowait(completion)
+                queue.put_nowait(None)
 
     async def _record(
         self, chat: Chat, ctx: RunContext, started, result, error: str | None, cancelled: bool, answer: str = "", declined: bool = False,

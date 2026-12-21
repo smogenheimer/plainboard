@@ -19,8 +19,9 @@ import clsx from "clsx";
 import { Archive, ArrowDownUp, Check, ChevronDown, Columns3, Plus, Search } from "lucide-react";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
+import { agentControls } from "../../lib/agentControls";
 import { api } from "../../api/client";
-import { qk, useColumns, useEpics, useMe, useTasks } from "../../api/queries";
+import { qk, useColumns, useEpics, useMe, useMeta, useTasks } from "../../api/queries";
 import type { BoardColumn, Task, TaskStatus } from "../../api/types";
 import { Button, ChatPanelToggle, IconButton, Input, Select, Spinner } from "../../components/ui";
 import { useAutoGrow, useMediaQuery, useSharedStored, useStored } from "../../lib/hooks";
@@ -61,8 +62,9 @@ export function Board() {
   const tasks = useTasks(project.id);
   const customColumns = useColumns(project.id);
   const [columnsOpen, setColumnsOpen] = useState(false);
-  // With a manager, "Add ticket" hands a described wish to it; without one, a title goes into the Backlog.
-  const manager = agents.find((a) => a.is_manager && a.enabled);
+  const runnerless = useMeta().data?.runnerless;
+  // With a manager, "Add ticket" hands a described wish to it; without one (or on a runnerless board), a title goes into the Backlog.
+  const { manager } = agentControls(runnerless, agents);
   const [requesting, setRequesting] = useState(false);
   const [handedOver, setHandedOver] = useState(false);
   useEffect(() => {
@@ -272,7 +274,7 @@ export function Board() {
           </div>
         </div>
       )}
-      {empty && adding === null && <p className="mx-4 mb-3 max-w-prose text-fg-2">{t("board.hint")}</p>}
+      {empty && adding === null && !runnerless && <p className="mx-4 mb-3 max-w-prose text-fg-2">{t("board.hint")}</p>}
       <BoardEpicContext.Provider value={epicShown}>
       <LabelFilterContext.Provider value={addLabel}>
       <DndContext sensors={sensors} collisionDetection={collision} onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={() => setActiveId(null)}>

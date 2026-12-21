@@ -32,6 +32,7 @@ from ..services import users as user_service
 from ..services import usage as usage_service
 from ..services import version as version_service
 from ..services.errors import ServiceError
+from ..services.gitea_issues import normalize_bases
 from ..orchestration.runner_client import RunnerError
 from .deps import Runner, Runs, Session, Who
 
@@ -50,20 +51,25 @@ _runner_seen: dict[str, Any] = {"providers": [], "failing_since": None}
 
 @router.get("/meta")
 async def meta(runner: Runner, session: Session) -> dict[str, Any]:
-    try:
-        every = await runner.providers()
-        _runner_seen.update(providers=every, failing_since=None)
-        runner_ok = True
-    except RunnerError:
-        since = _runner_seen["failing_since"] = _runner_seen["failing_since"] or time.monotonic()
-        runner_ok = time.monotonic() - since < RUNNER_DOWN_AFTER_SECONDS
-        every = _runner_seen["providers"] if runner_ok else []
+    runnerless = get_config().runnerless
+    every, runner_ok = [], False
+    if not runnerless:
+        try:
+            every = await runner.providers()
+            _runner_seen.update(providers=every, failing_since=None)
+            runner_ok = True
+        except RunnerError:
+            since = _runner_seen["failing_since"] = _runner_seen["failing_since"] or time.monotonic()
+            runner_ok = time.monotonic() - since < RUNNER_DOWN_AFTER_SECONDS
+            every = _runner_seen["providers"] if runner_ok else []
     providers = [p.model_dump() for p in await account_service.catalog(session, every)] if every else []
     return {
         "providers": providers,
         # Providers that are an endpoint, set up or not: what an account can be added for.
         "endpoints": [p.model_dump() for p in every if p.endpoint is not None],
         "runner_ok": runner_ok,
+        "runnerless": runnerless,
+        "mcp_oauth_resource": get_config().mcp_oauth_resource,
         "statuses": [s.value for s in TaskStatus],
         "pinned_note_budget_chars": note_service.PINNED_LARGE_CHARS,
         # Semantic search can exist here (PostgreSQL with pgvector): the project settings show its switch.
@@ -242,6 +248,8 @@ async def get_settings(session: Session) -> SettingsOut:
 
 @router.put("/settings", response_model=SettingsOut)
 async def put_settings(body: SettingsUpdate, session: Session, runs: Runs, request: Request, background: BackgroundTasks) -> SettingsOut:
+    if "gitea_instances" in body.values:  # only these are ever asked (#283): each a checked base URL
+        body.values["gitea_instances"] = normalize_bases(body.values["gitea_instances"])
     try:
         await settings_service.update(session, body.values)
     except ValueError as exc:

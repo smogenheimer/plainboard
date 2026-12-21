@@ -6,12 +6,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from .api import accounts, actions, auth, browser, chat, columns, dashboards, docs, epics, docs_api, docs_public, files, ideas, internal, issues, knowledge, mcp_server, preview, projects, public, questions, repositories, runners, secrets, signals, supervisor, support, system, tasks, telegram, telegram_app, todos, tokens, users, ws
+from .api import accounts, actions, auth, browser, chat, columns, dashboards, docs, epics, docs_api, docs_public, files, ideas, internal, issues, knowledge, mcp_consent, mcp_server, preview, projects, public, questions, repositories, runners, secrets, signals, supervisor, support, system, tasks, telegram, telegram_app, todos, tokens, users, ws
 from .api.deps import authorize
-from .api.guard import Guard
+from .api.guard import Guard, browser_navigation
 from .config import get_config
 from .db import dispose_engine, init_engine, sessionmaker
 from .migrate import upgrade
@@ -35,6 +35,7 @@ from .orchestration.telegram import TelegramWatcher
 from .models import utcnow
 from . import logsafe
 from .security import init_security
+from .services import mcp_oauth
 from .services import preview as preview_service
 from .services import version as version_service
 from .services.errors import ServiceError
@@ -43,6 +44,16 @@ LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
 logsafe.install(LOG_FORMAT)  # httpx logs every request's URL, and Telegram's carries the bot's token
 log = logging.getLogger("plainboard")
+
+# These URLs are opened directly by links or provider redirects, as well as by clients.
+BROWSER_LINKS = {
+    "/api/attachments/{attachment_id}",
+    "/api/projects/{project_id}/work-report",
+    "/api/projects/{project_id}/work-log",
+    "/api/auth/oidc/start",
+    "/api/auth/oidc/callback",
+}
+BROWSER_ERRORS = {403: "forbidden", 404: "not_found", 410: "gone"}
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -66,6 +77,7 @@ async def lifespan(app: FastAPI):
     standstill = app.state.standstill = StandstillWatcher(sessionmaker(), runs, config.standstill_interval_seconds)
     signal_watcher = app.state.signals = SignalWatcher(sessionmaker(), runs, config.signal_interval_seconds)
     issue_watcher = app.state.issues = IssueWatcher(sessionmaker(), runs, config.issue_interval_seconds)
+    runs.issue_transport = lambda: issue_watcher.transport
     limits_watcher = LimitsWatcher(runs, config.limits_interval_seconds)
     limit_pause = app.state.limit_pause = LimitPauseWatcher(sessionmaker(), runs, config.limit_pause_interval_seconds)
     updates = app.state.updates = UpdateWatcher(sessionmaker(), runner, config.update_interval_seconds)
@@ -77,20 +89,21 @@ async def lifespan(app: FastAPI):
     app.state.preview_client = preview.new_client()
     await runs.start()
     scheduler.start()
-    job_watcher.start()
-    landing.start()
-    tidy.start()
-    standstill.start()
     signal_watcher.start()
     issue_watcher.start()
-    limits_watcher.start()
-    limit_pause.start()
-    updates.start()
-    cleanup.start()
     search_index.start()
-    docs_watcher.start()
     telegram_watcher.start()
     dashboard_watcher.start()
+    cleanup.start()  # also the retention of files, support messages and doc questions
+    if not config.runnerless:
+        job_watcher.start()
+        landing.start()
+        tidy.start()
+        standstill.start()
+        limits_watcher.start()
+        limit_pause.start()
+        updates.start()
+        docs_watcher.start()
     log.info("PlainBoard ready")
     try:
         async with app.state.mcp.run():
@@ -137,7 +150,11 @@ def create_app() -> FastAPI:
         return await call_next(request)
 
     @app.exception_handler(ServiceError)
-    async def service_error(_request: Request, exc: ServiceError) -> JSONResponse:
+    async def service_error(request: Request, exc: ServiceError) -> Response:
+        route = getattr(request.scope.get("route"), "path", None)
+        if route in BROWSER_LINKS and browser_navigation(request):
+            destination = "/" if exc.status_code == 401 else "/?browser_error=" + BROWSER_ERRORS.get(exc.status_code, "unavailable")
+            return RedirectResponse(destination, status_code=303, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
         return JSONResponse({"detail": str(exc)}, status_code=exc.status_code, headers=exc.headers)
 
     for module in API_MODULES:
@@ -151,6 +168,8 @@ def create_app() -> FastAPI:
     # PlainBoard as an MCP server for a person's own AI client: a personal token, never the login cookie.
     app.state.mcp = mcp_server.Endpoint(app)
     app.add_route(mcp_server.PATH, app.state.mcp, methods=["GET", "POST", "DELETE"], include_in_schema=False)
+    app.add_route(mcp_server.METADATA_PATH, mcp_server.oauth_metadata, methods=["GET"], include_in_schema=False)
+    app.include_router(mcp_consent.router)
     _mount_spa(app, get_config().static_dir)
     app.add_middleware(docs_public.DocHost)  # a doc site's own domain: that site and nothing else
     app.add_middleware(Guard)  # outermost: before anything else sees the request
@@ -166,11 +185,17 @@ def _mount_spa(app: FastAPI, static_dir: Path) -> None:
         app.mount("/assets", StaticFiles(directory=static_dir / "assets"), name="assets")
 
     @app.get("/{path:path}", include_in_schema=False)
-    async def spa(path: str) -> FileResponse:
+    async def spa(path: str, request: Request) -> FileResponse:
         if path.startswith("api/"):
             raise ServiceError("Not found", 404)
         # Revalidate: an installed app must pick up a new build, and must notice when the server is gone.
         headers = {"Cache-Control": "no-cache"}
+        if mcp_oauth.CONSENT_QUERY in request.query_params:  # the consent page, whichever file shows it
+            headers.update({
+                "Cache-Control": "no-store",
+                "Content-Security-Policy": "frame-ancestors 'none'",
+                "Referrer-Policy": "no-referrer",
+            })
         candidate = (static_dir / path).resolve()
         if path and candidate.is_file() and static_dir.resolve() in candidate.parents:
             return FileResponse(candidate, headers=headers)

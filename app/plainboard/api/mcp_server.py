@@ -1,8 +1,8 @@
 """PlainBoard as an MCP server for a person's own AI client (Claude Desktop, Claude Code, Cursor, ...).
 
 ``/mcp`` speaks MCP over Streamable HTTP (the official SDK, stateless, JSON answers: no request stays
-open, behind Cloudflare's 100 s limit). It takes a personal token (services/personal_tokens.py) as
-Bearer and never the login cookie, so a page of another site can't use it with the browser's login.
+open, behind Cloudflare's 100 s limit). It accepts a personal token or an MCP OAuth access token
+as Bearer and never uses the browser's login cookie.
 
 Every tool acts as the token's person with exactly their rights: what changes something goes through
 the REST endpoint the UI uses, in this process (same rules in services/access.py, same side effects);
@@ -32,14 +32,14 @@ from mcp_types import ToolAnnotations
 from pydantic import Field
 from sqlalchemy import select
 from starlette.requests import HTTPConnection
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, RedirectResponse
 from starlette.types import Message, Receive, Scope, Send
 
 from ..config import get_config
 from ..db import sessionmaker
 from ..models import Attachment, Decision, DecisionStatus, Project, Run, RunStatus, Task
-from ..schemas import CustomerTextIn, HealthOut
-from ..services import access
+from ..schemas import CommitRepository, CommitSha, CustomerTextIn, HealthOut
+from ..services import access, mcp_oauth
 from ..services import agents as agent_service
 from ..services import board as board_service
 from ..services import decisions as decision_service
@@ -56,9 +56,10 @@ from ..tools import board as board_tools
 from ..tools import team as team_tools
 from ..tools.registry import ToolError as AgentToolError
 from . import files as files_api
-from .guard import is_https
+from .guard import browser_navigation, is_https
 
 PATH = "/mcp"
+METADATA_PATH = "/.well-known/oauth-protected-resource" + PATH
 WAIT_MAX = 50  # seconds a tool may wait: far below Cloudflare's 100 s
 TEXT_INLINE = 64 * 1024  # a text attachment up to this size comes back as text
 # The SDK holds a whole /mcp request in memory before it parses it: kept at its 4 MB, not raised to the
@@ -74,6 +75,13 @@ INSTRUCTIONS = (
     "If you hold your token, the REST API works too, with the token as Bearer: POST multipart 'files' to "
     "/api/tasks/<ticket id>/attachments (upload_url shows it), GET /api/attachments/<id>."
 )
+
+RUNNERLESS_INSTRUCTIONS = (
+    "PlainBoard is a shared Kanban board. You act as the person whose token this is, with their rights. "
+    "Start with list_projects; tickets are named by project and number (#12). "
+    "Use PlainBoard to track work and update ticket status. Run and delegate work in your own agent harness."
+)
+RUNNERLESS_HIDDEN_TOOLS = {"chat", "start_ticket", "wait_for_reply"}
 
 
 def upload_mb() -> int:
@@ -111,8 +119,14 @@ def caller() -> Caller:
 async def api(method: str, path: str, *, json: Any = None, params: dict | None = None, files: Any = None) -> Any:
     """One of PlainBoard's own endpoints, as the caller: its rule, its checks, its side effects."""
     c = caller()
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=c.app), base_url="http://plainboard.internal", timeout=WAIT_MAX) as client:
-        response = await client.request(method, path, json=json, params=params, files=files, headers={"Authorization": f"Bearer {c.secret}"})
+    async def internal_app(scope, receive, send):
+        if c.principal.mcp_oauth:
+            scope[access.MCP_PRINCIPAL_SCOPE] = c.principal
+        await c.app(scope, receive, send)
+
+    headers = {} if c.principal.mcp_oauth else {"Authorization": f"Bearer {c.secret}"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=internal_app), base_url="http://plainboard.internal", timeout=WAIT_MAX) as client:
+        response = await client.request(method, path, json=json, params=params, files=files, headers=headers)
     if response.status_code >= 400:
         try:
             detail = response.json().get("detail")
@@ -188,9 +202,10 @@ def tool(description: str, read: bool = True):  # noqa: ANN201
                 error = type(exc).__name__
                 raise
             finally:
-                assert c.principal.user is not None and c.principal.token_id is not None
+                assert c.principal.user is not None
                 async with sessionmaker()() as session:
-                    await token_service.audit(session, c.principal.user.id, c.principal.token_id, fn.__name__, _project_of_call.get(), error)
+                    await token_service.audit(session, c.principal.user.id, c.principal.token_id, fn.__name__, _project_of_call.get(), error,
+                                              c.principal.oauth_grant, c.principal.oauth_client)
 
         run.__signature__ = inspect.signature(fn)  # the client sees the tool's own arguments
         _TOOLS.append((run, description, read))
@@ -219,6 +234,42 @@ async def system_status(project: ProjectRef | None = None) -> str:
     return health_service.lines(HealthOut.model_validate(await api("GET", "/api/status", params=params)))
 
 
+@tool(
+    "Create an empty project. Check list_projects for an existing match first. "
+    "Confirm the name and purpose with the user before creating it. Returns the project ID and slug.",
+    read=False,
+)
+async def create_project(
+    name: Annotated[str, Field(min_length=1, max_length=200)],
+    description: str = "",
+) -> str:
+    project = await api("POST", "/api/projects", json={"name": name, "description": description})
+    _project_of_call.set(project["id"])
+    return f"Created project {project['id']} {project['slug']} | {project['name']}"
+
+
+@tool("Update a project's name or description.", read=False)
+async def update_project(
+    project: ProjectRef,
+    name: Annotated[str | None, Field(min_length=1, max_length=200)] = None,
+    description: str | None = None,
+) -> str:
+    changes = {field: value for field, value in (("name", name), ("description", description)) if value is not None}
+    if not changes:
+        raise ToolError("Nothing to change.")
+    async with sessionmaker()() as session:
+        found = await project_of(session, project)
+    updated = await api("PATCH", f"/api/projects/{found.id}", json=changes)
+    return f"Updated project {updated['id']} {updated['slug']} | {updated['name']}"
+
+
+@tool("Delete a project and its board data by numeric project ID.", read=False)
+async def delete_project(project_id: Annotated[int, Field(gt=0, description="Exact project ID from list_projects")]) -> str:
+    _project_of_call.set(project_id)
+    await api("DELETE", f"/api/projects/{project_id}", params={"files": False})
+    return f"Deleted project {project_id}."
+
+
 @tool("Ticket counts per status plus all open tickets.")
 async def board_summary(project: ProjectRef) -> str:
     async with sessionmaker()() as session:
@@ -245,7 +296,7 @@ async def list_tickets(
         return await board_tools.list_tasks(agent_ctx(session, p), args)
 
 
-@tool("Full ticket: description, customer texts, attachments (download URLs), open decisions, last 10 comments, assignments with reports.")
+@tool("Full ticket: description, customer texts, attachments (download URLs), open decisions, last 10 comments, assignments with reports, and commit references.")
 async def get_ticket(project: ProjectRef, number: Number) -> str:
     async with sessionmaker()() as session:
         p = await project_of(session, project)
@@ -254,7 +305,9 @@ async def get_ticket(project: ProjectRef, number: Number) -> str:
         customer = "\n".join(f"Customer {k}: {v}" for k, v in (("title", task.customer_title), ("description", task.customer_description)) if v)
         for lang, other in (task.customer_texts or {}).items():
             customer += "".join(f"\nCustomer {k} ({lang}): {v}" for k, v in (("title", other.get("title")), ("description", other.get("description"))) if v)
-        return text + (f"\n\n{customer.strip()}" if customer.strip() else "")
+        refs = await board_service.commit_refs(session, task.id)
+        commits = "\n".join(f"{ref.repository} {ref.sha}" + (f" {ref.url}" if ref.url else "") for ref in refs)
+        return text + (f"\n\n{customer.strip()}" if customer.strip() else "") + (f"\n\nCommit references\n{commits}" if commits else "")
 
 
 @tool("Older ticket comments, page by page (newest first by offset).")
@@ -310,6 +363,22 @@ async def update_ticket(
         raise ToolError("Nothing to change.")
     t = await api("PATCH", f"/api/tasks/{task.id}", json=body)
     return f"Updated #{t['number']} [{t['status']}{', archived' if t.get('archived_at') else ''}] ({t['priority']}) {t['title']}"
+
+
+@tool("Attach an external commit to a ticket. Use a repository identifier and full SHA. The URL is optional.", read=False)
+async def attach_commit(project: ProjectRef, number: Number, repository: CommitRepository, sha: CommitSha, url: str | None = None) -> str:
+    async with sessionmaker()() as session:
+        task = await ticket_of(session, await project_of(session, project), number)
+    result = await api("POST", f"/api/tasks/{task.id}/commits", json={"repository": repository, "sha": sha, "url": url})
+    return f"#{number}: " + ("commit attached." if result["changed"] else "commit already attached.")
+
+
+@tool("Remove a commit reference from a ticket.", read=False)
+async def detach_commit(project: ProjectRef, number: Number, repository: CommitRepository, sha: CommitSha) -> str:
+    async with sessionmaker()() as session:
+        task = await ticket_of(session, await project_of(session, project), number)
+    result = await api("DELETE", f"/api/tasks/{task.id}/commits", json={"repository": repository, "sha": sha})
+    return f"#{number}: " + ("commit detached." if result["changed"] else "commit was not attached.")
 
 
 @tool("Hand a ticket to the manager to work on it now.", read=False)
@@ -562,7 +631,8 @@ async def get_attachment(attachment_id: int) -> str:
     if textual and attachment.size <= TEXT_INLINE and path.exists():
         return f"{head}:\n" + (await anyio.Path(path).read_bytes()).decode("utf-8", errors="replace")
     c = caller()
-    assert c.principal.token_id is not None
+    if c.principal.token_id is None:  # an OAuth connection: signed links are bound to a personal token
+        raise ToolError(f"{head}: a download link needs a personal token; with OAuth only text up to {TEXT_INLINE // 1024} KB comes back here.")
     url = f"{c.base_url}{files_api.router.prefix}/download/{attachment.id}/{file_links.download_token(c.principal.token_id, attachment.id)}"
     return f"{head}. Download within {file_links.MAX_AGE // 60} minutes:\ncurl -sSf -o {shlex.quote(attachment.filename)} '{url}'"
 
@@ -578,7 +648,8 @@ async def upload_url(
     async with sessionmaker()() as session:
         task = await ticket_of(session, await project_of(session, project), number)
         await check(session, "POST", "/api/tasks/{task_id}/attachments", task_id=task.id)
-    assert c.principal.token_id is not None
+    if c.principal.token_id is None:  # an OAuth connection: signed links are bound to a personal token
+        raise ToolError(f"upload_url needs a personal token; with OAuth use upload_attachment (max {inline_mb()} MB inline).")
     name = Path(filename).name or "file"
     url = f"{c.base_url}{files_api.router.prefix}/upload/{task.id}/{file_links.upload_token(c.principal.token_id, task.id, name, replaces)}"
     return (
@@ -640,11 +711,17 @@ def _untitled(node: Any) -> Any:
 
 
 def build() -> MCPServer:
+    runnerless = get_config().runnerless
     mb, inline = upload_mb(), inline_mb()
-    server = MCPServer("plainboard", title="PlainBoard", instructions=INSTRUCTIONS.format(mb=mb, inline=inline))
+    instructions = RUNNERLESS_INSTRUCTIONS if runnerless else INSTRUCTIONS.format(mb=mb, inline=inline)
+    server = MCPServer("plainboard", title="PlainBoard", instructions=instructions)
     for fn, description, read in _TOOLS:
+        if runnerless and fn.__name__ in RUNNERLESS_HIDDEN_TOOLS:
+            continue
+        if fn.__name__ in {"create_project", "update_project", "delete_project"} and not get_config().mcp_project_management:
+            continue
         description = description.replace("{mb}", str(mb)).replace("{inline}", str(inline))
-        hints = ToolAnnotations(read_only_hint=True) if read else ToolAnnotations(read_only_hint=False, destructive_hint=False)
+        hints = ToolAnnotations(read_only_hint=True) if read else ToolAnnotations(read_only_hint=False, destructive_hint=fn.__name__ == "delete_project")
         server.add_tool(fn, name=fn.__name__, description=description, annotations=hints, structured_output=False)
         registered = server._tool_manager.get_tool(fn.__name__)
         registered.parameters = _untitled(registered.parameters)
@@ -654,6 +731,14 @@ def build() -> MCPServer:
 def _base_url(conn: HTTPConnection) -> str:
     host = conn.headers.get("x-forwarded-host", "").split(",")[0].strip() or conn.headers.get("host", "localhost")
     return f"{'https' if is_https(conn) else 'http'}://{host}"
+
+
+async def oauth_metadata(_request):
+    config = get_config()
+    async with sessionmaker()() as session:
+        if not config.mcp_oauth_resource or not await token_service.enabled(session):
+            return JSONResponse({"detail": "Not found"}, status_code=404)
+    return JSONResponse({"resource": config.mcp_oauth_resource, "authorization_servers": [mcp_oauth.issuer(config)], "scopes_supported": [mcp_oauth.SCOPE]})
 
 
 class Endpoint:
@@ -669,7 +754,9 @@ class Endpoint:
             max_request_body_size=MCP_BODY,
             transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False)
         )
-        self.limit = token_service.RateLimit()
+        rate = get_config().mcp_rate_limit
+        self.limit = token_service.RateLimit(rate)
+        self.oauth_limit = token_service.RateLimit(rate)
 
     def run(self):  # noqa: ANN201
         """The SDK's task group, for the app's lifespan."""
@@ -678,21 +765,42 @@ class Endpoint:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         conn = HTTPConnection(scope)
         scheme, _, secret = conn.headers.get("authorization", "").partition(" ")
+        secret = secret.strip() if scheme.lower() == "bearer" else ""
+        config = get_config()
+        principal = None
         async with sessionmaker()() as session:
             if not await token_service.enabled(session):
                 await JSONResponse({"detail": "The MCP server is switched off on this PlainBoard."}, status_code=404)(scope, receive, send)
                 return
-            found = await token_service.authenticate(session, secret.strip()) if scheme.lower() == "bearer" else None
-        if found is None:
-            challenge = {"WWW-Authenticate": 'Bearer realm="PlainBoard"'}
-            await JSONResponse({"detail": "A personal token is needed (Your account → MCP / API access)."}, status_code=401, headers=challenge)(scope, receive, send)
+            if found := await token_service.authenticate(session, secret):
+                user, token = found
+                principal = Principal(user=user, token_id=token.id, read_only=token.read_only)
+                allowed = self.limit.allow(token.id)
+            elif secret and config.mcp_oauth_resource and not secret.startswith(token_service.PREFIX):
+                try:
+                    principal = await mcp_oauth.authenticate(session, config, secret)
+                except mcp_oauth.ProviderUnavailable:
+                    await JSONResponse({"detail": "The sign-in provider is temporarily unavailable."}, status_code=503)(scope, receive, send)
+                    return
+                if principal is not None:
+                    allowed = self.oauth_limit.allow(principal.user.id)
+        if principal is None:
+            # A browser opened /mcp as a page. The MCP client handshake still needs the 401 below.
+            if browser_navigation(conn):
+                await RedirectResponse("/", status_code=303, headers={"Cache-Control": "no-store"})(scope, receive, send)
+                return
+            detail = "A personal token is needed (Your account → MCP / API access)."
+            challenge = 'Bearer realm="PlainBoard"'
+            if config.mcp_oauth_resource:
+                detail = "Sign in with OAuth or use a PlainBoard personal token."
+                origin = config.mcp_oauth_resource.removesuffix(PATH)
+                challenge += f', resource_metadata="{origin}{METADATA_PATH}", scope="mcp"'
+            await JSONResponse({"detail": detail}, status_code=401, headers={"WWW-Authenticate": challenge})(scope, receive, send)
             return
-        user, token = found
-        if not self.limit.allow(token.id):
+        if not allowed:
             await JSONResponse({"detail": "Too many requests: slow down."}, status_code=429, headers={"Retry-After": "10"})(scope, receive, send)
             return
-        principal = Principal(user=user, token_id=token.id, read_only=token.read_only)
-        reset = _caller.set(Caller(self.app, principal, secret.strip(), _base_url(conn)))
+        reset = _caller.set(Caller(self.app, principal, secret, _base_url(conn)))
         too_large = False
 
         async def send_explained(message: Message) -> None:

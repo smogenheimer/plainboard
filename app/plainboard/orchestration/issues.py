@@ -1,10 +1,11 @@
 """Keeps issue sources (#252, services/issues.py) in step, without a model.
 
-Every tick: GitHub sources that are due are read (every ``issues.POLL_EVERY``, at once after their webhook; a
+Every tick: GitHub and Gitea sources (#283) that are due are read (every ``issues.POLL_EVERY``, at once after their webhook; a
 failure waits longer each time and stays visible on the source), and every ``issues.GONE_EVERY`` checked for issues
-deleted on GitHub (#260); the outbox goes to GitHub (replies, assignees);
+deleted on GitHub (#260); the outbox goes to GitHub (replies, assignees, the issue's status: #269);
 linked tickets' status changes go to their sources; and managers hear of new issues and comments (and pull requests and
-their changes, #258) in one note per project at most every ``NOTE_EVERY``. Only new issues wake a manager, at most once every ``WAKE_EVERY`` (a wake-up held back comes then, if the note is
+their changes, #258; open issues whose ticket is done, #266) in one note per project at most every ``NOTE_EVERY``. Only new issues
+(and finished tickets' open issues) wake a manager, at most once every ``WAKE_EVERY`` (a wake-up held back comes then, if the note is
 still unread); comments come with his next turn. Every step stands alone: a source that is down never stops the others or any other work.
 """
 
@@ -21,7 +22,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ..models import Agent, Issue, IssueEvent, IssueSource, Project, Task, utcnow
 from ..services import flow_log
 from ..services import issues as issue_service
-from ..services.github_issues import GitHub
 from . import inbox
 from .run_manager import RunManager
 
@@ -37,7 +37,7 @@ class IssueWatcher:
         self._sm = sessionmaker
         self._runs = runs
         self._interval = interval
-        self.transport = transport  # tests: GitHub mocked
+        self.transport = transport  # tests: GitHub and Gitea mocked
         self._task: asyncio.Task[None] | None = None
         self._noted: dict[int, datetime] = {}
         self._woken: dict[int, datetime] = {}
@@ -87,7 +87,7 @@ class IssueWatcher:
                 if source is None:
                     continue
                 try:
-                    async with GitHub(await issue_service.token(s, source), self.transport) as gh:
+                    async with await issue_service.client(s, source, self.transport) as gh:
                         await issue_service.sync(s, source, gh, now)
                         await issue_service.check_gone(s, source, gh, now)
                 except Exception as exc:  # GitHubError, or anything else: recorded, retried later
@@ -96,9 +96,9 @@ class IssueWatcher:
 
     async def _push(self, now: datetime) -> None:
         async with self._sm() as s:
-            pending = [(event.id, source.id) for event, _, source in await issue_service.pending_pushes(s)]
+            pending = [(event.id, source.id, event.kind) for event, _, source in await issue_service.pending_pushes(s, now)]
         given_up: set[int] = set()
-        for event_id, source_id in pending:
+        for event_id, source_id, kind in pending:
             if source_id in given_up:
                 continue  # one failure per source and tick: the rest waits for the next one
             async with self._sm() as s:
@@ -108,19 +108,20 @@ class IssueWatcher:
                 if event is None or issue is None or source is None:
                     continue
                 try:
-                    async with GitHub(await issue_service.token(s, source), self.transport) as gh:
+                    async with await issue_service.client(s, source, self.transport) as gh:
                         await issue_service.push(s, event, issue, source, gh, now)
                 except Exception as exc:
                     log.info("Issue event %s could not be sent: %s", event_id, exc)
                     await issue_service.push_failed(s, event_id, exc)
-                    given_up.add(source_id)
+                    if kind != "status":  # a status GitHub refuses (rights, no statuses there) holds up no reply
+                        given_up.add(source_id)
 
     async def _follow(self, now: datetime) -> None:
         async with self._sm() as s:
             await issue_service.follow_tickets(s)
 
     async def _tell(self, now: datetime) -> int:
-        if self._runs.paused:
+        if self._runs.runnerless or self._runs.paused:
             return 0
         told = 0
         async with self._sm() as s:
@@ -130,17 +131,23 @@ class IssueWatcher:
                 project = await s.get(Project, project_id)
                 if project is None or project.paused_at or project.limit_paused_at:
                     continue
+                notifications = issue_service.settings(project)["manager_notifications"]
+                if notifications == "off":
+                    await issue_service.mark_delivered(s, issues, comments, now)
+                    continue
                 if (last := self._noted.get(project_id)) and now - last < NOTE_EVERY:
                     continue  # they gather into the next bundle
                 manager = await s.scalar(select(Agent).where(Agent.project_id == project_id, Agent.is_manager, Agent.enabled))
                 if manager is None:
                     continue
-                task_ids = {i.task_id for _, i in comments if i.task_id}
+                task_ids = {i.task_id for _, i in comments if i.task_id} | {i.task_id for i in issues if i.task_id}
                 tickets = {t.id: t.number for t in await s.scalars(select(Task).where(Task.id.in_(task_ids)))} if task_ids else {}
-                fresh = any(not i.task_id and not (i.pull or {}).get("news") for i in issues)  # changes of pull requests only come with his next turn
+                sources = {sid: src.name for sid, src in (await issue_service.source_names(s, project_id)).items()}
+                # new issues and open ones whose ticket is done (#266) wake him; changes of pull requests only come with his next turn
+                fresh = notifications == "wake" and any((not i.task_id and not (i.pull or {}).get("news")) or (issue_service.done_notice(i) and i.state == "open") for i in issues)
                 quiet = (woken := self._woken.get(project_id)) and now - woken < WAKE_EVERY
                 wake = fresh and not quiet
-                await inbox.push(s, manager.id, issue_service.note(issues, comments, tickets), wake_at=woken + WAKE_EVERY if fresh and quiet else None)
+                await inbox.push(s, manager.id, issue_service.note(issues, comments, tickets, sources), wake_at=woken + WAKE_EVERY if fresh and quiet else None)
                 await issue_service.mark_delivered(s, issues, comments, now)
                 self._noted[project_id] = now
                 if wake:

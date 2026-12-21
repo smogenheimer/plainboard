@@ -1,6 +1,7 @@
 import asyncio
 import collections
 import json
+import os
 
 import httpx
 import pytest
@@ -363,7 +364,7 @@ def test_external_mcp_config():
 
 def test_run_accepts_messages_with_large_screenshots(workspaces):
     spec = RunSpec(**{**run_spec(workspaces, "hi"), "credentials": {"claude_auth_mode": "runner_login"}})
-    options = ClaudeCodeProvider()._options(spec, ToolBridge(spec.bridge, workspaces), collections.deque())
+    options = ClaudeCodeProvider()._options(spec, ToolBridge(spec.bridge, workspaces), collections.deque(), system_prompt_file="/tmp/prompt.md")
     assert options.max_buffer_size > 10 * 1024 * 1024
 
 
@@ -372,7 +373,7 @@ def test_plainboards_own_tools_are_in_the_prompt_and_the_users_mcp_servers_stay_
 
     external = [{"name": "docs", "transport": "http", "url": "https://x/mcp"}]
     spec = RunSpec(**{**run_spec(workspaces, "hi"), "credentials": {"claude_auth_mode": "runner_login"}, "mcp_servers": external})
-    options = ClaudeCodeProvider()._options(spec, ToolBridge(spec.bridge, workspaces), collections.deque())
+    options = ClaudeCodeProvider()._options(spec, ToolBridge(spec.bridge, workspaces), collections.deque(), system_prompt_file="/tmp/prompt.md")
     assert options.mcp_servers["plainboard"]["alwaysLoad"] is True and "alwaysLoad" not in options.mcp_servers["docs"]
     # It reaches Claude Code: the SDK passes the server's settings on, without the server object itself.
     transport = SubprocessCLITransport(prompt="hi", options=options)
@@ -380,6 +381,27 @@ def test_plainboards_own_tools_are_in_the_prompt_and_the_users_mcp_servers_stay_
     command = transport._build_command()
     config = json.loads(command[command.index("--mcp-config") + 1])["mcpServers"]
     assert config["plainboard"] == {"type": "sdk", "name": "plainboard", "alwaysLoad": True} and config["docs"]["url"] == "https://x/mcp"
+
+
+@pytest.mark.parametrize("toolset", ["full", "board"])
+def test_a_system_prompt_over_128_kib_reaches_claude_code_as_a_file(workspaces, toolset):
+    from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+
+    from plainboard_runner.providers.claude_code import prompt_file
+
+    long_prompt = "Rule. " * 40_000  # 240 KB: as one argument, Linux refuses the start (MAX_ARG_STRLEN 128 KiB)
+    spec = RunSpec(**{**run_spec(workspaces, "hi"), "system_prompt": long_prompt, "toolset": toolset, "credentials": {"claude_auth_mode": "runner_login"}})
+    with prompt_file(spec.system_prompt) as path:
+        options = ClaudeCodeProvider()._options(spec, ToolBridge(spec.bridge, workspaces), collections.deque(), system_prompt_file=path)
+        transport = SubprocessCLITransport(prompt="hi", options=options)
+        transport._cli_path = "claude"
+        command = transport._build_command()
+        assert max(len(arg.encode()) for arg in command) < 128 * 1024
+        flag = "--append-system-prompt-file" if toolset == "full" else "--system-prompt-file"
+        given = [arg for arg in command if arg.startswith(flag)]
+        assert given and open(path, encoding="utf-8").read() == long_prompt
+        assert not any(arg.startswith(("--append-system-prompt=", "--system-prompt=")) for arg in command)
+    assert not os.path.exists(path)
 
 
 def job_spec(workspaces, job_id: str, command: str) -> JobSpec:
@@ -774,20 +796,6 @@ async def test_send_files_uploads_workspace_files_and_forwards_attachment_ids(tm
     assert b'filename="shot.png"' in seen["body"] and b"4,5" in seen["body"]
     assert not (await bridge.call("send_files", {"attachment_ids": [4]})).is_error
     assert (await bridge.call("send_files", {"paths": ["missing.png"]})).is_error
-
-
-def test_a_long_system_prompt_goes_to_claude_code_as_a_file():
-    # Production 2026-11-28: a manager's prompt over 128 KiB failed every start with "[Errno 7] Argument list too long".
-    from plainboard_runner.providers.claude_code import INLINE_PROMPT_BYTES, system_prompt_option
-
-    short = "You are the manager."
-    assert system_prompt_option(short, preset=False) == (short, {})
-    assert system_prompt_option(short, preset=True) == ({"type": "preset", "preset": "claude_code", "append": short}, {})
-    long = "x" * (INLINE_PROMPT_BYTES + 1)
-    option, extra = system_prompt_option(long, preset=False)
-    assert option["type"] == "file" and extra == {} and open(option["path"], encoding="utf-8").read() == long
-    option, extra = system_prompt_option(long, preset=True)
-    assert option == {"type": "preset", "preset": "claude_code"} and open(extra["append-system-prompt-file"], encoding="utf-8").read() == long
 
 
 def test_claude_asks_for_the_long_cache_lifetime():

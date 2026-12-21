@@ -7,7 +7,7 @@ from datetime import timedelta
 
 import httpx
 from conftest import idle, wait_for
-from test_flow import chat, manager_of, runner
+from test_flow import chat, flow_events, manager_of, runner
 from test_signals import bearer, inbox_of, manager_tool
 
 API = "/api/v1/issues"
@@ -52,8 +52,8 @@ def test_a_bot_sends_issues_and_reads_back_replies_and_the_ticket_status(client,
     page = client.get(f"/api/projects/{pid}/issues").json()
     (item,) = page["items"]
     assert (item["title"], item["body"] if "body" in item else None, item["new"], item["comment_count"], item["labels"]) == ("Login broken on mobile", None, True, 1, ["bug"])
-    assert page["counts"] == {"new": 1, "open": 1, "linked": 0, "closed": 0}
-    assert client.get(f"/api/projects/{pid}/issues/count").json() == {"new": 1, "open": 1, "total": 1}
+    assert page["counts"] == {"attention": 1, "new": 1, "open": 1, "linked": 0, "closed": 0}
+    assert client.get(f"/api/projects/{pid}/issues/count").json() == {"attention": 1, "pull_attention": 0, "new": 1, "open": 1, "total": 1}
     detail = client.get(f"/api/projects/{pid}/issues/{item['id']}").json()
     assert detail["body"] == "It fails" and detail["comments"][0]["author"] == "ben" and detail["comments"][0]["attachments"][0]["filename"] == "shot.png"
     assert client.get(f"/api/projects/{pid}/issues?filter=new").json()["total"] == 0  # a person looked at it
@@ -128,6 +128,20 @@ def gh_transport(calls: list, *, fail: bool = False):
         return httpx.Response(404, json={"message": "Not Found"})
 
     return httpx.MockTransport(handle)
+
+
+def test_one_closed_before_anyone_saw_it_is_not_new_in_the_counter_nor_the_list(client, project):
+    """The menu's counter and the "New" list agree: a pull request merged before the user looked showed as 1 (#265)."""
+    pid = project["id"]
+    key = source(client, pid, kind="api", name="Bot")["secret"]
+    for n in ("1", "2"):
+        assert client.post(API, json={"external_id": n, "title": f"Issue {n}"}, headers=bearer(key)).status_code == 201
+    assert client.post(API, json={"external_id": "2", "title": "Issue 2", "state": "closed"}, headers=bearer(key)).status_code == 200
+    page = client.get(f"/api/projects/{pid}/issues?filter=all").json()
+    assert {i["title"]: i["new"] for i in page["items"]} == {"Issue 1": True, "Issue 2": False} and page["counts"]["new"] == 1
+    assert [i["title"] for i in client.get(f"/api/projects/{pid}/issues?filter=new").json()["items"]] == ["Issue 1"]
+    assert client.get(f"/api/projects/{pid}/issues/count").json()["new"] == 1
+    assert client.get(f"/api/projects/{pid}/issue-sources").json()[0]["new_count"] == 1
 
 
 def test_github_is_read_with_etags_and_written_only_through_the_outbox(client, project):
@@ -218,7 +232,7 @@ def test_the_manager_hears_of_issues_in_bundles_and_makes_tickets_of_them(client
     assert task["labels"] == ["support"] and task["issue"]["id"] == ids[0]
 
     assert "1 issues marked seen" in manager_tool(client, pid, f'TOOL dismiss_issues {{"ids": {json.dumps(ids)}}}')
-    assert client.get(f"/api/projects/{pid}/issues/count").json() == {"new": 0, "open": 2, "total": 2}
+    assert client.get(f"/api/projects/{pid}/issues/count").json() == {"attention": 1, "pull_attention": 0, "new": 0, "open": 2, "total": 2}
 
 
 def test_a_wake_up_held_back_by_the_quiet_time_comes_later_while_the_note_is_unread(client, project):
@@ -305,7 +319,7 @@ def pulls_transport(calls: list, state: dict):
         if path == "/repos/o/r/issues":
             return httpx.Response(200, json=[{"number": 7, "title": "Crash", "state": "open", "updated_at": "2026-12-02T10:00:00Z"}, pr], headers={"etag": f'"i{merged}"'})
         if path == "/repos/o/r/issues/comments":
-            return httpx.Response(200, json=[{"id": 502, "issue_url": "https://api.github.com/repos/o/r/issues/8", "body": "Looks good", "user": {"login": "cat"},
+            return httpx.Response(200, json=[{"id": state.get("comment", 502), "issue_url": "https://api.github.com/repos/o/r/issues/8", "body": "Looks good", "user": {"login": "cat"},
                                               "created_at": "2026-12-02T12:00:00Z", "updated_at": "2026-12-02T12:00:00Z"}], headers={"etag": '"c1"'})  # fmt: skip
         if path == "/repos/o/r/pulls":
             if etag == '"p1"':
@@ -318,7 +332,7 @@ def pulls_transport(calls: list, state: dict):
             checks = state.get("checks", "in_progress")
             if etag == f'"k{checks}"':
                 return httpx.Response(304)
-            run = {"status": "completed", "conclusion": "success"} if checks == "success" else {"status": "in_progress", "conclusion": None}
+            run = {"status": "completed", "conclusion": checks} if checks in ("success", "failure") else {"status": "in_progress", "conclusion": None}
             return httpx.Response(200, json={"total_count": 1, "check_runs": [run]}, headers={"etag": f'"k{checks}"'})
         if request.method == "POST" and path == "/repos/o/r/issues/8/comments":
             return httpx.Response(201, json={"id": 901, "html_url": "x"})
@@ -350,13 +364,16 @@ def test_pull_requests_are_read_when_wanted_told_to_the_manager_and_taken_over_b
     detail = client.get(f"/api/projects/{pid}/issues/{pr['id']}").json()
     assert [c["body"] for c in detail["comments"]] == ["Looks good", "**Review: approved**"]
     note = [t for t in inbox_of(client, manager["id"]) if "Pull requests:" in t][-1]
-    assert "Add dark mode" in note and "never write" in note
+    assert "Add dark mode" in note and "Never write" in note
 
-    # The manager reads them but never writes to them nor makes tickets of them.
+    assert client.get(f"/api/projects/{pid}/issues/count").json()["pull_attention"] == 1
+    assert client.put(f"/api/projects/{pid}/issues/{pr['id']}/attention", json={"pending": False}).status_code == 204
+
+    # The manager reads them but never writes to them (taking one over is his too: see the next test).
     client.put(f"/api/projects/{pid}/issue-settings", json={"manager_manages": True})
     assert "dark-mode into main" in manager_tool(client, pid, f'TOOL get_issue {{"ids": [{pr["id"]}]}}')
-    assert "read only" in manager_tool(client, pid, f'TOOL reply_issue {{"issue_id": {pr["id"]}, "text": "hi"}}')
-    assert "read only" in manager_tool(client, pid, f'TOOL issue_to_ticket {{"issue_id": {pr["id"]}}}')
+    assert "never write" in manager_tool(client, pid, f'TOOL reply_issue {{"issue_id": {pr["id"]}, "text": "hi"}}')
+    assert "never write" in manager_tool(client, pid, f'TOOL assign_issue {{"issue_id": {pr["id"]}}}')
     assert "Add dark mode" in manager_tool(client, pid, 'TOOL list_issues {"kind": "pull"}')
 
     # Checks passing and the merge reach him as changes in the next bundles.
@@ -364,6 +381,22 @@ def test_pull_requests_are_read_when_wanted_told_to_the_manager_and_taken_over_b
     tick(client, 22)
     assert f"Changed: {pr['id']} #8 checks passed." in inbox_of(client, manager["id"])[-1]
     assert client.get(f"/api/projects/{pid}/issues/{pr['id']}").json()["pull"]["checks"] == "success"
+
+    assert client.get(f"/api/projects/{pid}/issues/count").json()["pull_attention"] == 0
+    state["checks"] = "failure"
+    tick(client, 25)
+    assert client.get(f"/api/projects/{pid}/issues/count").json()["pull_attention"] == 1
+
+    state["checks"] = "success"
+    tick(client, 28)
+    assert client.get(f"/api/projects/{pid}/issues/count").json()["pull_attention"] == 0
+
+    # A new comment keeps the item pending even if the next rerun succeeds.
+    state["checks"] = "failure"
+    tick(client, 31)
+    state.update(checks="success", comment=503)
+    tick(client, 34)
+    assert client.get(f"/api/projects/{pid}/issues/count").json()["pull_attention"] == 1
 
     # Taken over by a person: a linked ticket, the manager told; only the set template goes to GitHub.
     put = client.put(f"/api/projects/{pid}/issue-settings", json={"pull_templates": {"accepted": "We take {title} over."}}).json()
@@ -376,11 +409,60 @@ def test_pull_requests_are_read_when_wanted_told_to_the_manager_and_taken_over_b
     calls.clear()
     state["merged"] = True
     client.patch(f"/api/tasks/{task['id']}", json={"status": "in_progress"})  # no in_progress template: nothing sent
-    tick(client, 34)
+    tick(client, 46)
     posted = [json.loads(c[3])["body"] for c in calls if c[0] == "POST"]
     assert posted == ["We take Add dark mode over."]
     assert client.get(f"/api/projects/{pid}/issues/{pr['id']}").json()["pull"]["merged"] is True
     assert any("Pull request #8 was merged" in c["body"] for c in client.get(f"/api/tasks/{task['id']}").json()["comments"])
+
+
+def test_the_manager_takes_a_pull_request_over_like_a_person(client, project):
+    """#278: issue_to_ticket takes a pull request over (also with manager_manages off): a linked ticket, only the
+    set "accepted" template goes to GitHub; with set_assignee on, PlainBoard becomes its assignee once an agent works on it."""
+    from plainboard.db import sessionmaker
+    from plainboard.models import Assignment
+
+    pid = project["id"]
+    client.patch(f"/api/projects/{pid}", json={"github_token": "ghp_test"})
+    manager = manager_of(client, pid)
+    calls: list = []
+    inner = pulls_transport(calls, {})
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/user":
+            return httpx.Response(200, json={"login": "plainboard-bot"})
+        if request.url.path == "/repos/o/r/issues/8/assignees":
+            calls.append((request.method, request.url.path, None, request.content.decode()))
+            return httpx.Response(201, json={})
+        return inner.handler(request)
+
+    client.app_ref.state.issues.transport = httpx.MockTransport(handle)
+    source(client, pid, kind="github", repo="o/r", pulls=True)
+    tick(client)
+    (pr,) = client.get(f"/api/projects/{pid}/issues?kind=pull").json()["items"]
+    client.put(f"/api/projects/{pid}/issue-settings", json={"pull_templates": {"accepted": "We take {title} over."}})
+    out = manager_tool(client, pid, f'TOOL issue_to_ticket {{"issue_id": {pr["id"]}, "ticket_status": "todo"}}')
+    assert f"Pull request {pr['id']} linked to #" in out and "(made)" in out
+    detail = client.get(f"/api/projects/{pid}/issues/{pr['id']}").json()
+    task = client.get(f"/api/tasks/{detail['task_id']}").json()
+    assert task["status"] == "todo" and "Branch `dark-mode` into `main`" in task["description"]
+    calls.clear()
+    tick(client, 2)
+    assert [json.loads(c[3])["body"] for c in calls if c[0] == "POST"] == ["We take Add dark mode over."]
+
+    client.put(f"/api/projects/{pid}/issue-settings", json={"set_assignee": True})
+
+    async def work_on_it() -> None:
+        async with sessionmaker()() as s:
+            s.add(Assignment(project_id=pid, task_id=task["id"], agent_id=manager["id"], title="Review it", instructions="x", status="done"))
+            await s.commit()
+
+    client.portal.call(work_on_it)
+    tick(client, 4)  # follows the ticket: the assignee queued
+    calls.clear()
+    tick(client, 5)
+    assert [(c[1], json.loads(c[3])) for c in calls if c[0] == "POST"] == [("/repos/o/r/issues/8/assignees", {"assignees": ["plainboard-bot"]})]
+    assert client.get(f"/api/projects/{pid}/issues/{pr['id']}").json()["assignee"] == "plainboard-bot"
 
 
 def gone_transport(calls: list, state: dict):
@@ -425,7 +507,7 @@ def test_issues_deleted_on_github_go_and_a_person_removes_one_that_stays_away_wh
     state.update(open=[10], repo=False)
     calls.clear()
     tick(client, 61)
-    assert ("GET", "/repos/o/r") in calls and not any(p.startswith("/repos/o/r/issues/") and p[-1].isdigit() for _, p in calls)
+    assert ("GET", "/repos/o/r") in calls and not any(m == "GET" and p.startswith("/repos/o/r/issues/") and p[-1].isdigit() for m, p in calls)
     assert len(client.get(f"/api/projects/{pid}/issues?filter=all").json()["items"]) == 4
 
     # Readable: the deleted and missing ones go, the closed one is updated, the linked ticket stays without its link.
@@ -447,3 +529,292 @@ def test_issues_deleted_on_github_go_and_a_person_removes_one_that_stays_away_wh
     state["updated"][10] = "2099-01-01T00:00:00Z"
     tick(client, 156)
     assert {i["number"] for i in client.get(f"/api/projects/{pid}/issues?filter=all").json()["items"]} == {"10", "11"}
+
+
+def test_a_finished_tickets_open_issue_is_told_to_the_manager_who_closes_it_where_allowed(client, project):
+    """#266: an open issue or pull request whose linked ticket is done comes in the manager's note (not a closed
+    issue's) and wakes him; close_issue closes it on GitHub only where the project lets him write (#278: a pull
+    request unmerged and without a comment)."""
+    pid = project["id"]
+    client.patch(f"/api/projects/{pid}", json={"github_token": "ghp_test"})
+    manager = manager_of(client, pid)
+    fake = runner(client)
+    calls: list = []
+    state: dict = {}
+    inner = pulls_transport(calls, state)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path in ("/repos/o/r/issues/7", "/repos/o/r/issues/7/comments", "/repos/o/r/pulls/8") and request.method in ("PATCH", "POST"):
+            calls.append((request.method, request.url.path, None, request.content.decode()))
+            if state.get("forbidden"):
+                return httpx.Response(403, json={"message": "Resource not accessible by integration"})
+            return httpx.Response(200 if request.method == "PATCH" else 201, json={"id": 950, "html_url": "https://github.com/o/r/issues/7#c950", "state": "closed"})
+        return inner.handler(request)
+
+    client.app_ref.state.issues.transport = httpx.MockTransport(handle)
+    source(client, pid, kind="github", repo="o/r", name="Main repo", pulls=True)
+    key = source(client, pid, kind="api", name="Helpdesk")["secret"]
+    cookies = dict(client.cookies)
+    client.cookies.clear()
+    assert client.post(API, json={"external_id": "h-1", "title": "Old question", "state": "closed"}, headers=bearer(key)).status_code == 201
+    assert client.post(API, json={"external_id": "h-2", "title": "Open question"}, headers=bearer(key)).status_code == 201
+    client.cookies.update(cookies)
+    tick(client)
+    wait_for(lambda: idle(client, pid))
+    every = {i["title"]: i for kind in ("issue", "pull") for i in client.get(f"/api/projects/{pid}/issues?filter=all&kind={kind}").json()["items"]}
+    crash, pr, old, helpdesk = every["Crash"], every["Add dark mode"], every["Old question"], every["Open question"]
+    tasks = [client.post(f"/api/projects/{pid}/issues/{i['id']}/ticket", json={}).json() for i in (crash, old, helpdesk)]
+    tasks.append(client.post(f"/api/projects/{pid}/issues/{pr['id']}/take-over").json())
+    for task in tasks:
+        assert client.patch(f"/api/tasks/{task['id']}", json={"status": "done"}).json()["status"] == "done"
+    wait_for(lambda: idle(client, pid))
+
+    turns = len(fake.specs)
+    assert tick(client, 31) == 1
+    note = [t for t in inbox_of(client, manager["id"]) if "ticket is done" in t][-1]
+    assert f"- {crash['id']} Main repo #7 Crash (ticket #{tasks[0]['number']})" in note and "close_issue" in note
+    assert f"{helpdesk['id']} Helpdesk" in note and "Old question" not in note
+    assert f"- {pr['id']} Main repo pull request #8 Add dark mode (ticket #{tasks[3]['number']})" in note and "Changed:" not in note
+    wait_for(lambda: idle(client, pid) and len(fake.specs) > turns)  # it wakes him
+    assert "ticket is done" in fake.specs[turns].prompt
+    assert tick(client, 45) == 0  # told once
+
+    # Only where the project lets him write; never an api source; a pull request without a comment; GitHub's refusal comes back.
+    close = 'TOOL close_issue {"issue_id": %d%s}'
+    assert "manager_manages is off" in manager_tool(client, pid, close % (crash["id"], ""))
+    assert "manager_manages is off" in manager_tool(client, pid, close % (pr["id"], ""))
+    client.put(f"/api/projects/{pid}/issue-settings", json={"manager_manages": True})
+    assert "without a comment" in manager_tool(client, pid, close % (pr["id"], ', "comment": "Thanks"'))
+    calls.clear()
+    assert f"Pull request {pr['id']} closed without merging." in manager_tool(client, pid, close % (pr["id"], ""))
+    assert [(m, p, json.loads(b)) for m, p, _, b in calls] == [("PATCH", "/repos/o/r/pulls/8", {"state": "closed"})]
+    assert client.get(f"/api/projects/{pid}/issues/{pr['id']}").json()["state"] == "closed"
+    assert "Pull request" in manager_tool(client, pid, close % (pr["id"], "")) and "already closed" in manager_tool(client, pid, close % (pr["id"], ""))
+    assert "cannot close it there" in manager_tool(client, pid, close % (helpdesk["id"], ""))
+    state["forbidden"] = True
+    refused = manager_tool(client, pid, close % (crash["id"], ""))
+    assert "GitHub did not close" in refused and "403" in refused and "Resource not accessible" in refused
+    assert client.get(f"/api/projects/{pid}/issues/{crash['id']}").json()["state"] == "open"
+    state["forbidden"] = False
+    calls.clear()
+    done = manager_tool(client, pid, close % (crash["id"], ', "comment": "Fixed in the last release.", "reason": "not_planned"'))
+    assert "closed (not_planned) with the comment" in done
+    assert [(m, p, json.loads(b)) for m, p, _, b in calls] == [
+        ("POST", "/repos/o/r/issues/7/comments", {"body": "Fixed in the last release."}),
+        ("PATCH", "/repos/o/r/issues/7", {"state": "closed", "state_reason": "not_planned"}),
+    ]
+    detail = client.get(f"/api/projects/{pid}/issues/{crash['id']}").json()
+    assert detail["state"] == "closed" and detail["comments"][-1]["body"] == "Fixed in the last release." and detail["comments"][-1]["sent"] is True
+    assert "already closed" in manager_tool(client, pid, close % (crash["id"], ""))
+
+
+def test_a_linked_tickets_status_becomes_the_github_issues_status_the_last_one_only(client, project):
+    """#269: an open GitHub issue gets its linked ticket's status as GitHub's issue status, once it settled (quick changes
+    send only the last); done sends nothing (the manager closes it). GitHub's refusals hold up nothing and show."""
+    pid = project["id"]
+    client.patch(f"/api/projects/{pid}", json={"github_token": "ghp_test"})
+    calls: list = []
+    state: dict = {}
+    inner = pulls_transport(calls, state)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH" and request.url.path == "/repos/o/r/issues/7":
+            wanted = json.loads(request.content)["status"]
+            calls.append(("PATCH", wanted, request.headers.get("x-github-api-version")))
+            if state.get("status") == "forbidden":
+                return httpx.Response(403, json={"message": "Resource not accessible by integration"})
+            status = None if state.get("status") == "off" else {"id": 3, "name": wanted, "category": "started"}
+            return httpx.Response(200, json={"number": 7, "state": "open", "status": status})
+        if request.method == "POST" and request.url.path == "/repos/o/r/issues/7/comments":
+            return httpx.Response(201, json={"id": 902, "html_url": "x"})
+        return inner.handler(request)
+
+    client.app_ref.state.issues.transport = httpx.MockTransport(handle)
+    source(client, pid, kind="github", repo="o/r")
+    tick(client)
+    (crash,) = client.get(f"/api/projects/{pid}/issues").json()["items"]
+    task = client.post(f"/api/projects/{pid}/issues/{crash['id']}/ticket", json={}).json()
+    detail = lambda: client.get(f"/api/projects/{pid}/issues/{crash['id']}").json()  # noqa: E731
+    assert detail()["github_status"] == {"status": "Backlog", "sent": False, "error": ""}
+
+    def status(to: str) -> None:
+        assert client.patch(f"/api/tasks/{task['id']}", json={"status": to}).json()["status"] == to
+        wait_for(lambda: idle(client, pid))
+        tick(client)  # the watcher follows it
+
+    def sent(minutes: float) -> list:
+        calls.clear()
+        tick(client, minutes)
+        return [c for c in calls if c[0] == "PATCH"]
+
+    status("todo")
+    status("in_progress")
+    assert sent(0) == []  # not settled yet
+    assert sent(2) == [("PATCH", "In progress", "2026-03-10")]  # Backlog and Todo never went
+    assert detail()["github_status"] == {"status": "In progress", "sent": True, "error": ""}
+    status("review")
+    status("in_progress")
+    assert sent(4) == []  # GitHub has it already
+
+    # No issue statuses in the repository (GitHub ignores it) and no rights: shown, in the flow log, a reply still goes.
+    state["status"] = "off"
+    status("review")
+    assert sent(6) == [("PATCH", "In review", "2026-03-10")]
+    assert "issue statuses are not on" in detail()["github_status"]["error"]
+    state["status"] = "forbidden"
+    status("todo")
+    client.post(f"/api/projects/{pid}/issues/{crash['id']}/reply", json={"body": "Thanks"})
+    assert sent(8) == [("PATCH", "Todo", "2026-03-10")]
+    shown = detail()
+    assert "403" in shown["github_status"]["error"] and shown["github_status"]["sent"] is False and shown["comments"][-1]["sent"] is True
+    failed = [e for e in flow_events(client, pid) if e["kind"] == "issue.status_failed"]
+    assert [(e["data"]["status"], "403" in e["data"]["error"]) for e in failed] == [("In review", False), ("Todo", True)]
+
+    # Done sends nothing and drops what still waits.
+    state["status"] = ""
+    status("in_progress")
+    status("done")
+    assert sent(10) == [] and detail()["github_status"]["status"] == "In review"  # the last one GitHub answered
+
+
+def test_attention_is_shared_and_independent_of_manager_delivery(client, project):
+    pid = project["id"]
+    base = f"/api/projects/{pid}"
+    key = source(client, pid, kind="api", name="Reports")["secret"]
+    manager = manager_of(client, pid)
+    wait_for(lambda: idle(client, pid))
+    turns = len(runner(client).specs)
+
+    def send(path, **data):
+        cookies = dict(client.cookies)
+        client.cookies.clear()
+        response = client.post(API + path, json=data, headers=bearer(key))
+        client.cookies.update(cookies)
+        assert response.is_success, response.text
+        return response.json()
+
+    def pending():
+        return client.get(base + "/issues?filter=attention").json()["items"]
+
+    assert client.put(base + "/issue-settings", json={"manager_notifications": "off"}).is_success
+    first = send("", external_id="a", title="First")["id"]
+    url = f"{base}/issues/{first}"
+    assert tick(client) == 0
+    assert client.get(url).json()["attention_since"]
+    assert pending()[0]["new"] is False
+    assert client.put(url + "/attention", json={"pending": False}).status_code == 204
+    assert pending() == []
+    assert client.put(base + "/issue-settings", json={"manager_notifications": "inbox"}).is_success
+    send("", external_id="b", title="Second")
+    assert tick(client, 11) == 1
+    note = inbox_of(client, manager["id"])[-1]
+    assert "Second" in note and "First" not in note
+    assert len(runner(client).specs) == turns
+    send("/a/comments", external_id="c", body="Follow up")
+    assert [x["title"] for x in pending()] == ["Second", "First"]
+    client.put(url + "/attention", json={"pending": False})
+    send("/a/comments", external_id="c", body="Follow up")
+    assert len(pending()) == 1
+    client.put(url + "/attention", json={"pending": True})
+    assert len(pending()) == 2
+    send("", external_id="a", state="closed")
+    assert len(pending()) == 1
+    send("", external_id="a", state="open")
+    assert len(pending()) == 2
+    assert client.post(url + "/ticket", json={}).is_success
+    assert len(pending()) == 1
+    assert client.put(url + "/attention", json={"pending": True}).status_code == 409
+
+
+def test_a_gitea_source_on_a_trusted_installation_is_read_and_written_like_github(client, project):
+    """#283: an admin trusts Gitea installations; a source there is read with its own token (issues, pull requests,
+    reviews, commit statuses), poked by its signed webhook, written through the outbox and closed by the manager.
+    Nothing is asked anywhere but the trusted base URL, and none once it is no longer trusted."""
+    pid = project["id"]
+    calls: list = []
+    state: dict = {"statuses": [{"status": "pending"}]}
+    issue = {"number": 3, "title": "Login fails", "body": "Since 1.2", "state": "open", "user": {"login": "ann"}, "html_url": "https://git.example.com/sub/o/r/issues/3",
+             "labels": [{"name": "bug"}], "assignees": None, "pull_request": None, "created_at": "2026-12-01T10:00:00+01:00", "updated_at": "2026-12-02T10:00:00+01:00"}  # fmt: skip
+    pr = {"number": 4, "title": "WIP: Fix login", "body": "", "state": "open", "user": {"login": "bob"}, "html_url": "https://git.example.com/sub/o/r/pulls/4",
+          "labels": [], "assignees": [], "head": {"ref": "fix-login", "sha": "f00"}, "base": {"ref": "main"}, "merged": False,
+          "created_at": "2026-12-02T10:00:00Z", "updated_at": "2026-12-02T11:00:00Z"}  # fmt: skip
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/sub/api/v1")
+        calls.append((request.method, request.url.host, path, request.headers.get("authorization"), request.content.decode() if request.method != "GET" else ""))
+        if path == "/user":
+            return httpx.Response(200, json={"login": "pb-bot"})
+        if path == "/repos/o/r/issues" and request.method == "GET":
+            items = [issue] if request.url.params.get("type") == "issues" else [issue, {**pr, "pull_request": {"merged": False, "draft": True}}]
+            return httpx.Response(200, json=items if request.url.params.get("page") == "1" else [])
+        if path == "/repos/o/r/issues/comments":
+            return httpx.Response(200, json=[{"id": 77, "issue_url": "", "pull_request_url": "https://git.example.com/sub/o/r/pulls/4", "body": "Please rebase", "user": {"login": "lead"},
+                                              "created_at": "2026-12-02T12:00:00Z", "updated_at": "2026-12-02T12:00:00Z"}] if request.url.params.get("page") == "1" else [])  # fmt: skip
+        if path == "/repos/o/r/pulls":
+            return httpx.Response(200, json=[pr] if request.url.params.get("page") == "1" else [])
+        if path == "/repos/o/r/pulls/4/reviews":
+            return httpx.Response(200, json=[{"id": 9, "state": "REQUEST_CHANGES", "body": "Tests missing", "user": {"login": "lead"}, "submitted_at": "2026-12-02T13:00:00Z"}])
+        if path == "/repos/o/r/commits/f00/status":
+            return httpx.Response(200, json={"state": "", "statuses": state["statuses"]})
+        if path == "/repos/o/r/issues/3" and request.method == "GET":
+            return httpx.Response(200, json={**issue, "assignees": [{"login": "ann"}]})
+        if path == "/repos/o/r/issues/3/comments" and request.method == "POST":
+            return httpx.Response(201, json={"id": 600, "html_url": "https://git.example.com/sub/o/r/issues/3#issuecomment-600"})
+        if path in ("/repos/o/r/issues/3", "/repos/o/r/pulls/4") and request.method == "PATCH":
+            return httpx.Response(201, json={"number": 3, "state": "closed"})
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    client.app_ref.state.issues.transport = httpx.MockTransport(handle)
+    body = {"kind": "gitea", "base_url": "https://git.example.com/sub/", "repo": "https://git.example.com/sub/o/r", "token": "gt_secret", "pulls": True}
+    assert client.get(f"/api/projects/{pid}/issue-sources/gitea-instances").json() == []
+    assert client.post(f"/api/projects/{pid}/issue-sources", json=body).status_code == 422  # not trusted: nothing asked
+    assert calls == []
+    assert client.put("/api/settings", json={"values": {"gitea_instances": ["ftp://x"]}}).status_code == 422
+    assert client.put("/api/settings", json={"values": {"gitea_instances": ["https://Git.Example.com/sub/", ""]}}).json()["values"]["gitea_instances"] == ["https://git.example.com/sub"]
+    assert client.get(f"/api/projects/{pid}/issue-sources/gitea-instances").json() == ["https://git.example.com/sub"]
+    src = source(client, pid, **body)
+    assert (src["repo"], src["base_url"], src["token_set"], src["token_login"]) == ("o/r", "https://git.example.com/sub", True, "pb-bot")
+    assert src["webhook_url"].endswith(f"/api/v1/issue-sources/{src['id']}/gitea") and "gt_secret" not in json.dumps(src)
+
+    tick(client)
+    (found,) = client.get(f"/api/projects/{pid}/issues").json()["items"]
+    assert (found["number"], found["author"], found["labels"], found["source_kind"]) == ("3", "ann", ["bug"], "gitea")
+    (pull,) = client.get(f"/api/projects/{pid}/issues?kind=pull").json()["items"]
+    assert pull["pull"] == {"head": "fix-login", "base": "main", "draft": True, "merged": False, "checks": "pending"}
+    assert [c["body"] for c in client.get(f"/api/projects/{pid}/issues/{pull['id']}").json()["comments"]] == ["Please rebase", "**Review: changes requested**\n\nTests missing"]
+    state["statuses"] = [{"status": "success"}, {"status": "failure", "context": "ci / test"}]
+    tick(client, 3)
+    assert client.get(f"/api/projects/{pid}/issues/{pull['id']}").json()["pull"]["checks"] == "failure"
+
+    # The webhook: signed like Gitea signs (hex HMAC of the body), it makes the next read come at once.
+    hook, raw = f"/api/v1/issue-sources/{src['id']}/gitea", b'{"action": "opened"}'
+    cookies = dict(client.cookies)
+    client.cookies.clear()
+    assert client.post(hook, content=raw, headers={"x-gitea-event": "issues", "x-gitea-signature": "00"}).status_code == 401
+    signed = hmac.new(src["secret"].encode(), raw, hashlib.sha256).hexdigest()
+    assert client.post(hook, content=raw, headers={"x-gitea-event": "issues", "x-gitea-signature": signed}).status_code == 204
+    client.cookies.update(cookies)
+    calls.clear()
+    tick(client, 4)
+    assert any(p == "/repos/o/r/issues" for _, _, p, *_ in calls)
+
+    # A person's reply and the assignee go out through the outbox; the manager closes with the project's consent.
+    client.post(f"/api/projects/{pid}/issues/{found['id']}/reply", json={"body": "Thanks, on it"})
+    client.put(f"/api/projects/{pid}/issue-settings", json={"manager_manages": True})
+    assert "queued" in manager_tool(client, pid, f'TOOL assign_issue {{"issue_id": {found["id"]}}}')
+    calls.clear()
+    tick(client, 30)
+    writes = [(m, p, json.loads(b)) for m, _, p, _, b in calls if m != "GET"]
+    assert writes == [("POST", "/repos/o/r/issues/3/comments", {"body": "Thanks, on it"}), ("PATCH", "/repos/o/r/issues/3", {"assignees": ["ann", "pb-bot"]})]
+    assert client.get(f"/api/projects/{pid}/issues/{found['id']}").json()["comments"][-1]["sent"] is True
+    calls.clear()
+    assert f"Pull request {pull['id']} closed without merging." in manager_tool(client, pid, f'TOOL close_issue {{"issue_id": {pull["id"]}}}')
+    assert "closed (completed)" in manager_tool(client, pid, f'TOOL close_issue {{"issue_id": {found["id"]}}}')
+    assert [(m, p, json.loads(b)) for m, _, p, _, b in calls] == [("PATCH", "/repos/o/r/pulls/4", {"state": "closed"}), ("PATCH", "/repos/o/r/issues/3", {"state": "closed"})]
+    assert {h for _, h, *_ in calls} == {"git.example.com"} and {a for _, _, _, a, _ in calls} == {"token gt_secret"}
+
+    # No longer trusted: nothing more is asked, the source says why.
+    client.put("/api/settings", json={"values": {"gitea_instances": []}})
+    calls.clear()
+    tick(client, 60)
+    assert calls == [] and "not trusted" in client.get(f"/api/projects/{pid}/issue-sources").json()[0]["last_error"]

@@ -60,10 +60,11 @@ the first one, so closing early loses nothing.
 4. **Secrets**: keys and tokens for this project only.
 5. **People**: who works on it with you, if anyone.
 
-A new project starts with two tickets in *To Do*: the manager finds out with you what the project
-is about, and then proposes a team (which model plans, builds and reviews), how many agents work at
-once and how finished work lands, and sets it up once you agree. Write to the manager in the chat
-next to the board to begin; it knows of both tickets. After that, tell it what you want: it writes
+A new project starts with three tickets in *To Do*: the manager finds out with you what the project
+is about, then proposes a team (which model plans and builds, and a reviewer only where it helps),
+how many agents work at once and how finished work lands, and sets it up once you agree. Last, it
+agrees code conventions and a modular structure with you and writes them where every agent reads
+them. Write to the manager in the chat next to the board to begin; it knows of all three tickets. After that, tell it what you want: it writes
 the tickets, creates the agents it needs, hands out the work and reports back.
 
 ## Everyday use
@@ -708,11 +709,157 @@ manager, then its answer, waiting up to 50 seconds per call), `read_chat`, `list
 
 The token also works for the REST API (`Authorization: Bearer pbp_...`), except for making tokens and
 changing your account. The MCP server never accepts the browser login, so no other website can use
-it. Each token may send 120 requests a minute; every tool call is recorded (who, which tool, which
+it. Every tool call is recorded (who, which tool, which
 project, when; table `mcp_calls`, kept 90 days). Revoke a token and it stops at once; a person who is
 switched off has no working token. An admin can switch MCP and all personal tokens off in the same
-section. Clients that only sign in with OAuth (e.g. Claude's custom connectors in the browser) are not
-supported yet: use a client that can send a header, or `mcp-remote` as above.
+section.
+
+### MCP sign-in with OAuth
+
+[Set up browser OIDC](#openid-connect-browser-sign-in), then set
+`PLAINBOARD_MCP_OAUTH_RESOURCE=https://board.example.com/mcp`. Use the same HTTPS origin
+as the browser OIDC callback. In linked mode, link the account in PlainBoard first.
+PlainBoard registers compatible MCP clients automatically and uses your identity provider
+for sign-in. Registration is open to any client, at most 10 a minute per address and 120 in all;
+PlainBoard keeps the 500 newest clients that hold no authorization. A client's name has at most 60
+printable characters. Sign-ins are limited to 30 a minute per address, 20 waiting for consent per
+client and 2000 in all. The **MCP / API access** page shows the URL.
+
+A client's sign-in returns either to a program on the user's computer (`http://127.0.0.1`,
+`http://[::1]` or `http://localhost`, any port) or to a website listed in
+`PLAINBOARD_MCP_OAUTH_REDIRECT_HOSTS` (a JSON list of host names, default `["claude.ai"]`). Add the
+host of each web-based client you use, for example `'["claude.ai","chatgpt.com"]'`. PlainBoard's own
+origin and the preview origin are never allowed. The consent page shows the whole address the browser
+goes to next and warns when it is a website rather than a program on the computer.
+
+After sign-in, choose **Read only** or **Use my PlainBoard permissions** for this client
+connection. **MCP / API access** lists your connected clients (where they sign in to, their
+permissions, when they were last used) and disconnects one at once; the audit (`mcp_calls`) names
+the connection and client of each call. The choice belongs to that authorization and carries forward when the client
+refreshes its token. Changes to your role in PlainBoard still apply to each tool call.
+Set `PLAINBOARD_MCP_OAUTH_SIMPLIFIED=true` to skip the permission picker. The user still
+confirms access, and the client receives the user's current PlainBoard permissions.
+
+Each approved MCP connection has an OIDC session of its own, apart from the browser's: signing
+out in the browser does not end it, and the MCP sign-in does not change who the browser is signed
+in as, and it is never a browser's login. It lasts `PLAINBOARD_MCP_OAUTH_MAX_AGE_SECONDS` (default
+30 days, at most 90), while PlainBoard keeps checking the account and groups with the provider every
+`PLAINBOARD_OIDC_REFRESH_INTERVAL_SECONDS`. That needs a provider refresh token: without one,
+nothing asks the provider again, so the connection lasts only `PLAINBOARD_OIDC_SESSION_MAX_AGE_SECONDS`
+like a browser sign-in. Group rules require a provider refresh token. Disconnecting a client, revoking
+its token, or reusing a spent code or refresh token ends the connection and revokes its provider
+refresh token. **Sign out everywhere**, or an account that is switched
+off or no longer admitted, ends it. For connections that outlast the provider's SSO session, set
+`PLAINBOARD_OIDC_OFFLINE_ACCESS=true` and allow that scope on the **browser** OIDC client; the
+provider's offline session limit (in Keycloak, *Offline Session Max*) must be at least as long. Personal tokens remain available for scripts
+and clients that use a fixed credential.
+
+**Codex**
+
+```sh
+codex mcp add plainboard --url https://board.example.com/mcp
+codex mcp login plainboard
+```
+
+**Claude Code**
+
+```sh
+claude mcp add --transport http plainboard https://board.example.com/mcp
+claude mcp login plainboard
+```
+
+**Claude Desktop** can use a local `mcp-remote` adapter for a private PlainBoard instance.
+Add this entry to `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "plainboard": {
+      "command": "npx",
+      "args": ["-y", "mcp-remote", "https://board.example.com/mcp"]
+    }
+  }
+}
+```
+
+Claude Desktop's account-level remote connector uses Anthropic's network. Use the local
+adapter when PlainBoard is reachable only from your own network.
+
+By default, each app process allows 120 requests to `/mcp` in a rolling 60 seconds per personal
+token. Sessions sharing a token share that allowance. Set
+`PLAINBOARD_MCP_RATE_LIMIT` to a positive integer to change it or to `0` to disable it, then restart
+the app with the new environment.
+
+### Only the board, without agents
+
+If your own AI client does all the work and PlainBoard is only the shared board, set
+`PLAINBOARD_RUNNERLESS=true` in `.env` and run `docker compose up -d`. The setup then skips subscriptions
+and models, the sidebar shows no warning about the runner and lists the team as *Not connected*, and the
+MCP server leaves out `chat`, `start_ticket` and `wait_for_reply`: your client tracks its work on the
+board and moves tickets itself. **Add ticket** opens the Backlog form directly, and on desktop and phone
+the board leaves out what only works with agents: *Hand to manager*, the chat with the agents and
+*Running now*. A ticket moved to *In progress* does not go to the manager.
+
+Issue and pull request sync, PR checks and incoming signals still work for human triage. Taking over
+a pull request links a ticket without asking the manager to act. The server leaves queued turns and
+due schedules pending and rejects requests to start agent turns, including questions and assistant
+replies. If you restart with runnerless mode off, pending work and unread notifications can reach
+agents again.
+
+### Manage projects over MCP
+
+Set `PLAINBOARD_MCP_PROJECT_MANAGEMENT=true` to expose `create_project`, `update_project`, and `delete_project`. A client can create
+an empty board by supplying a name and optional description. Check for an existing project
+and confirm the proposed name and purpose with the user before creating one. The caller needs a write-enabled
+MCP connection and permission to create projects. The usual project limits apply. The tool
+returns the project ID and slug for later ticket calls. A repository is optional when setting
+up the board. An owner or admin with write access can use `update_project` to change the name
+or description. With the same permissions, `delete_project` takes the numeric ID from
+`list_projects` and permanently deletes that project and its board data. Agent workspaces
+are preserved.
+
+### Link external commits to a ticket
+
+An MCP client with ticket write access can call `attach_commit` with the project, ticket
+number, a repository identifier such as `git.example.com/team/repo`, and the full commit
+SHA. An optional HTTP(S) commit URL makes the reference clickable. The ticket displays
+the references, and `get_ticket` includes them. PlainBoard stores the reference without
+connecting to the repository. Use `detach_commit` with the same identifier and SHA to
+remove a link. Adds and removals are recorded on the ticket, and repeating either call
+leaves the same result.
+
+## Reviewing incoming issues and pull requests
+
+Connect an issue source in project settings. For GitHub, enable pull requests on the source if
+you want to review them here too. In **Issues**, the menu count shows open items awaiting
+attention without a linked ticket. Choose **Pending** on either tab to start with the oldest.
+**New** still shows what nobody has opened.
+
+Reading an item, including through the manager, leaves it pending. **Acknowledge for everyone**
+clears it locally without posting a reply or creating a ticket. **Mark for attention** brings
+it back. Reopening, unlinking a ticket, a new incoming comment or review, a new pull request
+commit or a failing check can also bring it back. A green rerun clears a failure if nothing
+else needs attention. Linked work stays on its ticket.
+
+### Gitea
+
+An admin first adds each trusted Gitea installation by its base URL under **Settings → General →
+Trusted Gitea installations**. PlainBoard only sends requests to these addresses and does not
+follow redirects. A project owner can then connect a **Gitea repository** on one of them. Enter
+`owner/name` and an access token with issue read and write scope, plus repository read scope
+for pull requests. The token is stored encrypted and never shown again. Without a token, PlainBoard
+can only read a public repository and can't write to it.
+
+Gitea items appear in the same lists and queue as GitHub items. Pull request checks come from the
+head commit's statuses, including Gitea Actions. The optional webhook uses the address and secret
+shown on the source, with the Gitea webhook type. Replies, assignees and closing follow the same
+project settings as GitHub. Gitea has no issue statuses and no close reason. If an admin removes the
+installation, the source stops reading and shows why.
+
+Owners can turn off automatic manager messages for these sources, include updates on the next
+turn, or keep the default wake-ups. This affects future notification bundles. It leaves existing
+messages, explicit pull request takeovers and permissions unchanged. The queue works without a
+manager turn.
 
 ## How work flows
 
@@ -831,6 +978,11 @@ Configure the app container with the `PLAINBOARD_OIDC_*` environment variables i
 - `native` requires OIDC for browser login. The first account must qualify as an OIDC admin. Subsequent unlinked
   identities can create a regular account if provisioning is enabled. Existing linked users keep their projects.
 
+Set `PLAINBOARD_OIDC_AUTO_REDIRECT=true` to start provider sign-in automatically on the
+login page in linked or native mode. The default is off. Open `/?login=manual` to use
+the sign-in form directly. The current tab also stays on that form after sign-out or
+when the provider returns an error.
+
 For Keycloak, create a confidential OIDC client with Standard Flow enabled and register the exact external
 `/api/auth/oidc/callback` URL. Set the issuer to the realm URL and use the client secret. Use HTTPS for both endpoints.
 If using groups, configure a group-membership mapper to emit the configured claim in ID tokens, including ID tokens
@@ -841,8 +993,9 @@ Login groups govern OIDC admission. Admin subjects and groups grant installation
 login exception is off by default. Turning it on lets an admin **group** satisfy login admission. A named admin still
 needs a required login group. Group changes are picked up at the next sign-in and whenever the browser session
 refreshes. Admin rights from the provider are shown in **Settings → People** like any other, but hold only in OIDC
-browser sessions: the same person's password sessions and personal MCP/API tokens work without them. Rights an admin
-grants in PlainBoard are never taken away by the provider. Project roles always come from PlainBoard.
+browser sessions and in MCP OAuth connections, which are checked with the OIDC session they were approved in: the
+same person's password sessions and personal MCP/API tokens work without them. Rights an admin grants in PlainBoard are never taken
+away by the provider. Project roles always come from PlainBoard.
 
 PlainBoard refreshes the browser session every `PLAINBOARD_OIDC_REFRESH_INTERVAL_SECONDS` and checks the groups
 again. This needs a refresh token: Keycloak issues one by default. Enable `PLAINBOARD_OIDC_OFFLINE_ACCESS` to request

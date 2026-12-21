@@ -142,6 +142,8 @@ class Ideas:
 
     def sort_soon(self, project_id: int, *, reorder: bool = False) -> None:
         """Sort what waits, after a short pause; ``reorder``: then rearrange all topics (the button)."""
+        if self.runs.runnerless:
+            return
         if reorder:
             self._reorder[project_id] = "button"
         if self.sorting(project_id):
@@ -320,6 +322,8 @@ class Ideas:
     async def _ask(self, s: AsyncSession, project: Project, system: str, prompt: str, *, waits: bool = False) -> tuple[dict | None, str]:
         """The model's JSON answer, or None and why not. ``s`` is committed before the call; the cost is stored.
         ``waits``: a person waits for it (their answer), so the Plain Budget does not hold it, only the real limits."""
+        if self.runs.runnerless:
+            return None, "Runnerless mode"
         provider, model, effort = await self.choice(s, project)
         manager = await agent_service.get_manager(s, project.id)
         where = self.runs.runners.where(project.id)

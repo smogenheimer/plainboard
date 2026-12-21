@@ -76,6 +76,17 @@ export interface Secret {
 
 /** A key for a project's read-only public API. `key` is only set right after creating it. */
 /** A key that is shown once, when it is created (`key`), and by its last characters afterwards. */
+/** An MCP client let in through OAuth (GET /api/tokens/connections). */
+export interface McpConnection {
+  id: string;
+  client: string;
+  destination: string;
+  read_only: boolean;
+  created_at: string;
+  last_used_at: string | null;
+  expires_at: string;
+}
+
 export interface PersonalToken {
   id: number;
   label: string;
@@ -459,6 +470,7 @@ export interface Decision {
 }
 
 export interface TaskDetail extends Task {
+  commit_refs?: { repository: string; sha: string; url: string | null }[];
   /** Where the ticket stands, kept by PlainBoard from the reports; "" while it has only a few. */
   state: string;
   state_updated_at: string | null;
@@ -760,6 +772,8 @@ export interface Meta {
   /** All providers that are an endpoint, set up or not. */
   endpoints: ProviderInfo[];
   runner_ok: boolean;
+  runnerless: boolean;
+  mcp_oauth_resource?: string;
   statuses: TaskStatus[];
   pinned_note_budget_chars: number;
   /** Semantic search can exist here: PostgreSQL with pgvector. */
@@ -1883,10 +1897,12 @@ export interface DocAssistantStats {
 /** Where issues come from (#252): a GitHub repository or an own system that sends them with a key. */
 export interface IssueSource {
   id: number;
-  kind: "github" | "api";
+  kind: "github" | "gitea" | "api";
   name: string;
-  /** owner/name of a GitHub source; "" for an API source. */
+  /** owner/name of a GitHub or Gitea source; "" for an API source. */
   repo: string;
+  /** A Gitea source's installation (one an admin trusts, #283); "" otherwise. */
+  base_url: string;
   repository_id: number | null;
   enabled: boolean;
   last_sync_at: string | null;
@@ -1910,7 +1926,7 @@ export interface IssueSource {
 }
 
 /** The list filter: new = nobody has looked at it yet; linked = has a ticket. */
-export type IssueFilter = "all" | "new" | "open" | "linked" | "closed";
+export type IssueFilter = "attention" | "all" | "new" | "open" | "linked" | "closed";
 
 /** A pull request's state (#258). */
 export interface IssuePull {
@@ -1923,6 +1939,7 @@ export interface IssuePull {
 }
 
 export interface Issue {
+  attention_since: string | null;
   id: number;
   source_id: number;
   source_name: string;
@@ -1969,6 +1986,8 @@ export interface IssueDetail extends Issue {
   body: string;
   comments: IssueComment[];
   attachments: Attachment[];
+  /** GitHub's issue status PlainBoard last set from the linked ticket; `error`: GitHub refused it. */
+  github_status: { status: string; sent: boolean; error: string } | null;
 }
 
 export type IssueEvent = "accepted" | "in_progress" | "done";
@@ -1977,6 +1996,7 @@ export interface IssueSettings {
   auto_reply: boolean;
   templates: Record<IssueEvent, string>;
   set_assignee: boolean;
+  manager_notifications: "off" | "inbox" | "wake";
   manager_manages: boolean;
   /** Messages on pull requests: one is sent only while it has a text. */
   pull_templates: Record<IssueEvent, string>;
