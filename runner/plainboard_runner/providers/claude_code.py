@@ -63,7 +63,7 @@ from plainboard_protocol import (
     UsageEvent,
 )
 
-from .. import notices, signins
+from .. import claude_cli, notices, signins
 from ..config import TOOL_RESULT_PREVIEW_CHARS
 from ..signins import SIGN_INS
 from ..read_only import allowed as read_only_command
@@ -116,6 +116,8 @@ SLOW_TOOL_SECONDS = 120
 TIMED_TOOLS = ("start_job", "wait_job", "ask_agent")
 
 MODELS = [
+    ModelInfo(id="claude-opus-5-6", label="Claude Opus 5.6", tier="large"),
+    ModelInfo(id="claude-sonnet-5-6", label="Claude Sonnet 5.6", tier="medium"),
     ModelInfo(id="claude-opus-5-5", label="Claude Opus 5.5", tier="large"),
     ModelInfo(id="claude-sonnet-5-5", label="Claude Sonnet 5.5", tier="medium"),
     ModelInfo(id="claude-haiku-5-5", label="Claude Haiku 5.5", tier="small"),
@@ -845,6 +847,16 @@ def prompt_file(text: str) -> Iterator[str]:
         yield str(path)
 
 
+async def server_models(cli_path: str | None = None) -> list[Any]:
+    """The ``models`` of Claude Code's initialize answer, from a start without a sign-in in an empty home: no
+    account is touched, no token used. ``cli_path``: a Claude Code other than the one claude-agent-sdk brings."""
+    with tempfile.TemporaryDirectory(prefix="plainboard-claude-models-") as home:
+        env = {"HOME": home, "CLAUDE_CONFIG_DIR": str(Path(home) / ".claude"), "ANTHROPIC_API_KEY": "", "CLAUDE_CODE_OAUTH_TOKEN": "", "ANTHROPIC_AUTH_TOKEN": ""}
+        async with ClaudeSDKClient(ClaudeAgentOptions(tools=[], setting_sources=[], cwd=home, env=env, cli_path=cli_path)) as client:
+            info = await client.get_server_info() or {}
+    return [m for m in info.get("models") or [] if isinstance(m, dict)]
+
+
 class ClaudeCodeProvider(Provider):
     name = "claude_code"
 
@@ -853,31 +865,34 @@ class ClaudeCodeProvider(Provider):
         self._logins: dict[str, ClaudeLogin] = {}  # people's own sign-ins, by account key
         self._listed: tuple[float, list[ModelInfo], list[str]] = (float("-inf"), [], [])  # Claude Code's own list (cli_models); never read yet
         self._listing: asyncio.Task[None] | None = None
+        self._listed_from: str | None = None  # the Claude Code it came from (claude_cli.binary)
 
     def info(self) -> ProviderInfo:
         _when, models, efforts = self._listed
         return ProviderInfo(name=self.name, label="Claude Agent", models=[*MODELS, *models], efforts=merge_efforts(EFFORTS, efforts))
 
     async def catalog(self) -> ProviderInfo:
-        """With the models of Claude Code's own list, asked again in the background once it is an hour old."""
-        if time.monotonic() - self._listed[0] > CLI_MODELS_TTL_SECONDS and not (self._listing and not self._listing.done()):
+        """With the models of Claude Code's own list, asked again in the background once it is an hour old
+        or a newer Claude Code came (claude_cli)."""
+        stale = time.monotonic() - self._listed[0] > CLI_MODELS_TTL_SECONDS or self._listed_from != claude_cli.binary()
+        if stale and not (self._listing and not self._listing.done()):
             self._listing = asyncio.create_task(self._list())
         return self.info()
 
     async def _list(self) -> None:
+        self._listed_from = claude_cli.binary()
         try:
-            self._listed = (time.monotonic(), *await self._cli_models())
+            models, efforts = await self._cli_models()
+            # A model Claude Code no longer lists stays offered: agents may be set to it.
+            kept = [m for m in self._listed[1] if m.id not in {n.id for n in models}]
+            self._listed = (time.monotonic(), [*models, *kept], merge_efforts(efforts, self._listed[2]))
         except Exception as exc:
             log.info("Claude Code's list of models could not be read: %s", str(exc)[:200])
             self._listed = (time.monotonic() - CLI_MODELS_TTL_SECONDS + 300, self._listed[1], self._listed[2])  # again in 5 minutes
 
     async def _cli_models(self) -> tuple[list[ModelInfo], list[str]]:
-        """Claude Code's list, from a start without a sign-in in an empty home: no account is touched, no token used."""
-        with tempfile.TemporaryDirectory(prefix="plainboard-claude-models-") as home:
-            env = {"HOME": home, "CLAUDE_CONFIG_DIR": str(Path(home) / ".claude"), "ANTHROPIC_API_KEY": "", "CLAUDE_CODE_OAUTH_TOKEN": "", "ANTHROPIC_AUTH_TOKEN": ""}
-            async with ClaudeSDKClient(ClaudeAgentOptions(tools=[], setting_sources=[], cwd=home, env=env)) as client:
-                info = await client.get_server_info() or {}
-        return cli_models(info.get("models"))
+        """Claude Code's list (that of the Claude Code new runs use, claude_cli)."""
+        return cli_models(await server_models(claude_cli.binary()))
 
     def auth_env(self, creds: Credentials, model: str = "", home: Path | None = None) -> dict[str, str]:
         """What tells Claude Code where the model is and how to sign in. ``model``: what the request
@@ -928,6 +943,7 @@ class ClaudeCodeProvider(Provider):
             hooks["Stop"] = [HookMatcher(hooks=[background.stop_hook])]
         allowed = [f"mcp__{MCP_SERVER_NAME}__{t.name}" for t in bridge.tools] + [f"mcp__{name}" for name in mcp_servers if name != MCP_SERVER_NAME]
         common: dict[str, Any] = dict(
+            cli_path=claude_cli.binary(),
             model=spec.model,
             cwd=str(bridge.workspace),
             env=env,
@@ -1027,7 +1043,7 @@ class ClaudeCodeProvider(Provider):
             return await self._limits_of_a_turn(credentials, home)
 
     async def _usage(self, credentials: Credentials, home: Path | None = None) -> list[LimitWindow]:
-        options = ClaudeAgentOptions(tools=[], setting_sources=[], cwd="/tmp", env=self.auth_env(credentials, home=home))
+        options = ClaudeAgentOptions(tools=[], setting_sources=[], cwd="/tmp", env=self.auth_env(credentials, home=home), cli_path=claude_cli.binary())
         async with ClaudeSDKClient(options) as client:
             # Claude Code's usage request has no public method in the SDK yet.
             answer = await client._query._send_control_request({"subtype": "get_usage", "skip_behaviors": True}, timeout=20)
@@ -1083,8 +1099,9 @@ class ClaudeCodeProvider(Provider):
         is shows them: one word to the small model, a few tokens. Without this, a subscription
         that no agent is running on keeps the numbers of its last turn for days."""
         options = ClaudeAgentOptions(
-            model=PROBE_MODEL, tools=[], system_prompt="Reply with the single word: ok", setting_sources=[], max_turns=1, cwd="/tmp", env=self.auth_env(credentials, home=home)
-        )
+            model=PROBE_MODEL, tools=[], system_prompt="Reply with the single word: ok", setting_sources=[], max_turns=1, cwd="/tmp", env=self.auth_env(credentials, home=home),
+            cli_path=claude_cli.binary(),
+        )  # fmt: skip
         windows: dict[str, LimitWindow] = {}
         covers: set[str] = set()
 
@@ -1118,6 +1135,7 @@ class ClaudeCodeProvider(Provider):
             cwd="/tmp",
             env=self.auth_env(spec.credentials, spec.model, home),
             stderr=stderr_tail.append,
+            cli_path=claude_cli.binary(),
             **({"effort": spec.effort} if spec.effort else {}),
         )
         texts: list[str] = []

@@ -44,11 +44,14 @@ import asyncio
 import logging
 import re
 import secrets
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from time import monotonic
 
-from plainboard_protocol import Credentials, PromotePushSpec, PullRequestCheck, PullRequestReview, PullRequestState, RepoSpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec
+from plainboard_protocol import Credentials, JobState, PromotePushSpec, PullRequestCheck, PullRequestReview, PullRequestState, RepoSpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -77,6 +80,7 @@ log = logging.getLogger(__name__)
 # Checks appear a moment after a push. A pull request without any after this time has none.
 NO_CHECKS_GRACE_SECONDS = 120
 QUICK = "quick"
+MAX_QUICK_STOPS = 2  # so often in a row a branch's combined quick check is stopped at the time limit before the manager decides
 # How a train's pull request is merged when its checked commit cannot be pushed to the base branch as it is (see
 # the runner's github_merge): a merge commit keeps each branch's commits, a rebase replays them, a squash is the last resort.
 MERGE_METHODS = ["merge", "rebase", "squash"]
@@ -89,6 +93,9 @@ RED_REMIND_SECONDS = 4 * 3600  # a red base branch nothing repairs: the manager 
 HOST_POLL_SECONDS = 10
 HOST_EARLY_SECONDS = 45
 HOST_LATE_SECONDS = 300
+# Repositories looked at side by side: each look has a database connection of its own, and the pool is shared with everything else.
+SIDE_BY_SIDE = 8
+_began: ContextVar[float] = ContextVar("landing_look_began")  # when the look of this task began (monotonic)
 ACTIONS_RUN = re.compile(r"/actions/runs/(\d+)")
 # A train that waits for its required approvers (#28): its reviews on GitHub are read at most this often.
 APPROVAL_POLL_SECONDS = 60
@@ -199,15 +206,21 @@ class LandingWatcher:
         self._held: dict[int, tuple] = {}
         self._looked: dict[int, datetime] = {}  # repository -> when the head of its base branch was last read
         self._approvals_read: dict[int, datetime] = {}  # train -> when its reviews were last read (#28)
+        # Each repository is looked at in a task of its own, one at a time, so one whose git takes minutes holds up no other.
+        self._looks: dict[int, asyncio.Task[None]] = {}
+        self._missed: set[int] = set()  # something got due while its repository was being looked at: again right after
+        self._slots = asyncio.Semaphore(SIDE_BY_SIDE)
         self._task: asyncio.Task[None] | None = None
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._loop(), name="landing-watcher")
 
     async def stop(self) -> None:
-        if self._task:
-            self._task.cancel()
-            await asyncio.gather(self._task, return_exceptions=True)  # its database connection is back before the engine goes
+        tasks = [t for t in (self._task, *self._looks.values()) if t]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)  # their database connections are back before the engine goes
+        self._looks.clear()  # one cancelled before it began did not take itself off
 
     def wake(self, repository_id: int) -> None:
         """Something of this repository may go on now (a branch was handed over): look at it right away."""
@@ -222,9 +235,9 @@ class LandingWatcher:
             try:
                 if loop.time() >= tick_at:
                     tick_at = loop.time() + self._interval
-                    await self.tick()
+                    await self._start_tick()
                 else:
-                    await self.look()
+                    self._start_due()
             except Exception:
                 log.exception("Landing watcher tick failed")
             self._wake.clear()
@@ -237,49 +250,94 @@ class LandingWatcher:
                 except TimeoutError:
                     pass
 
+    def _started(self, now: datetime) -> datetime:
+        """The time by the clock of a look that began at ``now``, for a check it has just started: assembling
+        and pushing can take minutes, and time limit, grace periods and duration count from the start."""
+        return now + timedelta(seconds=monotonic() - _began.get())
+
     async def look(self, now: datetime | None = None) -> None:
-        """Between ticks: only the repositories something is due for (_due), and only their trains."""
-        now = now or utcnow()
-        due = sorted(repository_id for repository_id, at in self._due.items() if at <= now)
-        for repository_id in due:
-            del self._due[repository_id]
-        if not due:
-            return
-        async with self._sm() as s:
-            for repository_id in due:
-                try:
-                    await self._repository(s, repository_id, now, quick=True)
-                except (RunnerError, ServiceError) as exc:
-                    await s.rollback()
-                    log.info("Landing for repository %s postponed: %s", repository_id, exc)
+        """Between ticks: only the repositories something is due for (_due), and only their trains. Waits for these looks
+        (the loop does not: a repository that takes long would hold up the others)."""
+        await asyncio.gather(*self._start_due(now))
 
     async def tick(self, now: datetime | None = None) -> None:
-        now = now or utcnow()
-        self._due.clear()  # each repository that is busy is looked at now and says again what is due
+        """Every repository once, and waits for all of them (the loop does not)."""
+        await asyncio.gather(*await self._start_tick(now))
+
+    def _start_due(self, now: datetime | None = None) -> list[asyncio.Task[None]]:
+        at = now or utcnow()
+        looks = []
+        for repository_id in sorted(r for r, due in self._due.items() if due <= at):
+            del self._due[repository_id]
+            if repository_id in self._looks:
+                self._missed.add(repository_id)
+            else:
+                looks.append(self._start_look(repository_id, lambda s, when, r=repository_id: self._quick_look(s, r, when), now))
+        return looks
+
+    async def _start_tick(self, now: datetime | None = None) -> list[asyncio.Task[None]]:
+        # Each repository that is busy is looked at now and says again what is due. One still being looked at keeps what it said.
+        self._due = {r: due for r, due in self._due.items() if r in self._looks}
         async with self._sm() as s:
             waiting = await s.scalars(select(Landing.repository_id).where(Landing.status.in_(landing_service.ACTIVE)))
             running = await s.scalars(select(Train.repository_id).where(Train.status.in_(landing_service.RUNNING_TRAINS)))
             busy = {*waiting, *running}
-            for repository_id in sorted(busy):
-                try:
-                    await self._repository(s, repository_id, now)
-                except (RunnerError, ServiceError) as exc:  # e.g. the runner or the git host is unreachable: next time
-                    await s.rollback()
-                    log.info("Landing for repository %s postponed: %s", repository_id, exc)
-            await self._held_long(s, now)
             await review_flow.missed(s, self._runs, now)  # an area review that ended without a verdict (#29)
-            for promotion_id in list(await s.scalars(select(Promotion.id).where(Promotion.status == PromotionStatus.CHECKING))):
-                try:
-                    await self._promotion(s, promotion_id, now)
-                except (RunnerError, ServiceError) as exc:
-                    await s.rollback()
-                    log.info("Promotion %s not looked at: %s", promotion_id, exc)
-            for repository_id in list(await s.scalars(select(Repository.id).order_by(Repository.id))):
-                try:
-                    await self._guard(s, repository_id, repository_id in busy, now)
-                except (RunnerError, ServiceError) as exc:
-                    await s.rollback()
-                    log.info("Base branch of repository %s not looked at: %s", repository_id, exc)
+            repositories = list(await s.scalars(select(Repository.id).order_by(Repository.id)))
+        looks = []
+        for repository_id in sorted(repositories, key=lambda r: (r not in busy, r)):  # what lands goes before looks at quiet base branches
+            if repository_id not in self._looks:  # else it takes longer than a tick: looked at with the next one
+                looks.append(self._start_look(repository_id, lambda s, when, r=repository_id: self._full_look(s, r, r in busy, when), now))
+        return looks
+
+    def _start_look(self, repository_id: int, look: Callable[[AsyncSession, datetime], Awaitable[None]], now: datetime | None) -> asyncio.Task[None]:
+        async def run() -> None:
+            try:
+                async with self._slots, self._sm() as s:
+                    _began.set(monotonic())
+                    await look(s, now or utcnow())
+            except Exception:
+                log.exception("Looking at repository %s failed", repository_id)
+                raise
+            finally:
+                del self._looks[repository_id]
+                if repository_id in self._missed:
+                    self._missed.discard(repository_id)
+                    self._due[repository_id] = utcnow()
+                if repository_id in self._due:
+                    self._wake.set()  # the loop went to sleep before it knew
+
+        task = self._looks[repository_id] = asyncio.create_task(run(), name=f"landing-{repository_id}")
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())  # logged above, whether or not somebody waits for it
+        return task
+
+    async def _quick_look(self, s: AsyncSession, repository_id: int, now: datetime) -> None:
+        try:
+            await self._repository(s, repository_id, now, quick=True)
+        except (RunnerError, ServiceError) as exc:
+            await s.rollback()
+            log.info("Landing for repository %s postponed: %s", repository_id, exc)
+
+    async def _full_look(self, s: AsyncSession, repository_id: int, busy: bool, now: datetime) -> None:
+        if busy:
+            try:
+                await self._repository(s, repository_id, now)
+            except (RunnerError, ServiceError) as exc:  # e.g. the runner or the git host is unreachable: next time
+                await s.rollback()
+                log.info("Landing for repository %s postponed: %s", repository_id, exc)
+            await self._held_long(s, repository_id, now)
+        checking = select(Promotion.id).where(Promotion.repository_id == repository_id, Promotion.status == PromotionStatus.CHECKING)
+        for promotion_id in list(await s.scalars(checking)):
+            try:
+                await self._promotion(s, promotion_id, now)
+            except (RunnerError, ServiceError) as exc:
+                await s.rollback()
+                log.info("Promotion %s not looked at: %s", promotion_id, exc)
+        try:
+            await self._guard(s, repository_id, busy, now)
+        except (RunnerError, ServiceError) as exc:
+            await s.rollback()
+            log.info("Base branch of repository %s not looked at: %s", repository_id, exc)
 
     async def _repo(self, s: AsyncSession, repository_id: int) -> Repo | None:
         repo = await s.get(Repository, repository_id)
@@ -363,14 +421,19 @@ class LandingWatcher:
             return True
         if state.running:
             if train.mode == QUICK and (now - train.created_at).total_seconds() >= flow_check_service.QUICK_CHECK_LIMIT:
-                await self._runs.runners.of(r.repo.project_id).stop_job(train.job_id)
+                if await self._runs.runners.of(r.repo.project_id).stop_job(train.job_id) and train.stopped_at is None:
+                    train.stopped_at = now
+                    await s.commit()
             return False
         if train.mode == QUICK:
+            if train.stopped_at is not None:  # whatever its exit code: it did not get to its end
+                await self._over_limit(s, r, train, members, state, now)
+                return True
+            for member in members:
+                member.quick_stops = 0
             if state.exit_code != 0:
                 train.finished_at = now
                 summary = f"the combined quick check ended with exit code {state.exit_code}"
-                if (now - train.created_at).total_seconds() >= flow_check_service.QUICK_CHECK_LIMIT:
-                    summary += f" (time limit {flow_check_service.QUICK_CHECK_LIMIT}s)"
                 evidence = f"On the local merge onto {train.base}, {summary}. CI did not start.\n{r.repo.quick_check_command.strip()}\n{state.preview or state.tail}\nFull log: {state.log_path}"
                 await self._failed(s, r, train, members, summary, r.redact(evidence), ["combined quick check"])
                 return True
@@ -411,6 +474,30 @@ class LandingWatcher:
             await self._stuck(s, r, train, members, f"passed the check but could not be pushed to {train.base}: {truncate(landed.detail, 300)}")
         return True
 
+    async def _over_limit(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing], state: JobState, now: datetime) -> None:
+        """PlainBoard stopped the quick check at its time limit. That says nothing about the branches: no failed
+        round, no repair. They go on the next train; stopped again there, the manager decides."""
+        for member in members:
+            member.quick_stops += 1
+        spent = [m for m in members if m.quick_stops >= MAX_QUICK_STOPS and not m.hold]
+        for member in spent:
+            member.status, member.train_id, member.group_no, member.quick_stops = LandingStatus.STUCK, None, None, 0
+        await self._abort(s, r, train, [m for m in members if m not in spent], now)
+        output = r.redact(state.preview or state.tail)  # type: ignore[operator]
+        await flow_log.record(
+            s, r.project.id, "train.quick_stopped", train_id=train.id, branches=[m.branch for m in members], given_up=[m.branch for m in spent],
+            limit_seconds=flow_check_service.QUICK_CHECK_LIMIT, evidence=truncate(output, 4000),
+        )  # fmt: skip
+        if spent:
+            listed = "; ".join([await label(s, m) for m in spent])
+            await self._tell_manager(
+                s, r,
+                f"Not landed in {r.repo.name}: {listed}. The combined quick check exceeds its limit of {timing_service.duration(flow_check_service.QUICK_CHECK_LIMIT)}: PlainBoard stopped it {MAX_QUICK_STOPS} times in a row. "
+                "This does not count as a failure of the branches, and nobody repairs it. PlainBoard has stopped for them. "
+                f"Have the quick check made faster, or what hangs in it fixed, then hand them over again with merge_when_green.\nQuick check: {truncate(r.repo.quick_check_command.strip(), 300)}\n"
+                f"End of its output: {output[-600:].strip() or '(none)'}\nFull log: {state.log_path}",
+            )
+
     async def _after_quick(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing], now: datetime) -> bool:
         """Start CI on the exact merge that passed, without fetching or merging the branches again."""
         runner = self._runs.runners.of(r.repo.project_id)
@@ -430,7 +517,7 @@ class LandingWatcher:
         elif r.mode != landing_service.GITHUB:
             await self._abort(s, r, train, members, now)
             return True
-        train.mode, train.created_at = r.mode, now
+        train.mode, train.created_at = r.mode, self._started(now)
         await s.commit()
         await flow_log.record(s, r.project.id, "train.departed", train_id=train.id, branches=list(result.merged), mode=train.mode)
         return False
@@ -866,11 +953,11 @@ class LandingWatcher:
         await flow_log.record(s, r.project.id, "train.held_back", train_id=train.id, held=[m.branch for m in held], branches=[m.branch for m in members])
         return True
 
-    async def _held_long(self, s: AsyncSession, now: datetime) -> None:
+    async def _held_long(self, s: AsyncSession, repository_id: int, now: datetime) -> None:
         """A branch held for a message for HOLD_TELL_SECONDS: its author has neither handed it over again nor
         confirmed it. The manager hears it once (it may not have meant a change, or the author may be stuck)."""
         for landing in await landing_service.held_long(s, now):
-            if landing.hold_told_at is not None:
+            if landing.repository_id != repository_id or landing.hold_told_at is not None:
                 continue
             landing.hold_told_at = now
             await s.commit()
@@ -989,6 +1076,7 @@ class LandingWatcher:
                     await self._dropped(r, result)  # no train: its pull request does not stay open; assembled again with the next look
                     raise
                 if not direct_landed:
+                    train.created_at = now = self._started(now)
                     s.add(train)
                     await s.flush()
                     for landing in on_train:
@@ -1171,6 +1259,7 @@ class LandingWatcher:
             )
             return True
         job_id = await self._start_command(r, r.repo.check_command, train.head_sha if train.mode == QUICK else "") if r.mode == landing_service.COMMAND else None
+        now = self._started(now)
         train.direct, train.mode, train.created_at, train.job_id = True, r.mode or landing_service.UNCHECKED, now, job_id
         if r.mode is None:
             train.status, train.finished_at = TrainStatus.LANDED, now  # nothing checks this repository
@@ -1236,7 +1325,7 @@ class LandingWatcher:
             return
         if running is not None:  # the base branch moved on: the newer head contains the older one, its checks are what counts
             running.status, running.finished_at = TrainStatus.ABORTED, now
-        s.add(Train(project_id=r.project.id, repository_id=r.repo.id, mode=landing_service.GITHUB, direct=True, size=0, status=TrainStatus.CHECKING, created_at=now, base=base, head_sha=head))
+        s.add(Train(project_id=r.project.id, repository_id=r.repo.id, mode=landing_service.GITHUB, direct=True, size=0, status=TrainStatus.CHECKING, created_at=self._started(now), base=base, head_sha=head))
         await s.commit()
 
     async def _remind(self, s: AsyncSession, r: Repo, now: datetime) -> None:

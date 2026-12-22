@@ -455,6 +455,34 @@ async def test_stopping_a_job_reaches_its_children(workspaces, jobs_root):
     assert not marker.exists()
 
 
+async def test_a_stopped_job_lets_its_children_finish_their_last_words(workspaces, jobs_root):
+    child = """trap 'sleep 0.5; echo "stopped in test_slow"; exit 1' TERM; echo ready; while :; do sleep 0.1; done"""
+    await jobs.start(job_spec(workspaces, "a6", f"bash -c '{child.replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'; true"))
+    while "ready" not in (jobs.output("a6", 100) or ""):
+        await asyncio.sleep(0.05)
+    assert jobs.stop("a6") and jobs.stop("a6")  # asked again meanwhile: no second signal
+    state = await ended("a6")
+    assert state.exit_code == -15 and "stopped in test_slow" in state.tail and "stopped in test_slow" in state.preview
+
+
+async def test_stopping_kills_what_ignores_the_signal_and_waits_for_nothing_else(workspaces, jobs_root, monkeypatch):
+    monkeypatch.setattr(jobs, "STOP_GRACE_SECONDS", 1)
+    await jobs.start(job_spec(workspaces, "a7", "(trap '' TERM; echo ready; while :; do sleep 0.1; done) & wait"))
+    while "ready" not in (jobs.output("a7", 100) or ""):
+        await asyncio.sleep(0.05)
+    group = jobs._jobs["a7"].proc.pid
+    assert jobs.stop("a7")
+    await ended("a7")
+    await asyncio.sleep(0.1)
+    assert not jobs._group_runs(group)
+
+    monkeypatch.setattr(jobs, "STOP_GRACE_SECONDS", 60)
+    await jobs.start(job_spec(workspaces, "a8", "sleep 30 & sleep 30"))
+    await asyncio.sleep(0.2)
+    assert jobs.stop("a8")
+    await asyncio.wait_for(ended("a8"), 2)
+
+
 async def test_job_outside_workspaces_is_rejected(workspaces, jobs_root):
     with pytest.raises(WorkspaceError):
         await jobs.start(JobSpec(id="a4", command="true", workspace="/etc", credentials=Credentials()))

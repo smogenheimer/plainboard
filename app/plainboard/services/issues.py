@@ -1,7 +1,7 @@
 """Issues (#252): issues of outside systems in a project, turned into linked tickets by people or the manager.
 
 A project has issue sources (``IssueSource``): a GitHub repository, read every few minutes by orchestration/issues.py
-with ETags (its webhook, if GitHub reaches this instance, only makes the next read come at once), or "api": an own
+with ETags (its webhook requests an immediate read and can also report workflow failures, see services/pipelines.py), or "api": an own
 system (a Discord bot, a help desk) that sends issues, comments and files with the source's key
 (``POST /api/v1/issues``, api/issues.py) and reads back what PlainBoard tells it (``GET /api/v1/issue-events``:
 replies, the linked ticket's status, the assignee). The token for GitHub is the source's own (#257: an account of its
@@ -78,7 +78,8 @@ MAX_BACKOFF = timedelta(hours=1)
 MAX_TRIES = 8  # an event that fails this often is given up (its error stays)
 FIRST_COMMENTS = timedelta(days=7)  # the first read of a repository takes the comments of this long back
 EVENTS_KEPT = timedelta(days=30)
-REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+# owner/name (use fullmatch); "." and ".." would change the path of an API address
+REPO = re.compile(r"(?!\.{1,2}/)[A-Za-z0-9_.-]+/(?!\.{1,2}\Z)[A-Za-z0-9_.-]+")
 GITHUB_URL = re.compile(r"github\.com[/:]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$")
 FILTERS = ("attention", "new", "open", "linked", "closed", "all")
 
@@ -235,7 +236,7 @@ async def create_source(
                 if not m:
                     raise ServiceError("This repository is not on GitHub: name the GitHub repository (owner/name).", 422)
                 repo = m[1]
-        if not REPO.match(repo):
+        if not REPO.fullmatch(repo):
             raise ServiceError("repo: the GitHub repository as owner/name.", 422)
         base_url = ""
     elif kind == "gitea":
@@ -243,7 +244,7 @@ async def create_source(
         if base_url not in await trusted_bases(session):
             raise ServiceError("This Gitea installation is not trusted: an admin adds it in the settings (Gitea installations).", 422)
         repo, repository_id = repo.removeprefix(base_url.split("://", 1)[1] + "/").removeprefix(base_url + "/").strip("/"), None
-        if not REPO.match(repo):
+        if not REPO.fullmatch(repo):
             raise ServiceError("repo: the Gitea repository as owner/name.", 422)
     else:
         repo, repository_id, base_url = "", None, ""

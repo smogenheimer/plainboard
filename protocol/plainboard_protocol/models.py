@@ -545,6 +545,7 @@ class TidyResult(BaseModel):
     deleted: list[str] = Field(default_factory=list)
     removed: list[TidyBranch] = Field(default_factory=list)  # the deleted ones, with the commit they pointed to
     unmerged: list[TidyBranch] = Field(default_factory=list)  # work of their own, older than stale_days: they stay
+    complete: bool = True  # False: it ran out of time before every branch was looked at; the next one goes on from there
 
 
 class GitLogSpec(BaseModel):

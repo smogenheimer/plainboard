@@ -152,12 +152,10 @@ export function IssueSourcesEditor({ projectId }: { projectId: number }) {
                 )}
                 {polled(s) && <SourceToken source={s} path={`${base}/${s.id}`} onSaved={() => qc.invalidateQueries({ queryKey: qk.issues(projectId) })} />}
                 {polled(s) && s.webhook_url && (
-                  <Field group label={t("issueSources.webhook")} hint={t(s.kind === "gitea" ? "issueSources.webhookHintGitea" : "issueSources.webhookHint")}>
-                    <div className="flex items-center gap-1">
-                      <Input readOnly value={s.webhook_url} onFocus={(e) => e.target.select()} className="font-mono" />
-                      <CopyButton text={s.webhook_url} className="size-8 touch:size-11" />
-                    </div>
-                  </Field>
+                  <>
+                    <WebhookAddress label={t("issueSources.webhook")} hint={t(s.kind === "gitea" ? "issueSources.webhookHintGitea" : "issueSources.webhookHint")} url={s.webhook_url} />
+                    <WebhookAddress label={t("issueSources.pipelines")} hint={t("issueSources.pipelinesHint")} url={s.webhook_url + "?pipelines=true"} />
+                  </>
                 )}
               </li>
             ))}
@@ -255,6 +253,17 @@ export function IssueSourcesEditor({ projectId }: { projectId: number }) {
         </ol>
       </div>
     </div>
+  );
+}
+
+function WebhookAddress({ label, hint, url }: { label: string; hint: string; url: string }) {
+  return (
+    <Field group label={label} hint={hint}>
+      <div className="flex items-center gap-1">
+        <Input readOnly value={url} onFocus={(e) => e.target.select()} className="font-mono" />
+        <CopyButton text={url} className="size-8 touch:size-11" />
+      </div>
+    </Field>
   );
 }
 

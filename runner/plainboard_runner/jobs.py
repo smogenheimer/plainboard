@@ -26,6 +26,7 @@ log = logging.getLogger(__name__)
 
 TAIL_CHARS = 1000
 STOP_GRACE_SECONDS = 10
+STOP_POLL_SECONDS = 0.1
 RETENTION_SECONDS = 7 * 24 * 3600
 
 
@@ -35,16 +36,18 @@ class Job:
     log_path: Path
     finished_at: float | None = None
     preview: str = ""
+    stopping: asyncio.Task[None] | None = None
 
 
 _jobs: dict[str, Job] = {}
 _tasks: set[asyncio.Task[None]] = set()
 
 
-def _spawn_task(coro) -> None:
+def _spawn_task(coro) -> asyncio.Task[None]:
     task = asyncio.create_task(coro)
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
+    return task
 
 
 def prune() -> int:
@@ -68,6 +71,8 @@ def prune() -> int:
 
 async def _watch(job: Job, secrets: dict[str, str]) -> None:
     await job.proc.wait()
+    if job.stopping:  # the shell dies at once, its children may still say why they stopped
+        await asyncio.wait([job.stopping])
     try:
         job.preview = await asyncio.to_thread(_preview, job.log_path, job.proc.returncode, secrets)
     except Exception:
@@ -221,22 +226,51 @@ def sessions(ids: list[str]) -> dict[int, str]:
 def _signal_group(job: Job, sig: signal.Signals) -> None:
     try:
         os.killpg(job.proc.pid, sig)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
+
+
+def _group_runs(group: int) -> bool:
+    """Whether a process of the group still runs. One that ended but was never reaped (nobody does that for
+    orphans in a container whose first process is the runner) does not count."""
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    try:
+        pids = [name for name in os.listdir("/proc") if name.isdigit()]
+    except OSError:
+        return True  # no /proc on this system
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as fh:
+                state, _ppid, pgrp = fh.read().rpartition(")")[2].split()[:3]
+        except (OSError, ValueError):
+            continue
+        if int(pgrp) == group and state not in "ZX":
+            return True
+    return False
 
 
 async def _stop(job: Job) -> None:
-    _signal_group(job, signal.SIGTERM)
-    try:
-        await asyncio.wait_for(asyncio.shield(job.proc.wait()), STOP_GRACE_SECONDS)
-    except TimeoutError:
-        pass
-    _signal_group(job, signal.SIGKILL)  # also whatever kept running after the shell ended
+    """The whole group gets the grace period, not only the shell. Then what is left is killed."""
+    deadline = time.monotonic() + STOP_GRACE_SECONDS
+    while _group_runs(job.proc.pid):
+        if time.monotonic() >= deadline:
+            _signal_group(job, signal.SIGKILL)
+            return
+        await asyncio.sleep(STOP_POLL_SECONDS)
 
 
 def stop(job_id: str) -> bool:
     job = _jobs.get(job_id)
     if job is None or job.finished_at is not None:
         return False
-    _spawn_task(_stop(job))
+    if job.stopping is None:  # a second signal would cut short what the first one started
+        if job.proc.returncode is not None:
+            return False  # it ended by itself, only its summary is not ready yet
+        _signal_group(job, signal.SIGTERM)
+        job.stopping = _spawn_task(_stop(job))
     return True

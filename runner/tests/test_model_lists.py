@@ -3,7 +3,7 @@
 import os
 
 import pytest
-from plainboard_runner import codex_cli, gemini_cli
+from plainboard_runner import claude_cli, codex_cli, gemini_cli
 from plainboard_runner.providers.base import merge_efforts
 from plainboard_runner.providers.claude_code import ClaudeCodeProvider, cli_models
 
@@ -42,6 +42,14 @@ async def test_claude_s_catalog_is_refreshed_in_the_background(monkeypatch):
     info = await provider.catalog()
     assert [m.id for m in info.models][-1] == "claude-opus-6" and "claude-haiku-5-5" in [m.id for m in info.models]
     assert info.efforts[-1] == "ultra" and provider._listing.done()  # fresh: not asked again
+    # A later list without it keeps it offered: agents may be set to it.
+    monkeypatch.setattr(ClaudeCodeProvider, "_cli_models", lambda _self: listed_none())
+    await provider._list()
+    assert "claude-opus-6" in [m.id for m in provider.info().models]
+
+
+async def listed_none():
+    return [], []
 
 
 def fake_cli(monkeypatch, newest: str, have: str = "codex-cli 0.171.0"):
@@ -126,3 +134,35 @@ async def test_npm_s_update_notice_is_not_read_as_the_cli_version(tmp_path, monk
     npm.write_text(f"#!/bin/sh\ncat <<'X'\n{NPM_NOTICE}\nX\n")
     with pytest.raises(RuntimeError, match="no version"):
         await codex_cli.latest()
+
+
+async def test_a_newer_claude_code_is_used_once_it_lists_models(tmp_path, monkeypatch):
+    installs = []
+
+    async def latest():
+        return "2.1.400"
+
+    async def install(version, root):
+        installs.append(version)
+        path = claude_cli._bin(root, version)
+        path.parent.mkdir(parents=True)
+        path.write_text("#!/bin/sh\n")
+        return path
+
+    monkeypatch.setattr(claude_cli, "latest", latest)
+    monkeypatch.setattr(claude_cli, "install", install)
+    monkeypatch.setattr(claude_cli, "bundled_version", lambda: "2.1.354")
+    monkeypatch.delenv("PLAINBOARD_CLAUDE_BIN", raising=False)
+    monkeypatch.delenv("PLAINBOARD_CLAUDE_UPDATE", raising=False)
+    assert claude_cli.binary(tmp_path) is None  # the one claude-agent-sdk brings
+    assert await claude_cli.update(tmp_path, check=fails) is None and claude_cli.binary(tmp_path) is None
+    assert await claude_cli.update(tmp_path, check=passes) is None and installs == ["2.1.400"]  # not tried again
+    (tmp_path / "failed").unlink()
+    assert await claude_cli.update(tmp_path, check=passes) == "2.1.400"
+    assert claude_cli.binary(tmp_path) == str(tmp_path / "2.1.400" / "node_modules" / ".bin" / "claude")
+    assert await claude_cli.update(tmp_path, check=passes) is None  # current already
+    monkeypatch.setattr(claude_cli, "bundled_version", lambda: "2.1.401")  # a new image brings a newer one
+    assert claude_cli.binary(tmp_path) is None
+    monkeypatch.setattr(claude_cli, "bundled_version", lambda: "2.1.354")
+    monkeypatch.setenv("PLAINBOARD_CLAUDE_UPDATE", "0")
+    assert claude_cli.binary(tmp_path) is None and await claude_cli.update(tmp_path, check=passes) is None

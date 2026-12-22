@@ -861,6 +861,23 @@ turn, or keep the default wake-ups. This affects future notification bundles. It
 messages, explicit pull request takeovers and permissions unchanged. The queue works without a
 manager turn.
 
+### Pipeline failures
+
+On a GitHub or Gitea source, copy **Webhook with pipeline failures** into the repository's
+webhook settings. Use it in place of the ordinary URL, keep the same secret and JSON format,
+and subscribe to **Workflow run** alongside your existing events. The extra URL parameter
+`?pipelines=true` opts this hook in. Polling alone does not fetch workflow runs.
+
+A failed or timed-out workflow, including a scheduled build or a push to the default branch,
+appears in **Signals** under `pipeline` with a link to the run. If an open PR already shows a failed
+check for that commit, the failure stays on the PR. Otherwise it appears in Signals even if
+the PR has yet to sync. Repeat deliveries for the same run count toward the same open signal, and
+once a source has 100 open ones, further runs count toward a single signal. A signal records a
+failure, so a later green build does not erase it. Dismiss it after checking the run, or link it to work if needed.
+
+The issue source manager notification setting applies to these failures. Ordinary signals
+keep their own behavior. Receiving a workflow event creates no ticket.
+
 ## How work flows
 
 ```

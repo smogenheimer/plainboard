@@ -772,6 +772,8 @@ def test_a_gitea_source_on_a_trusted_installation_is_read_and_written_like_githu
     assert client.put("/api/settings", json={"values": {"gitea_instances": ["ftp://x"]}}).status_code == 422
     assert client.put("/api/settings", json={"values": {"gitea_instances": ["https://Git.Example.com/sub/", ""]}}).json()["values"]["gitea_instances"] == ["https://git.example.com/sub"]
     assert client.get(f"/api/projects/{pid}/issue-sources/gitea-instances").json() == ["https://git.example.com/sub"]
+    for bad in ("..", "../r", "o/..", "./r", "o/.", "o/r/x", "o/r?x=1"):  # would reach other paths of the installation
+        assert client.post(f"/api/projects/{pid}/issue-sources", json={**body, "repo": bad}).status_code == 422, bad
     src = source(client, pid, **body)
     assert (src["repo"], src["base_url"], src["token_set"], src["token_login"]) == ("o/r", "https://git.example.com/sub", True, "pb-bot")
     assert src["webhook_url"].endswith(f"/api/v1/issue-sources/{src['id']}/gitea") and "gt_secret" not in json.dumps(src)

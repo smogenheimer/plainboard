@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import logging
 import os
@@ -27,7 +28,7 @@ _setup_lock = asyncio.Lock()  # parallel runs wait for the install instead of re
 
 
 class WorkspaceError(RuntimeError):
-    pass
+    code: int | None = None  # the exit code of a command that failed
 
 
 def resolve_workspace(spec: WorkspaceSpec) -> Path:
@@ -183,25 +184,44 @@ def tool_env(creds: Credentials) -> dict[str, str]:
     return {**creds.secrets, **git_env(creds)}
 
 
+def _kill(proc: asyncio.subprocess.Process) -> None:
+    with contextlib.suppress(ProcessLookupError):  # it ended just now
+        proc.kill()
+
+
+def _kill_started(starting: asyncio.Future[asyncio.subprocess.Process]) -> None:
+    if not starting.cancelled() and starting.exception() is None:
+        _kill(starting.result())
+
+
 async def run_cmd(args: list[str], cwd: Path | None, env: dict[str, str], timeout: float = 600) -> str:
-    proc = await asyncio.create_subprocess_exec(
-        *args,
-        cwd=str(cwd) if cwd else None,
-        env={**os.environ, **env},
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
+    # asyncio waits forever when it is cancelled while it starts a process: the start is always let finish.
+    starting = asyncio.ensure_future(
+        asyncio.create_subprocess_exec(
+            *args,
+            cwd=str(cwd) if cwd else None,
+            env={**os.environ, **env},
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
     )
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except TimeoutError:
-        proc.kill()
-        raise WorkspaceError(f"Command timed out: {' '.join(args[:2])}")
+        proc = await asyncio.shield(starting)
     except asyncio.CancelledError:
-        proc.kill()
+        starting.add_done_callback(_kill_started)
+        raise
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        _kill(proc)
+        if isinstance(exc, TimeoutError):
+            raise WorkspaceError(f"Command timed out: {' '.join(args[:2])}") from None
         raise
     text = out.decode(errors="replace").strip()
     if proc.returncode != 0:
-        raise WorkspaceError(f"{' '.join(args[:2])} failed: {text[-1000:]}")
+        error = WorkspaceError(f"{' '.join(args[:2])} failed: {text[-1000:]}")
+        error.code = proc.returncode
+        raise error
     return text
 
 

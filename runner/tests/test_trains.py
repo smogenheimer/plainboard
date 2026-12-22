@@ -1,14 +1,16 @@
 """Trains with real git: several branches merged into one, checked once, pushed to the base branch."""
 
 import asyncio
+import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
-from plainboard_protocol import Credentials, RepoSpec, TrainCheckSpec, TrainLandSpec, TrainSpec
+from plainboard_protocol import Credentials, RepoSpec, TidySpec, TrainCheckSpec, TrainLandSpec, TrainSpec
 
 from plainboard_runner import github, jobs, main, trains
-from plainboard_runner.workspace import WorkspaceError
+from plainboard_runner.workspace import WorkspaceError, run_cmd
 
 GIT = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "init.defaultBranch=main", "-c", "protocol.file.allow=always"]
 
@@ -355,3 +357,128 @@ async def test_a_landed_branch_is_merged_with_its_head_commits_subject_and_the_l
     assert set(by_message) == {"work on feat-d", "work on feat-b", "start"}
     assert by_message["work on feat-d"].parents == [by_message["work on feat-b"].sha]
     assert [by_message[m].mainline for m in ("work on feat-d", "work on feat-b", "start")] == [False, False, True]
+
+
+def tidy_spec(remote: Path) -> TidySpec:
+    return TidySpec(credentials=Credentials(), key="p1-r1", remote=RepoSpec(name="api", url=str(remote)), base="main", min_age_hours=0)
+
+
+def merges(monkeypatch, meanwhile=None) -> list[str]:
+    """The base branch's commits the tidy tries a merge with, as they come; each first waits for ``meanwhile``."""
+    real, tried = trains.run_cmd, []
+
+    async def run(args, cwd, env, timeout=600):
+        if "merge-tree" in args:
+            tried.append(args[-2])
+            if meanwhile:
+                await meanwhile()
+        return await real(args, cwd, env, timeout)
+
+    monkeypatch.setattr(trains, "run_cmd", run)
+    return tried
+
+
+async def test_a_train_does_not_wait_for_a_tidy_and_the_tidy_ends_by_itself(remote, tmp_path, monkeypatch):
+    commit(tmp_path / "work", "e.txt", "e\n", "main goes on")
+    git(tmp_path / "work", "push", "-q", "origin", "main", "main~1:refs/heads/a-landed")
+    searching, never = asyncio.Event(), asyncio.Event()
+
+    async def hang() -> None:
+        searching.set()
+        await never.wait()
+
+    merges(monkeypatch, hang)
+    monkeypatch.setattr(trains, "TIDY_SECONDS", 3)
+    tidy = asyncio.create_task(trains.tidy(tidy_spec(remote)))
+    await searching.wait()
+    result = await trains.assemble(spec(remote, ["feat-a", "feat-b"]))
+    assert set(result.merged) == {"feat-a", "feat-b"} and not tidy.done()
+    ended = await tidy  # out of time: what it had found until then goes, and it says that it did not see everything
+    assert ended.deleted == ["a-landed"] and not ended.complete and "a-landed" not in heads(remote)
+    assert not trains._lock("p1-r1").locked() and not trains._lock("p1-r1:tidy").locked()
+
+
+async def test_the_tidy_compares_a_branch_only_with_what_is_new_and_leaves_no_objects(remote, tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    for n in range(3):
+        commit(work, "a.txt", f"main {n}\n", f"main {n}")  # feat-a and feat-c conflict with it, feat-b and feat-d merge
+    git(work, "push", "-q", "origin", "main")
+    tried = merges(monkeypatch)
+    first = await trains.tidy(tidy_spec(remote))
+    assert first.deleted == [] and first.complete and len(tried) == 4 * 3
+    clone = trains.folder("p1-r1")
+    assert git(clone, "fsck", "--unreachable", "--no-reflogs") == "" and not (clone / ".git" / "plainboard-tidy" / "objects").exists()
+    tried.clear()
+    assert (await trains.tidy(tidy_spec(remote))).deleted == [] and tried == []
+    # feat-b is squashed onto main: each branch is compared with that one commit, and feat-b goes.
+    commit(work, "b.txt", "b\n", "squashed")
+    git(work, "push", "-q", "origin", "main")
+    tip = heads(remote)["main"]
+    done = await trains.tidy(tidy_spec(remote))
+    assert [(b.name, b.how) for b in done.removed] == [("feat-b", "merged")] and tried == [tip] * 4
+    # What is kept about a branch goes with it.
+    await trains.tidy(tidy_spec(remote))
+    assert {f.name for f in (clone / ".git" / "plainboard-tidy" / "seen").iterdir()} == {sha for name, sha in heads(remote).items() if name != "main"}
+    assert "refs/tidy/feat-b" not in git(clone, "for-each-ref", "--format=%(refname)")
+
+
+async def test_loose_objects_nothing_refers_to_are_cleared_and_what_a_train_needs_stays(remote, monkeypatch):
+    result = await trains.assemble(spec(remote, ["feat-a", "feat-b"]))
+    clone = trains.folder("p1-r1")
+
+    def loose(content: str) -> str:
+        return subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=clone, input=content, check=True, capture_output=True, text=True).stdout.strip()
+
+    piled = loose("piled up")
+    for file in (clone / ".git" / "objects").glob("??/*"):  # everything here is two days old, the train as well
+        file.chmod(0o644)
+        os.utime(file, (time.time() - 2 * 86400,) * 2)
+    young = loose("just written")
+    (clone / ".git" / "gc.log").write_text("There are too many unreachable loose objects")
+    monkeypatch.setattr(trains, "_cleared", {})
+    assert not trains.piled_up("p1-r1")
+    monkeypatch.setattr(trains, "LOOSE_OBJECTS", 1000)
+    for n in range(4):
+        folder = clone / ".git" / "objects" / "17"
+        folder.mkdir(exist_ok=True)
+        (folder / f"{n:038x}").touch()
+    assert trains.piled_up("p1-r1")
+    for n in range(4):
+        (folder / f"{n:038x}").unlink()
+
+    # Somebody wants the clone: it gives way at once, and goes on another time.
+    real = trains.run_cmd
+    pruning = asyncio.Event()
+
+    async def slow(args, cwd, env, timeout=600):
+        if args[1] == "prune":
+            pruning.set()
+            await asyncio.Event().wait()
+        return await real(args, cwd, env, timeout)
+
+    monkeypatch.setattr(trains, "run_cmd", slow)
+    clearing = asyncio.create_task(trains.clear_loose("p1-r1"))
+    await pruning.wait()
+    async with asyncio.timeout(10), trains._lock("p1-r1"):
+        pass
+    await clearing
+    there = lambda sha: subprocess.run(["git", "cat-file", "-e", sha], cwd=clone, capture_output=True).returncode == 0  # noqa: E731
+    assert there(piled) and not trains._cleared
+
+    monkeypatch.setattr(trains, "run_cmd", real)
+    await trains.clear_loose("p1-r1")
+    assert not there(piled) and there(young) and not (clone / ".git" / "gc.log").exists()
+    assert git(clone, "rev-parse", "HEAD") == result.head_sha and "missing" not in git(clone, "fsck", "--connectivity-only")
+    assert not trains.piled_up("p1-r1")
+
+
+async def test_a_command_can_be_stopped_at_any_moment():
+    """Cancelled while its process starts, asyncio waited forever; when it had just ended, the cancellation became an error."""
+    for steps in [*range(8)] * 5:
+        task = asyncio.create_task(run_cmd(["git", "--version"], cwd=None, env={}))
+        for _ in range(steps):
+            await asyncio.sleep(0)
+        await asyncio.sleep(steps / 2000)
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=5)
+        assert done and (task.cancelled() or task.result())
