@@ -20,6 +20,7 @@ from ..config import get_config
 from ..events import bus
 from ..models import Action, Agent, AgentNote, Conversation, Dashboard, InboxItem, Note, Project, Repository, Schedule, utcnow
 from ..schemas import RenameChange, RenameOut, RepositoryUpdate
+from . import issue_links
 from . import projects as project_service
 from . import repositories as repo_service
 from .errors import ServiceError
@@ -117,6 +118,7 @@ async def rename_project(session: AsyncSession, hub, project: Project, name: str
         out.mentions = await mentions(session, project, [_path_pattern(f"{root}/{old_slug}")])
     if name and name != old_name:
         project.name = name
+        await issue_links.renamed(session, project)
         await session.commit()
         out.changes.insert(0, ("name", old_name, name))
     if out.changes:

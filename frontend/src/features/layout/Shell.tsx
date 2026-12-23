@@ -534,13 +534,13 @@ function ProjectWorkspace({
     count: id === "signals" ? signalCount : id === "issues" ? pendingIssues : undefined,
   });
   const reachable = views.map((v) => v.id);
-  // Dashboards join the main navigation once the project has one, issues once it has any; until then they wait in the "…" menu.
+  // Dashboards join the main navigation once the project has one, issues once it has any or a linked project; until then they wait in the "…" menu.
   const dashboards = useDashboards(project.id);
   const main = MAIN.filter(
     (id) =>
       reachable.includes(id) &&
       (id !== "dashboards" || (dashboards.data?.length ?? 0) > 0) &&
-      (id !== "issues" || (issueCount?.total ?? 0) > 0),
+      (id !== "issues" || (!!issueCount && issueCount.total + issueCount.links + issueCount.reports + issueCount.questions > 0)),
   );
   // The inbox has its icon at the foot of the desktop sidebar, next to the settings; on phones it stays in the "…".
   const rare = [...MAIN.filter((id) => !(isDesktop ? main : PHONE_MAIN).includes(id)), ...RARE].filter(

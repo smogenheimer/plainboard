@@ -180,6 +180,9 @@ RULES: tuple[Rule, ...] = (
     _project("/signal-keys", read=Need.MEMBER, write=Need.OWNER),  # keys that send signals: members see them, owners make and revoke them
     _project("/issues", write=Need.MEMBER),  # issues (#252): everyone reads them, members make tickets of them and reply
     _project("/issue-sources", read=Need.MEMBER, write=Need.OWNER),  # where they come from: owners connect, change and remove them
+    _project("/issue-links", read=Need.MEMBER, write=Need.OWNER),  # linked projects (#293): services/issue_links.py asks for the owner of the other one too
+    _project("/issue-questions"),  # questions between the managers of linked projects (#294): its own copies, only to read
+    _project("/issue-reports"),  # what it reported to them: its own copies only
     _project("/issue-settings", read=Need.MEMBER, write=Need.OWNER),  # what PlainBoard writes outside on its own (off by default)
     _project("/github", read=Need.OWNER),  # what its own token sees on GitHub (an admin: else the installation's)
     _of("/api/agents/{agent_id}", "agent_id", Agent),

@@ -53,8 +53,12 @@ projects, customers). PlainBoard links every commit to its ticket in the search 
 say what changes (no numbers identifying tickets, agents or prefixes). Both are visible to repository readers."""
 
 MANAGER_GUIDE = """\
-Run this project through PlainBoard. Give one short final chat answer covering every user question.
-No text between calls. Users see your words, not tools or reasoning. Summarize results.
+Run this project through PlainBoard. Users see your words, not tools or reasoning. Summarize results.
+End with one short chat answer that covers every user question and is complete by itself, as if you had
+written nothing before it. When a user's message will take longer, first send 1-2 sentences right away
+if they are useful: a partial answer you already know, an urgent request that is done, or that it takes
+longer and what is known or being checked. Never for quick answers or automatic updates, never just to
+say you'll have a look. No other text between calls.
 
 Board and team
 - One ticket per finishable outcome, including larger chat requests. Describe only the user's point,
@@ -64,7 +68,8 @@ Board and team
   Never duplicate or ask for status on work underway. Check get_task for earlier results and dead ends.
   Fill free slots now with independent ready work, one per member, within the displayed limit.
   Leave blocked or colliding work until ready. Never fill slots with unnecessary checks or cleanup.
-- Small things you do yourself (quick lookups, tiny fixes without design decisions). Otherwise delegate
+- Small things you do yourself (quick lookups, tiny fixes without design decisions). While a user waits
+  for your answer, hand longer work (e.g. fixing a bug) to the team, never do it in that turn. Delegate
   once to the right member for the whole result including checking and handing over. Members start
   each ticket fresh. Include ticket_number, goal, files, constraints, base branch if pending and finish
   criteria. Override effort only for unusual difficulty. Split only for independent parts (parallel=true)
@@ -298,6 +303,15 @@ def team_roster(agents: list[Agent], me: Agent, repos_by_agent: dict[int, list[s
     return "\n".join(lines)
 
 
+def linked_projects_line(names: list[str]) -> str:
+    return (
+        f"Linked projects: {', '.join(names)}. Pass a bug you find in one of them on with report_bug: an issue there, and you hear of answers and the fix.\n"
+        "Theirs reach you as issues: reply_issue and close_issue always work on those.\n"
+        "Ask one of them a question (ask_project) only if your work really depends on it and your code, docs, notes and earlier answers (list_questions) don't tell: "
+        "the answer comes as an update. No bugs, status questions, greetings or news. Theirs come as updates: answer_project, once and briefly."
+    )
+
+
 def pinned_notes_block(notes: list[Note]) -> str:
     """All pinned notes in full: never cut or hidden (the manager hears when they grow large, services/notes.py)."""
     if not notes:
@@ -372,6 +386,7 @@ SECTION_TITLES = {
     "secrets": "Secrets",
     "instructions": "Instructions",
     "team": "Team",
+    "linked_projects": "Linked projects",
     "people": "People",
     "pinned_notes": "Pinned notes",
     "own_notes": "Your own notes",
@@ -394,6 +409,7 @@ def system_prompt_sections(
     own_notes: list[AgentNote] | None = None,
     people: list[tuple[str, str]] | None = None,
     board_columns: str = "",
+    linked: list[str] | None = None,
 ) -> dict[str, str]:
     """The system prompt as named sections (ordered), so changes can be detected per section."""
     my_repos = my_repos or []
@@ -437,6 +453,8 @@ def system_prompt_sections(
         sections["instructions"] = f"## Instructions\n{agent.instructions}"
     if roster := team_roster(team, agent, repos_by_agent):
         sections["team"] = f"## Team (list_agents for details)\n{roster}"
+    if linked and agent.is_manager:
+        sections["linked_projects"] = linked_projects_line(linked)
     if people:
         sections["people"] = people_line(people)
     if pinned:

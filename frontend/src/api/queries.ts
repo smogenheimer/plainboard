@@ -1,5 +1,6 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { api } from "./client";
+import { mergeNewest } from "./conversation";
 import type {
   Account,
   Limits,
@@ -36,6 +37,7 @@ import type {
   Promotion,
   PromotionPreview,
   Idea,
+  IssueLinks,
   IssueSource,
   IdeasData,
   IdeaVersion,
@@ -196,18 +198,21 @@ export const useTodos = (agentId: number, state: TodoState) =>
   });
 export const useOwnNotes = (agentId: number) =>
   useQuery({ queryKey: qk.ownNotes(agentId), queryFn: () => api.get<OwnNote[]>(`/agents/${agentId}/notes`) });
+/** The chats whose reader is further up, among older messages. */
+export const readingUp = new Set<number>();
+
 export function useConversation(agentId: number | null) {
   const qc = useQueryClient();
   return useQuery({
     queryKey: qk.conversation(agentId ?? 0),
     queryFn: async () => {
-      const fresh = await api.get<Conversation>(`/agents/${agentId}/conversation`);
-      // A refetch (reconnect, back to the chat) brings the newest page only: the older pages one has
-      // scrolled up to stay, or the message one reads would vanish from under one's eyes.
-      const cur = qc.getQueryData<Conversation>(qk.conversation(agentId ?? 0));
-      const first = fresh.messages[0]?.id;
-      if (!cur || cur.id !== fresh.id || first === undefined || !cur.messages.some((m) => m.id === first)) return fresh;
-      return { ...fresh, messages: [...cur.messages.filter((m) => m.id < first), ...fresh.messages], has_more: cur.has_more };
+      const id = agentId ?? 0;
+      const current = () => qc.getQueryData<Conversation>(qk.conversation(id));
+      const before = current()?.messages ?? [];
+      const fresh = await api.get<Conversation>(`/agents/${id}/conversation`);
+      return mergeNewest(fresh, before, current, () => readingUp.has(id), (beforeId) =>
+        api.get<Conversation>(`/agents/${id}/conversation?before_id=${beforeId}&limit=200`),
+      );
     },
     enabled: agentId !== null,
   });
@@ -222,9 +227,13 @@ export const useNotes = (pid: number) =>
 export const useIssueSources = (pid: number) =>
   useQuery({ queryKey: [...qk.issues(pid), "sources"], queryFn: () => api.get<IssueSource[]>(`/projects/${pid}/issue-sources`) });
 
-/** New and open issues, for the menu's counter. */
+/** The project's linked projects (#293). */
+export const useIssueLinks = (pid: number) =>
+  useQuery({ queryKey: [...qk.issues(pid), "links"], queryFn: () => api.get<IssueLinks>(`/projects/${pid}/issue-links`) });
+
+/** New and open issues, for the menu's counter; `links`, `reports` and `questions`: linked projects, what was reported to them, and what was asked in either direction. */
 export const useIssueCount = (pid: number) =>
-  useQuery({ queryKey: [...qk.issues(pid), "count"], queryFn: () => api.get<{ attention: number; pull_attention: number; new: number; open: number; total: number }>(`/projects/${pid}/issues/count`) });
+  useQuery({ queryKey: [...qk.issues(pid), "count"], queryFn: () => api.get<{ attention: number; pull_attention: number; new: number; open: number; total: number; links: number; reports: number; questions: number }>(`/projects/${pid}/issues/count`) });
 
 /** How many signals are in the inbox, per severity: for the menu's counter. */
 export const useSignalCounts = (pid: number) =>

@@ -1295,6 +1295,8 @@ class IssueOut(BaseModel):
     updated_at: UTCDateTime
     kind: str = "issue"  # issue | pull
     pull: IssuePull | None = None
+    closed_as: str = ""  # a linked project's issue (source_kind project): fixed | declined
+    link_gone: bool = False  # ... whose link was removed: it can't be answered any more
 
 
 class IssueCommentOut(BaseModel):
@@ -1319,6 +1321,7 @@ class IssueDetail(IssueOut):
     comments: list[IssueCommentOut]
     attachments: list[AttachmentOut]
     github_status: IssueGithubStatus | None = None
+    close_error: str = ""  # why PlainBoard could not close it although its ticket is done (#296)
 
 
 class IssuePage(BaseModel):
@@ -1355,11 +1358,121 @@ class IssueAttentionIn(BaseModel):
 IssueNotifications = Literal["off", "inbox", "wake"]
 
 
+class IssueCloseIn(BaseModel):
+    reason: Literal["fixed", "declined"] = "fixed"
+    comment: str = Field(default="", max_length=65000)  # needed for declined: the reporting project hears why
+
+
+class IssueLinkIn(BaseModel):
+    project_id: int
+
+
+class IssueLinkOut(BaseModel):
+    """A linked project (#293, services/issue_links.py)."""
+
+    project_id: int
+    name: str
+    source_id: int  # the source its reports have here (the filter of the issue list)
+    created_by: str
+    created_at: UTCDateTime
+    can_remove: bool  # the asking person owns both projects
+
+
+class IssueLinkCandidate(BaseModel):
+    project_id: int
+    name: str
+
+
+class IssueLinksOut(BaseModel):
+    items: list[IssueLinkOut]
+    candidates: list[IssueLinkCandidate]  # what the asking person may link with this project
+
+
+class IssueReportOut(BaseModel):
+    """What this project reported to a linked one: its own copy."""
+
+    id: int
+    number: str  # R<id>, as the other project shows it
+    project_name: str  # the linked project
+    linked: bool  # False: the link, the project or the issue there is gone; the state is the last one known
+    title: str
+    state: Literal["open", "accepted", "in_progress", "fixed", "declined"]
+    author: str
+    task_id: int | None  # the own ticket it blocks
+    task_number: int | None = None
+    comment_count: int = 0
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
+
+
+class IssueReportCommentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    own: bool  # False: an answer of the linked project
+    author: str
+    body: str
+    files: list[str]
+    created_at: UTCDateTime
+
+
+class IssueReportDetail(IssueReportOut):
+    body: str
+    files: list[str]  # names of the files sent along
+    comments: list[IssueReportCommentOut]
+
+
+class IssueReportPage(BaseModel):
+    items: list[IssueReportOut]
+    total: int
+    counts: dict[str, int]  # open, closed
+
+
+class IssueQuestionOut(BaseModel):
+    """A question between the managers of this project and a linked one (#294): this project's own copy."""
+
+    id: int
+    number: str  # Q<id>, only in this project: the other one has its own number
+    asked: bool  # by this project; False: received
+    project_name: str  # the linked project
+    linked: bool  # False: the link or the project is gone
+    title: str  # the question
+    state: Literal["open", "answered", "closed"]  # closed: the link went before an answer came
+    author: str  # the asking agent, or the asking project's name
+    task_id: int | None  # the own ticket that waits for it (only of asked ones)
+    task_number: int | None = None
+    follow_ups: int
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
+    answered_at: UTCDateTime | None  # the latest answer's; None while open
+
+
+class IssueQuestionMessage(BaseModel):
+    id: int
+    kind: Literal["answer", "follow_up"]
+    own: bool  # written by this project
+    author: str
+    body: str
+    created_at: UTCDateTime
+
+
+class IssueQuestionDetail(IssueQuestionOut):
+    body: str  # the question's background, may be empty
+    messages: list[IssueQuestionMessage]  # oldest first
+
+
+class IssueQuestionPage(BaseModel):
+    items: list[IssueQuestionOut]
+    total: int
+    counts: dict[str, int]  # all, asked, received, open, answered, closed
+
+
 class IssueSettingsIn(BaseModel):
     manager_notifications: IssueNotifications | None = None
     auto_reply: bool | None = None
     templates: IssueTemplates | None = None
     set_assignee: bool | None = None
+    close_when_done: bool | None = None  # issues of GitHub and Gitea whose ticket becomes done (#296)
     manager_manages: bool | None = None
     pull_templates: IssueTemplates | None = None  # pull requests: each sent only with a text (#258)
 
@@ -1369,6 +1482,7 @@ class IssueSettingsOut(BaseModel):
     auto_reply: bool
     templates: dict[str, str]
     set_assignee: bool
+    close_when_done: bool
     manager_manages: bool
     pull_templates: dict[str, str]
 

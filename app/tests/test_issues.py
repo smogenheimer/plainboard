@@ -53,7 +53,7 @@ def test_a_bot_sends_issues_and_reads_back_replies_and_the_ticket_status(client,
     (item,) = page["items"]
     assert (item["title"], item["body"] if "body" in item else None, item["new"], item["comment_count"], item["labels"]) == ("Login broken on mobile", None, True, 1, ["bug"])
     assert page["counts"] == {"attention": 1, "new": 1, "open": 1, "linked": 0, "closed": 0}
-    assert client.get(f"/api/projects/{pid}/issues/count").json() == {"attention": 1, "pull_attention": 0, "new": 1, "open": 1, "total": 1}
+    assert client.get(f"/api/projects/{pid}/issues/count").json() == {"attention": 1, "pull_attention": 0, "new": 1, "open": 1, "total": 1, "links": 0, "reports": 0, "questions": 0, "questions_open": 0}
     detail = client.get(f"/api/projects/{pid}/issues/{item['id']}").json()
     assert detail["body"] == "It fails" and detail["comments"][0]["author"] == "ben" and detail["comments"][0]["attachments"][0]["filename"] == "shot.png"
     assert client.get(f"/api/projects/{pid}/issues?filter=new").json()["total"] == 0  # a person looked at it
@@ -232,7 +232,7 @@ def test_the_manager_hears_of_issues_in_bundles_and_makes_tickets_of_them(client
     assert task["labels"] == ["support"] and task["issue"]["id"] == ids[0]
 
     assert "1 issues marked seen" in manager_tool(client, pid, f'TOOL dismiss_issues {{"ids": {json.dumps(ids)}}}')
-    assert client.get(f"/api/projects/{pid}/issues/count").json() == {"attention": 1, "pull_attention": 0, "new": 0, "open": 2, "total": 2}
+    assert client.get(f"/api/projects/{pid}/issues/count").json() == {"attention": 1, "pull_attention": 0, "new": 0, "open": 2, "total": 2, "links": 0, "reports": 0, "questions": 0, "questions_open": 0}
 
 
 def test_a_wake_up_held_back_by_the_quiet_time_comes_later_while_the_note_is_unread(client, project):
@@ -820,3 +820,130 @@ def test_a_gitea_source_on_a_trusted_installation_is_read_and_written_like_githu
     calls.clear()
     tick(client, 60)
     assert calls == [] and "not trusted" in client.get(f"/api/projects/{pid}/issue-sources").json()[0]["last_error"]
+
+
+def test_an_issue_closes_itself_once_its_ticket_stayed_done_where_the_project_wants_it(client, project):
+    """#296: with close_when_done PlainBoard closes the open issue of a ticket that became done after the switch, once it
+    settled, the done reply first and once; pull requests and reopened issues stay open. Given up, the manager hears it."""
+    pid = project["id"]
+    client.patch(f"/api/projects/{pid}", json={"github_token": "ghp_test"})
+    manager = manager_of(client, pid)
+    writes: list = []
+    state: dict = {"live": {}}
+    issue = lambda n: {"number": n, "title": f"Issue {n}", "state": state["live"].get(n, "open"), "updated_at": "2026-12-02T10:00:00Z"}
+    pull = {"number": 8, "title": "Dark mode", "state": "open", "pull_request": {}, "head": {"ref": "dark", "sha": "abc"}, "base": {"ref": "main"}, "updated_at": "2026-12-02T10:00:00Z"}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path, number = request.url.path, request.url.path.removeprefix("/repos/o/r/issues/").split("/")[0]
+        if request.method == "GET":
+            if path == "/repos/o/r/issues":
+                return httpx.Response(200, json=[*map(issue, range(1, 8)), pull])
+            if path == "/repos/o/r/pulls":
+                return httpx.Response(200, json=[pull])
+            if number.isdigit() and path.endswith(f"/issues/{number}"):
+                return httpx.Response(200, json=issue(int(number)))
+            return httpx.Response(200, json={} if "check-runs" in path else [])
+        body = json.loads(request.content)
+        if "status" in body:  # the issue status (#269), tested above
+            return httpx.Response(200, json={"status": {"name": body["status"]}})
+        writes.append((request.method, path.removeprefix("/repos/o/r/"), body))
+        if request.method == "PATCH" and state.get("forbidden"):
+            return httpx.Response(403, json={"message": "Resource not accessible by integration"})
+        if request.method == "PATCH":
+            state["live"][int(number)] = "closed"
+        return httpx.Response(200, json={"id": 1000 + len(writes), "html_url": "x"})
+
+    client.app_ref.state.issues.transport = httpx.MockTransport(handle)
+    source(client, pid, kind="github", repo="o/r", name="Main repo", pulls=True)
+    tick(client)
+    every = [i for kind in ("issue", "pull") for i in client.get(f"/api/projects/{pid}/issues?filter=all&kind={kind}").json()["items"]]
+    ids = {int(i["number"]): i["id"] for i in every}
+    tasks = {n: client.post(f"/api/projects/{pid}/issues/{i}/ticket", json={}).json() for n, i in ids.items()}
+    detail = lambda n: client.get(f"/api/projects/{pid}/issues/{ids[n]}").json()
+    settings = lambda **body: client.put(f"/api/projects/{pid}/issue-settings", json=body).json()
+    clock = [1.0]
+
+    def status(n: int, to: str) -> None:
+        assert client.patch(f"/api/tasks/{tasks[n]['id']}", json={"status": to}).json()["status"] == to
+        wait_for(lambda: idle(client, pid))
+
+    def sent() -> list:
+        """What goes out once everything settled."""
+        writes.clear()
+        clock[0] += 3
+        tick(client, clock[0])
+        wait_for(lambda: idle(client, pid))
+        return list(writes)
+
+    closed = lambda n: ("PATCH", f"issues/{n}", {"state": "closed", "state_reason": "completed"})
+    reply = lambda n: ("POST", f"issues/{n}/comments", {"body": f"Done {n}"})
+    told = lambda: [t for t in inbox_of(client, manager["id"]) if "ticket is done" in t]
+
+    # Off by default; switched on, tickets done before stay out: one the watcher followed and one it had not seen yet.
+    status(1, "done")
+    tick(client)
+    status(2, "done")
+    conf = settings(close_when_done=True, auto_reply=True, templates={"accepted": "", "in_progress": "", "done": "Done {number}"})
+    assert conf["close_when_done"] is True and conf["manager_manages"] is False
+    tick(client)
+    assert sent() == [reply(2)] and sent() == []
+    assert detail(1)["state"] == detail(2)["state"] == "open"
+    clock[0] += 60
+    sent()
+    before = len(told())
+    assert before and any("Issue 1" in t for t in told()) and any("Issue 2" in t for t in told())
+
+    # Done by mistake and moved back: nothing goes, not even the reply. Then done for good: the reply, then closed.
+    status(3, "done")
+    tick(client)
+    assert writes == []  # not settled yet
+    status(3, "in_progress")
+    assert sent() == [] and sent() == []
+    status(3, "done")
+    status(8, "done")  # a pull request is never closed
+    tick(client)
+    assert sent() == [reply(3), closed(3)] and sent() == []
+    assert (detail(3)["state"], detail(3)["comments"][-1]["body"], detail(3)["comments"][-1]["sent"]) == ("closed", "Done 3", True)
+    assert detail(8)["state"] == "open"
+
+    # Reopened there: it stays open until its ticket becomes done again.
+    state["live"][3] = "open"
+    assert sent() == [] and detail(3)["state"] == "open" and sent() == []
+    status(3, "in_progress")
+    tick(client)
+    status(3, "done")
+    tick(client)
+    assert sent() == [reply(3), closed(3)]
+
+    # Unlinked meanwhile, or closed there already: not closed (again).
+    status(4, "done")
+    status(5, "done")
+    tick(client)
+    assert client.delete(f"/api/projects/{pid}/issues/{ids[4]}/ticket").status_code < 300
+    state["live"][5] = "closed"
+    assert sent() == [reply(5)] and detail(5)["state"] == "closed"
+
+    # Refused: tried again with one reply only, then it shows at the issue and the manager gets the usual note.
+    state["forbidden"] = True
+    status(6, "done")
+    tick(client)
+    assert sent() == [reply(6), closed(6)]
+    assert "403" in detail(6)["close_error"]
+    clock[0] += 60
+    assert [sent() for _ in range(9)] == [[closed(6)]] * 7 + [[]] * 2
+    clock[0] += 60
+    sent()
+    notes = "".join(told()[before:])
+    assert "Issue 6" in notes and "Dark mode" in notes and "403" in detail(6)["close_error"]
+    assert not any(f"Issue {n} " in notes for n in (3, 4, 5))
+    assert [e["kind"] for e in flow_events(client, pid)].count("issue.close_failed") == 1
+
+    # Switched off before it settled: the manager's again.
+    state["forbidden"] = False
+    status(7, "done")
+    tick(client)
+    settings(close_when_done=False)
+    assert sent() == [reply(7)] and detail(7)["state"] == "open"
+    clock[0] += 60
+    sent()
+    assert "Issue 7" in told()[-1]

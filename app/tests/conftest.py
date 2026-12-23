@@ -91,7 +91,7 @@ def writing() -> bool:
 
 class FakeRunner:
     """Stands in for the runner service. Understands the same directives as the mock provider:
-    ``TOOL <name> <json>`` and ``SAY <text>``; ``CONTEXT <n>`` sets the reported context size,
+    ``TOOL <name> <json>`` and ``SAY <text>``; ``INTERIM <text>`` is written at once, ``CONTEXT <n>`` sets the reported context size,
     ``COMPACT <n>`` reports a compaction by the provider."""
 
     app = None  # set by fixture; used to execute tools through the real RunManager
@@ -218,6 +218,8 @@ class FakeRunner:
                 said.append(result.text)
             elif line.startswith("SAY "):
                 said.append(line[4:])
+            elif line.startswith("INTERIM "):
+                yield AssistantTextEvent(text=line[8:])
             elif line.startswith("CONTEXT "):
                 context = int(line.split()[1])
             elif line == "HOLD":

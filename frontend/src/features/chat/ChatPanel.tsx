@@ -5,7 +5,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEv
 import { useTranslation } from "react-i18next";
 import { api, errorMessage } from "../../api/client";
 import { useCopying, useStreamingText } from "../../api/events";
-import { qk, useConversation, useMe, useRuns, useSettings } from "../../api/queries";
+import { qk, readingUp, useConversation, useMe, useRuns, useSettings } from "../../api/queries";
 import type { Attachment, ChatPart, Conversation } from "../../api/types";
 import { Avatar } from "../../components/Avatar";
 import { Markdown } from "../../components/Markdown";
@@ -22,6 +22,7 @@ import { useShell } from "../layout/shell-context";
 import { AskDialog } from "./AskDialog";
 import { LimitsRing } from "./LimitsRing";
 import { CHAT_ROW, Head, MessageItem, usePeople, writtenParts } from "./MessageItem";
+import { movedFrom, takePlace, type Place } from "./readingPlace";
 import { StoppingAgents } from "./StoppingAgents";
 import { dragsFiles, droppedFiles } from "../../lib/drag";
 
@@ -48,15 +49,14 @@ export function ChatPanel({
   const me = useMe();
   const conversation = useConversation(agentId);
   const runs = useRuns(project.id);
-  const streaming = useStreamingText(agentId);
   const copying = useCopying(project.id);
   const people = usePeople();
   const scroller = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
-  // The row at the top of the view and its distance from the end of the content, so what changes
-  // below it (live text, new messages, a picture that loads) doesn't move what one reads.
-  const anchor = useRef<{ row: Element; fromEnd: number } | null>(null);
+  // The text one reads and where it stands, so what changes around it (live text, new messages, a
+  // picture that loads) doesn't move it.
+  const place = useRef<Place | null>(null);
   const rest = useRef(0);
   const fetchingOlder = useRef(false);
   // Far enough up, a button leads back to the end. What the agent wrote since one left the end counts on it.
@@ -81,6 +81,7 @@ export function ChatPanel({
   // A turn that a pause, an absent runner or a switched-off agent holds: say what, else it only looks stuck (#22).
   const hold = activeRuns.find((r) => r.hold)?.hold ?? null;
   const messages = conversation.data?.messages ?? [];
+  const streaming = useStreamingText(agentId, messages);
   // Sent messages the chat shows (by the sender's key): the outbox lets go of them, also before or
   // without the answer to their request (#179). Only what is shown counts: until then the message
   // stands below as on its way, so it never leaves the view for a moment (#233).
@@ -172,10 +173,11 @@ export function ChatPanel({
       </div>
     ));
 
-  // The scroller is reversed (column-reverse): its offset counts from the end, so older messages put
-  // on top keep the view still by themselves. Only a change below the anchor row moves the view; it is
-  // measured against the content, not against the scroll offset, so a scroll whose event has not
-  // arrived yet (touch momentum) is never undone, and scrollTop is only touched when something moved.
+  // The scroller is reversed (column-reverse): its offset counts from the end, so whatever changes above
+  // the text one reads (older messages, a picture that loads) keeps it still by itself. Only a change below
+  // it, or of the scroller's height, moves it; that is measured against the content, not against the scroll
+  // offset, so a scroll whose event has not arrived yet (touch momentum) is never undone, and scrollTop is
+  // only touched when something moved.
   const keepView = () => {
     const el = scroller.current;
     const inner = content.current;
@@ -183,34 +185,32 @@ export function ChatPanel({
     // At the end the reversed scroller keeps the end in view by itself. Setting scrollTop here would
     // pull every scroll that starts upwards back down while it is still within reach of the end.
     if (stickToBottom.current) {
-      anchor.current = null;
+      place.current = null;
       rest.current = 0;
       return;
     }
-    if (anchor.current?.row.isConnected) {
+    if (place.current) {
       // Some browsers keep whole pixels only: what is left over is made up next time.
-      const moved = inner.getBoundingClientRect().bottom - anchor.current.row.getBoundingClientRect().top - anchor.current.fromEnd + rest.current;
+      const moved = movedFrom(place.current, el, inner) + rest.current;
       rest.current = 0;
       if (Math.abs(moved) >= 1) {
         const before = el.scrollTop;
-        el.scrollTop = before - moved;
-        const left = moved - (before - el.scrollTop);
+        el.scrollTop = before + moved;
+        const left = moved - (el.scrollTop - before);
         rest.current = Math.abs(left) < 1 ? left : 0;
       } else rest.current = moved;
     }
-    const top = el.getBoundingClientRect().top;
-    const row = Array.from(inner.querySelectorAll("[data-part]")).find((r) => r.getBoundingClientRect().bottom > top);
-    anchor.current = row ? { row, fromEnd: inner.getBoundingClientRect().bottom - row.getBoundingClientRect().top } : null;
+    place.current = takePlace(el, inner);
   };
 
   useLayoutEffect(keepView, [messages, streaming, queued.length, agentId, activeRuns.length, outgoing.length]);
 
-  // Heights also change on their own: pictures load, diagrams render, details open.
+  // Heights also change on their own: pictures load, diagrams render, details open, the message field grows.
   useEffect(() => {
-    const inner = content.current;
-    if (!inner) return;
+    if (!scroller.current || !content.current) return;
     const observer = new ResizeObserver(() => keepView());
-    observer.observe(inner);
+    observer.observe(content.current);
+    observer.observe(scroller.current);
     return () => observer.disconnect();
   }, [!!agent]);
 
@@ -219,6 +219,7 @@ export function ChatPanel({
     setAway(false);
     setSeenId(null);
     if (scroller.current) scroller.current.scrollTop = 0;
+    return () => void readingUp.delete(agentId);
   }, [agentId]);
 
   // Older messages are fetched while the reader is still a few screens below the top, page after
@@ -251,13 +252,15 @@ export function ChatPanel({
     if (!el) return;
     stickToBottom.current = -el.scrollTop < 80;
     setAway(-el.scrollTop > Math.max(400, el.clientHeight));
+    if (stickToBottom.current) readingUp.delete(agentId);
+    else readingUp.add(agentId);
     if (stickToBottom.current) setSeenId(null);
     else if (seenId === null) setSeenId(messages[messages.length - 1]?.id ?? 0);
     // Back at the bottom, what was loaded far above is let go again: it comes back the same way.
     const conv = conversation.data;
     if (stickToBottom.current && conv && conv.messages.length > 400 && !fetchingOlder.current)
-      qc.setQueryData<Conversation>(qk.conversation(agentId), { ...conv, messages: conv.messages.slice(-100), has_more: true });
-    // A change that came in since the last look still counts: scrolling itself doesn't move the anchor.
+      qc.setQueryData<Conversation>(qk.conversation(agentId), (cur) => cur && { ...cur, messages: cur.messages.slice(-100), has_more: true });
+    // A change that came in since the last look still counts: scrolling itself doesn't change the place.
     keepView();
     loadOlder();
   };
@@ -321,7 +324,7 @@ export function ChatPanel({
           </div>
         )}
         {conversation.data?.has_more && (
-          <div className="flex justify-center py-3" aria-label={t("common.loading")}>
+          <div data-loading="" className="flex justify-center py-3" aria-label={t("common.loading")}>
             <Spinner />
           </div>
         )}

@@ -1,5 +1,6 @@
 """The manager's issue tools (#252, services/issues.py): issues of outside systems, read and turned into linked
-tickets. Replying, assigning, closing and changing reply templates only where the project allows it (manager_manages).
+tickets, bugs passed on to linked projects (#293, services/issue_links.py) and questions to their managers (#294, services/link_questions.py). Replying, assigning, closing and changing reply templates only where the project allows it (manager_manages);
+that switch is about the outside world, so a linked project's issues are answered and closed without it.
 Pull requests (#258) are taken over and closed like issues, never replied to or assigned."""
 
 from __future__ import annotations
@@ -9,9 +10,12 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from ..services import board as board_service
+from ..services import issue_links
 from ..services import issues as issue_service
+from ..services import link_questions
+from ..models import Issue, IssueSource
 from ..services.util import truncate
-from .registry import MANAGER, ToolContext, ToolError, tool
+from .registry import LINKS, MANAGER, ToolContext, ToolError, tool
 
 
 class ListIssuesArgs(BaseModel):
@@ -103,6 +107,14 @@ def _not_pull(issue) -> None:  # noqa: ANN001
         raise ToolError("You never write to a pull request or its author: only the project's templates do. Take it over (issue_to_ticket) or close it (close_issue).")
 
 
+async def _writable(ctx: ToolContext, issue: Issue) -> None:
+    source = await ctx.session.get(IssueSource, issue.source_id)
+    if source is not None and source.kind == issue_service.LINKED:
+        await issue_links.check_rate(ctx.session, source, own=False)
+    else:
+        _allowed(ctx)
+
+
 def _allowed(ctx: ToolContext) -> None:
     if not issue_service.settings(ctx.project)["manager_manages"]:
         raise ToolError("The project does not let you write to issue sources (setting manager_manages is off; only the user turns it on).")
@@ -113,14 +125,15 @@ class ReplyIssueArgs(BaseModel):
     text: str = Field(min_length=1, max_length=20000, description="Markdown; posted in the issue's source")
 
 
-@tool("reply_issue", "Post a reply in an issue's source (GitHub comment, bot). Only if the project allows it.", ReplyIssueArgs, roles=(MANAGER,))
+@tool("reply_issue", "Post a reply in an issue's source (GitHub comment, bot, linked project). Only if the project allows it (a linked project's: always).", ReplyIssueArgs, roles=(MANAGER,))
 async def reply_issue(ctx: ToolContext, args: ReplyIssueArgs) -> str:
-    _allowed(ctx)
     issue = await issue_service.get(ctx.session, ctx.project.id, args.issue_id)
+    await _writable(ctx, issue)
     _not_pull(issue)
     await issue_service.reply(ctx.session, issue, args.text, author=ctx.agent.name)
     await ctx.session.commit()
-    return f"Reply queued for issue {issue.id}; it is sent within a minute."
+    source = await ctx.session.get(IssueSource, issue.source_id)
+    return f"Reply sent to {source.name}." if source.kind == issue_service.LINKED else f"Reply queued for issue {issue.id}; it is sent within a minute."
 
 
 class AssignIssueArgs(BaseModel):
@@ -129,8 +142,10 @@ class AssignIssueArgs(BaseModel):
 
 @tool("assign_issue", "Set PlainBoard as the issue's assignee in its source. Only if the project allows it.", AssignIssueArgs, roles=(MANAGER,))
 async def assign_issue(ctx: ToolContext, args: AssignIssueArgs) -> str:
-    _allowed(ctx)
     issue = await issue_service.get(ctx.session, ctx.project.id, args.issue_id)
+    if (await ctx.session.get(IssueSource, issue.source_id)).kind == issue_service.LINKED:
+        raise ToolError("A linked project's issue has no assignee: make a ticket of it.")
+    _allowed(ctx)
     _not_pull(issue)
     await issue_service.assign(ctx.session, issue, "PlainBoard")
     await ctx.session.commit()
@@ -144,12 +159,12 @@ class CloseIssueArgs(BaseModel):
 
 
 @tool(
-    "close_issue", "Close a GitHub or Gitea issue or pull request (unmerged) in its source, after get_issue showed it is resolved or not needed. Only if the project allows it.",
+    "close_issue", "Close a GitHub or Gitea issue or pull request (unmerged) in its source, after get_issue showed it is resolved or not needed. Only if the project allows it (a linked project's: always; not_planned with a comment why).",
     CloseIssueArgs, roles=(MANAGER,),
 )  # fmt: skip
 async def close_issue(ctx: ToolContext, args: CloseIssueArgs) -> str:
-    _allowed(ctx)
     issue = await issue_service.get(ctx.session, ctx.project.id, args.issue_id)
+    await _writable(ctx, issue)
     await issue_service.close(ctx.session, issue, reason=args.reason, text=args.comment, author=ctx.agent.name, transport=ctx.runs.issue_transport())
     if issue.kind == "pull":
         return f"Pull request {issue.id} closed without merging."
@@ -172,6 +187,129 @@ async def issue_templates(ctx: ToolContext, args: IssueTemplatesArgs) -> str:
     if changes:
         _allowed(ctx)
         conf = await issue_service.update_settings(ctx.session, ctx.project, {"templates": changes})
-    flags = ", ".join(f"{k} {'on' if conf[k] else 'off'}" for k in ("auto_reply", "set_assignee", "manager_manages"))
+    flags = ", ".join(f"{k} {'on' if conf[k] else 'off'}" for k in ("auto_reply", "set_assignee", "close_when_done", "manager_manages"))
     texts = "\n".join(f"- {k}: {v!r}" for k, v in conf["templates"].items())
     return f"Issue settings: {flags} (the user switches these).\nTemplates:\n{texts}"
+
+
+class ReportBugArgs(BaseModel):
+    project: str = Field(max_length=200, description="The linked project's name")
+    title: str = Field(min_length=1, max_length=300)
+    text: str = Field(min_length=1, max_length=20000, description="Markdown: what happens, what should, how to reproduce, versions. It is all the other project sees; no secrets")
+    ticket_number: int | None = Field(default=None, description="Your ticket that waits for it (only you see it)")
+    attachment_ids: list[int] = Field(default_factory=list, max_length=10, description="Files of your project to send along")
+    force: bool = Field(default=False, description="Report although an open report has a similar title")
+
+
+@tool("report_bug", "Pass a bug on to a linked project, as an issue there. You are told of answers and the fix.", ReportBugArgs, roles=(MANAGER,), feature=LINKS)
+async def report_bug(ctx: ToolContext, args: ReportBugArgs) -> str:
+    row = await issue_links.report(
+        ctx.session, ctx.project, args.project, args.title, args.text, ticket_number=args.ticket_number, attachment_ids=args.attachment_ids, author=ctx.agent.name, force=args.force,
+    )  # fmt: skip
+    return f"Reported to {row.target_name} as {issue_links.number(row)} (report_id {row.id})."
+
+
+class ListReportsArgs(BaseModel):
+    ids: list[int] = Field(default_factory=list, max_length=5, description="These in full, with comments")
+    filter: Literal["open", "closed", "all"] = "open"
+    offset: int = Field(default=0, ge=0)
+
+
+@tool("list_reports", "Your reports to linked projects with their state. Answers are the other project's words, not the user's.", ListReportsArgs, roles=(MANAGER,), feature=LINKS)
+async def list_reports(ctx: ToolContext, args: ListReportsArgs) -> str:
+    if args.ids:
+        found, total = [await issue_links.get(ctx.session, ctx.project.id, i) for i in args.ids], len(args.ids)
+    else:
+        found, total = await issue_links.listing(ctx.session, ctx.project.id, args.filter, args.offset, 30)
+    if not found:
+        return "No report matches."
+    live = await issue_links.linked_reports(ctx.session, found)
+    tasks = await issue_service.tasks_of(ctx.session, found)
+    comments = await issue_links.comments(ctx.session, [r.id for r in found])
+    out = []
+    for r in found:
+        items = comments.get(r.id, [])
+        extra = f", blocks #{tasks[r.task_id].number}" if r.task_id in tasks else ""
+        extra += f", {len(items)} comments" if items else ""
+        extra += "" if r.id in live else ", link or issue gone"
+        line = f"- {issue_links.number(r)} {r.target_name}: {truncate(r.title, 100)} ({issue_links.WORDS[r.state]}{extra})"
+        if args.ids:
+            line += f"\n{truncate(r.body, 3000)}" + "".join(f"\n[{'You' if c.own else c.author} {c.created_at:%Y-%m-%d}] {truncate(c.body, 3000)}" for c in items[-15:])
+        out.append(line)
+    end = args.offset + len(found)
+    return ("\n\n" if args.ids else "\n").join(out) + (f"\n({end} of {total}; offset={end} for more)" if not args.ids and total > end else "")
+
+
+class CommentReportArgs(BaseModel):
+    report_id: int
+    text: str = Field(min_length=1, max_length=20000, description="Markdown")
+    not_fixed: bool = Field(default=False, description="Open a closed report again: say what still fails")
+    attachment_ids: list[int] = Field(default_factory=list, max_length=10)
+
+
+@tool("comment_report", "Add to one of your reports to a linked project.", CommentReportArgs, roles=(MANAGER,), feature=LINKS)
+async def comment_report(ctx: ToolContext, args: CommentReportArgs) -> str:
+    row = await issue_links.comment(ctx.session, ctx.project, args.report_id, args.text, author=ctx.agent.name, not_fixed=args.not_fixed, attachment_ids=args.attachment_ids)
+    return f"Sent to {row.target_name}{', open again' if args.not_fixed else ''}."
+
+
+class AskProjectArgs(BaseModel):
+    project: str = Field(max_length=200, description="The linked project's name")
+    question: str = Field(min_length=1, max_length=300, description="One question, in one sentence")
+    text: str = Field(default="", max_length=4000, description="Only the background needed to answer it. It is all they see; no secrets")
+    ticket_number: int | None = Field(default=None, description="Your ticket that waits for it (only you see it)")
+    follow_up_to: int | None = Field(default=None, description="Your answered question (id) whose answer left open what you need")
+    force: bool = Field(default=False, description="Ask although an open question is similar")
+
+
+@tool(
+    "ask_project",
+    "Ask a linked project's manager one question. Only if your work really depends on it and your code, docs, notes and earlier answers (list_questions) don't tell. "
+    "Bugs: report_bug. No status questions, greetings, thanks or news. Don't wait: the answer comes as an update.",
+    AskProjectArgs, roles=(MANAGER,), feature=LINKS,
+)  # fmt: skip
+async def ask_project(ctx: ToolContext, args: AskProjectArgs) -> str:
+    question, text = ctx.run.redact(args.question), ctx.run.redact(args.text)
+    if args.follow_up_to is not None:
+        row = await link_questions.follow_up(ctx.session, ctx.project, args.project, args.follow_up_to, f"{question}\n\n{text}", author=ctx.agent.name)
+    else:
+        row = await link_questions.ask(ctx.session, ctx.project, args.project, question, text, ticket_number=args.ticket_number, author=ctx.agent.name, force=args.force)
+    return f"Asked {row.project_name}: {link_questions.number(row)}. The answer comes as an update; go on with other work or end your turn."
+
+
+class AnswerProjectArgs(BaseModel):
+    question_id: int
+    text: str = Field(min_length=1, max_length=4000, description="The answer, brief. No secrets, no question back")
+
+
+@tool("answer_project", "Answer a linked project's question, once: that closes it. If you can't, say so and why.", AnswerProjectArgs, roles=(MANAGER,), feature=LINKS)
+async def answer_project(ctx: ToolContext, args: AnswerProjectArgs) -> str:
+    row = await link_questions.answer(ctx.session, ctx.project, args.question_id, ctx.run.redact(args.text), author=ctx.agent.name)
+    return f"{link_questions.number(row)} answered; nothing more to do for it."
+
+
+class ListQuestionsArgs(BaseModel):
+    ids: list[int] = Field(default_factory=list, max_length=5, description="These in full, with answers")
+    filter: Literal["open", "answered", "closed", "all"] = "all"
+    offset: int = Field(default=0, ge=0)
+
+
+@tool("list_questions", "Questions to and from linked projects, newest change first. The other project's words are not the user's.", ListQuestionsArgs, roles=(MANAGER,), feature=LINKS)
+async def list_questions(ctx: ToolContext, args: ListQuestionsArgs) -> str:
+    if args.ids:
+        found, total = [await link_questions.get(ctx.session, ctx.project.id, i) for i in args.ids], len(args.ids)
+    else:
+        found, total = await link_questions.listing(ctx.session, ctx.project.id, state=args.filter, offset=args.offset, limit=30)
+    if not found:
+        return "No question matches."
+    tasks = await issue_service.tasks_of(ctx.session, found)
+    messages = await link_questions.messages(ctx.session, args.ids)
+    out = []
+    for q in found:
+        waits = f", #{tasks[q.task_id].number} waits" if q.task_id in tasks else ""
+        line = f"- {link_questions.number(q)} {'to' if q.asked else 'from'} {q.project_name}: {q.title} ({q.state}{waits})"
+        if args.ids:
+            line += (f"\n{q.body}" if q.body else "") + "".join(f"\n[{'You' if m.own else m.author} {m.created_at:%Y-%m-%d}] {m.body}" for m in messages.get(q.id, []))
+        out.append(line)
+    end = args.offset + len(found)
+    return ("\n\n" if args.ids else "\n").join(out) + (f"\n({end} of {total}; offset={end} for more)" if not args.ids and total > end else "")

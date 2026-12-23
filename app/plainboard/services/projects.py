@@ -14,6 +14,7 @@ from . import agents as agent_service
 from . import board as board_service
 from . import customer_texts
 from . import ideas as idea_service
+from . import issue_links
 from . import repositories as repo_service
 from . import schedules as schedule_service
 from . import permissions
@@ -196,16 +197,22 @@ async def update(session: AsyncSession, project: Project, data: ProjectUpdate) -
             changed = await customer_texts.switch_default(session, project, fields["customer_languages"][0])
     else:
         fields.pop("customer_languages", None)
+    renamed = fields.get("name") is not None and fields["name"] != project.name
     lowered = fields.get("agent_limit") is not None and fields["agent_limit"] != project.agent_limit
     grown = len(project.description) <= DESCRIPTION_LARGE_CHARS < len(fields.get("description") or "")
     for key, value in fields.items():
         setattr(project, key, value)
+    if renamed:
+        await issue_links.renamed(session, project)
     if lowered:
         await _tell_over_limit(session, project)
     if grown:
         await _tell_description_large(session, project)
     await session.commit()
     bus.publish(project.id, "project.updated", to_out(project))
+    if renamed:
+        for link in await issue_links.links(session, project.id):
+            issue_links.publish(link.project.id)
     for task in changed:
         if isinstance(task, Task):
             await board_service.publish_task(session, task)
@@ -312,8 +319,11 @@ async def _delete(session: AsyncSession, project: Project, runner, files: bool) 
             raise ServiceError(f"The project's folders could not be deleted, so the project is still there: {result.detail}. Try again, or delete it without them.")
     attachments = (await session.scalars(select(Attachment).where(Attachment.project_id == project.id))).all()
     files = [storage_path(a) for a in attachments]
+    peers = await issue_links.project_goes(session, project.id)
     await session.delete(project)
     await session.commit()
+    for peer in peers:
+        issue_links.publish(peer)
     for path in files:
         path.unlink(missing_ok=True)
         thumbnails.discard(path.name)

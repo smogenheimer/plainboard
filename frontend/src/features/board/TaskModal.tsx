@@ -283,7 +283,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
                 >
                   <CircleDot className="mt-0.5 size-4 shrink-0 text-fg-3" />
                   <span className="min-w-0 break-words">
-                    {data.issue.number && <span className="text-fg-3">#{data.issue.number} </span>}
+                    {data.issue.number && <span className="text-fg-3">{data.issue.source_kind !== "project" && "#"}{data.issue.number} </span>}
                     {data.issue.title}
                     <span className="block text-fg-3">{data.issue.source_name}</span>
                   </span>

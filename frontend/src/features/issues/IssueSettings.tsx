@@ -322,7 +322,7 @@ function SourceToken({ source, path, onSaved }: { source: IssueSource; path: str
   );
 }
 
-/** Optional, off by default: answers sent to the issue by template, PlainBoard as its assignee, the manager handling issues. */
+/** Optional, off by default: answers sent to the issue by template, PlainBoard as its assignee, closing it with its ticket, the manager handling issues. */
 export function IssueAutomation({ projectId }: { projectId: number }) {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -359,7 +359,7 @@ export function IssueAutomation({ projectId }: { projectId: number }) {
     setPullSends({ ...pullSends, [e]: on });
     if (on && !form.pull_templates[e]?.trim()) set({ pull_templates: { ...form.pull_templates, [e]: t(`issueAutomation.pullDefault.${e}`) } });
   };
-  const toggle = (field: "auto_reply" | "set_assignee" | "manager_manages") => (
+  const toggle = (field: "auto_reply" | "set_assignee" | "close_when_done" | "manager_manages") => (
     <div className="space-y-1">
       <Toggle checked={form[field]} onChange={(v) => set({ [field]: v })} label={t(`issueAutomation.${field}`)} />
       <p className="text-fg-3">{t(`issueAutomation.${field}Hint`)}</p>
@@ -396,6 +396,7 @@ export function IssueAutomation({ projectId }: { projectId: number }) {
         ))}
       </div>
       {toggle("set_assignee")}
+      {toggle("close_when_done")}
       {toggle("manager_manages")}
       <div className="space-y-3" data-part="pull-templates">
         <h3 className="caps border-b-2 border-fg pb-1">{t("issueAutomation.pullTemplates")}</h3>

@@ -37,6 +37,7 @@ SUPPORT = "support"  # a support agent's turn (orchestration/support.py): only w
 ALL = (MANAGER, WORKER)
 SEARCH = "search"  # a feature: tools of it go only to agents whose project has it (``RunManager`` names them)
 DOCS = "docs"  # the project has a doc site (services/docs.py)
+LINKS = "links"  # the project is linked with another one (services/issue_links.py)
 
 
 @dataclass
@@ -147,7 +148,8 @@ _DEFER = frozenset("""
     list_mcp_servers create_mcp_server update_mcp_server delete_mcp_server member_notes edit_member_note
     get_project update_project set_parallel_agents share_preview add_repository update_repository remove_repository
     set_agent_repositories promotion_preview promote_branch list_signals get_signal update_signals close_signals
-    signal_to_ticket signal_keys signal_rules list_issues get_issue issue_to_ticket dismiss_issues reply_issue assign_issue close_issue issue_templates list_skills update_skill remove_skill list_cleanup delete_cleanup
+    signal_to_ticket signal_keys signal_rules list_issues get_issue issue_to_ticket dismiss_issues reply_issue assign_issue close_issue issue_templates report_bug list_reports comment_report
+    ask_project answer_project list_questions list_skills update_skill remove_skill list_cleanup delete_cleanup
     list_models subscription_limits get_agent create_agent update_agent delete_agent stop_agent pause_team resume_team
     sort_tickets color_label list_runs read_chat support_agents
 """.split())

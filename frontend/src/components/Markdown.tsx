@@ -288,10 +288,11 @@ const MD_COMPONENTS: Components = {
 const keepActions = (url: string) => (/^action:\d+$/.test(url) ? url : defaultUrlTransform(url));
 
 /** Memoized: a streaming delta or a new message re-renders the list, but not the Markdown of the unchanged messages. */
-export const Markdown = memo(function Markdown({ children, className }: { children: string; className?: string }) {
+/** `foreign`: another project's words, whose ticket numbers and previews are not this one's. */
+export const Markdown = memo(function Markdown({ children, className, foreign }: { children: string; className?: string; foreign?: boolean }) {
   const people = usePeopleMap();
   const mentions = useMemo(() => linkMentions(people), [people]);
-  const plugins = useMemo(() => [remarkGfm, linkTickets, markOpenMermaid, mentions], [mentions]);
+  const plugins = useMemo(() => [remarkGfm, ...(foreign ? [] : [linkTickets]), markOpenMermaid, mentions], [mentions, foreign]);
   return (
     <div className={clsx("prose-chat break-words", className)}>
       <ReactMarkdown remarkPlugins={plugins} components={MD_COMPONENTS} urlTransform={keepActions}>
