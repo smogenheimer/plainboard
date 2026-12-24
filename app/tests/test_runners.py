@@ -672,7 +672,7 @@ def test_a_revoked_token_closes_the_line_with_a_refusal_and_an_old_protocol_is_t
 
 
 def test_a_line_from_which_nothing_comes_is_taken_as_gone(client, monkeypatch):
-    from plainboard.api import runners as runners_api
+    from plainboard.api import tunnels as runners_api
 
     monkeypatch.setattr(runners_api, "DEAD_SECONDS", 0.3)
     created = _add_runner(client)
@@ -772,3 +772,49 @@ def test_while_its_runner_is_away_a_project_gets_a_clear_answer_at_once(client, 
     resp = client.get("/preview/5173/")
     assert resp.status_code == 404 and "runner" in resp.text
     assert time.monotonic() - began < 5  # no waiting for a connect timeout
+
+
+async def test_a_pack_goes_through_the_tunnel_in_windows():
+    """A build's code (paths under /builds/): neither side is sent more than a window it has not taken yet."""
+    from plainboard_protocol.tunnel import CHUNK, WINDOW
+
+    sent: list = []
+
+    async def send(frame) -> None:
+        sent.append(frame)
+
+    tunnel = Tunnel(send)
+    tunnel.flow = True
+    client = httpx.AsyncClient(transport=TunnelTransport(lambda: tunnel), timeout=5)
+    size = lambda: sum(len(unpack(f)[2]) for f in sent if isinstance(f, bytes))  # noqa: E731
+
+    async def until(ready) -> None:
+        async with asyncio.timeout(5):
+            while not ready():
+                await asyncio.sleep(0)
+
+    async def code():
+        for _ in range(3 * WINDOW // CHUNK):
+            yield b"x" * CHUNK
+
+    putting = asyncio.create_task(client.put("http://builder/builds/1/source", content=code()))
+    await until(lambda: size() >= WINDOW)
+    await asyncio.sleep(0.05)
+    assert size() == WINDOW and json.loads(sent[0])["window"] == WINDOW
+    tunnel.feed(json.dumps({"t": "ack", "id": 1, "bytes": WINDOW}))
+    await until(lambda: size() >= 2 * WINDOW)
+    tunnel.feed(json.dumps({"t": "res", "id": 1, "status": 507, "headers": []}))  # it wants no more
+    tunnel.feed(json.dumps({"t": "end", "id": 1}))
+    assert (await putting).status_code == 507 and size() == 2 * WINDOW
+
+    getting = asyncio.create_task(client.send(client.build_request("POST", "http://runner/builds/pack"), stream=True))
+    await until(lambda: any(isinstance(f, str) and json.loads(f).get("id") == 2 and json.loads(f)["t"] == "end" for f in sent))
+    tunnel.feed(json.dumps({"t": "res", "id": 2, "status": 200, "headers": []}))
+    for _ in range(WINDOW // CHUNK):
+        tunnel.feed(pack(2, DATA, b"y" * CHUNK))
+    tunnel.feed(json.dumps({"t": "end", "id": 2}))
+    acked = lambda: sum(json.loads(f)["bytes"] for f in sent if isinstance(f, str) and json.loads(f)["t"] == "ack")  # noqa: E731
+    response = await getting
+    assert acked() == 0
+    assert len(await response.aread()) == WINDOW and acked() == WINDOW
+    assert not tunnel._credit and not tunnel._streams

@@ -490,6 +490,8 @@
     "repoNameChangeHint": "The folder agents find it in. A new name renames it in place in every workspace on the runner (nothing is cloned again); only while nothing of the project runs.",
     "repoDescription": "What is in it",
     "repoDescriptionHint": "One line. Helps the manager give the right work to the right agent.",
+    "repoCheckInterval": "Minimum interval between check runs (minutes)",
+    "repoCheckIntervalHint": "At least this long between the starts of two runs of the check command on the base branch. What is merged meanwhile is checked together by the next run. While the base branch fails, for its repair and for a promotion, checks start at once. 0 or empty: no interval. Checks that GitHub starts by itself with each push do not wait.",
     "repoLanding": "Finished work",
     "repoTidy": "Remove branches that are fully on the base branch",
     "repoTidyHint": "Every hour and after each landing, PlainBoard deletes the branches whose content is all on the base branch already, also when they were squashed, rebased or landed inside another branch. Anything not proven to be there stays, and so do the base and default branch, protected branches, branches of open pull requests, what PlainBoard has in flight, and anything with a commit younger than an hour. The manager is told each deleted branch with its commit, so it can be restored; old branches with unmerged work are only named to it.",
@@ -2233,6 +2235,158 @@
     "unpushedUnchecked": "\"{{runner}}\" could not be checked for work that is not pushed yet: {{detail}}",
     "sessionsReset": "Each agent starts a new session there; tools they installed must be installed again."
   },
+  "buildServers": {
+    "title": "Build servers",
+    "description": "Let heavy builds and check runs run on other servers.",
+    "descriptionOwn": "Let heavy builds and check runs run on servers of your own, and choose who may use them.",
+    "intro": "A build server only builds: agents, repositories and sign-ins stay here. It may go away at any time; its builds then run again somewhere else.",
+    "addTitle": "Add a build server",
+    "setUpTitle": "Set it up",
+    "fullControl": "PlainBoard practically has full control of this server. Use one that has nothing else important on it.",
+    "add": "Add build server",
+    "added": "\"{{name}}\" is added. The server needs Docker and internet access, but no open port or domain.",
+    "stepWait": "Wait until it is ready",
+    "testing": "Connected. Being tested…",
+    "nowReady": "\"{{name}}\" is ready.",
+    "stepSwitch": "Switch it on in the project",
+    "stepSwitchHint": "Open the project's settings, section Builds, and switch on \"Use build servers\".",
+    "stepSwitchOthers": "In another person's project, its owner switches this server on there as well.",
+    "closeGuide": "Close this guide",
+    "editTitle": "Edit build server",
+    "diskMax": "Disk space at most (GB)",
+    "diskMaxHint": "For everything PlainBoard stores there. Empty: no limit of its own.",
+    "advanced": "Advanced",
+    "cpuLimit": "CPU cores at most",
+    "memoryLimit": "RAM at most (GB)",
+    "wholeMachine": "Empty: the whole machine.",
+    "diskKeep": "Always keep free (GB)",
+    "diskKeepHint": "Before the disk gets this full, PlainBoard clears what is unused or stops the build that grows.",
+    "share": {
+      "private": "Only me",
+      "people": "Selected people",
+      "projects": "Selected projects",
+      "all": "Everyone here"
+    },
+    "shareOwner": "Only {{name}}",
+    "shareHint": {
+      "all": "Every project that switches build servers on.",
+      "people": "The projects these people own.",
+      "projects": "Only these projects."
+    },
+    "ownShareHint": {
+      "private": "Only the projects you own.",
+      "privateOther": "Only the projects {{name}} owns.",
+      "people": "Also the projects these people own, once they choose this server there.",
+      "projects": "Also these projects. In another person's project, its owner chooses this server first.",
+      "all": "Every project here whose owner chooses this server."
+    },
+    "installation": "Belongs to this installation",
+    "forAll": "For every project",
+    "forAllChosen": "For every project whose owner chooses it",
+    "forMine": "Only for your projects",
+    "forOwner": "Only for the projects of {{name}}",
+    "for": {
+      "people": "For the projects of: {{names}}",
+      "projects": "For: {{names}}"
+    },
+    "alsoFor": {
+      "people": "Also for the projects of: {{names}}",
+      "projects": "Also for: {{names}}"
+    },
+    "state": {
+      "connected": "Ready",
+      "awaySince": "Away, last seen {{when}}",
+      "never": "Not connected yet",
+      "drained": "Takes nothing new",
+      "drainingBusy_one": "Takes nothing new, {{count}} build still finishes",
+      "drainingBusy_other": "Takes nothing new, {{count}} builds still finish",
+      "testing": "Being tested…",
+      "paused": "Paused"
+    },
+    "short": {
+      "connected": "Ready",
+      "away": "Away",
+      "draining": "Takes nothing new",
+      "testing": "Being tested",
+      "paused": "Paused"
+    },
+    "cpus_one": "{{count}} core",
+    "cpus_other": "{{count}} cores",
+    "cpusOf_one": "{{used}} of {{count}} core",
+    "cpusOf_other": "{{used}} of {{count}} cores",
+    "memory": "{{total}} GB RAM",
+    "memoryOf": "{{used}} of {{total}} GB RAM",
+    "diskOf": "disk {{used}} of at most {{max}} GB",
+    "diskFree": "disk {{used}} GB used, {{free}} GB free",
+    "running": "{{count}} running",
+    "waiting": "{{count}} waiting",
+    "more": "More",
+    "drain": "Take nothing new",
+    "enable": "Take builds again",
+    "retry": "Try again now",
+    "keyConfirm": "Create a new access key for \"{{name}}\"? The old one stops working at once: start it again with the new file.",
+    "removeConfirm": "Remove \"{{name}}\"? Its builds run again somewhere else. Stop the container on the server yourself.",
+    "noServerTitle": "When no server is there",
+    "slots": "Builds at once on a project's runner",
+    "slotsHint": "Only used while no build server can take them. Keep it low, the agents work there too."
+  },
+  "projectBuilds": {
+    "title": "Builds",
+    "description": "Run this project's check runs and its agents' builds on a build server, so that they don't slow down the agents.",
+    "enable": "Use build servers",
+    "enableHint": "Off: everything runs on the project's runner, as before.",
+    "servers": "Servers this project may use",
+    "none": "None yet. Add one of your own, or ask an admin to allow this project to use one.",
+    "foreign": "Shared by other people",
+    "foreignHint": "Switch one on, and this project's code and the secrets released for builds go to that person's machine.",
+    "foreignOwnerOnly": "Only the project's owner can switch one on.",
+    "noneAdmin": "None yet. Add one, or allow this project to use it.",
+    "manage": "Open build servers",
+    "addServer": "Add a build server",
+    "fallback": "When no server is there",
+    "fallbacks": {
+      "runner": "Build on the runner",
+      "wait": "Wait"
+    },
+    "fallbackHint": {
+      "runner": "The project's own runner takes over, a few builds at a time.",
+      "wait": "Builds wait until a server is back. Nothing lands in the meantime."
+    },
+    "image": "Own Docker image",
+    "imageHint": "What the builds run in. Empty: the same tools as the agents have. The project's setup script runs in both.",
+    "arm": "Also build on ARM servers",
+    "armHint": "Only if the project builds there as well: its programs then differ from those for normal servers.",
+    "secrets": "Secrets for builds",
+    "secretsWarning": "Chosen ones are sent to the build server, and every build can read them. Choose only what the build really needs.",
+    "secretsNone": "This project has no secrets."
+  },
+  "builds": {
+    "title": "Builds",
+    "status": {
+      "queued": "Waiting",
+      "preparing": "Getting ready",
+      "running": "Running"
+    },
+    "passed": "Passed",
+    "failed": "Failed (exit code {{code}})",
+    "end": {
+      "stopped": "Stopped",
+      "lost": "No result: the server went away",
+      "disk": "No result: the server's disk was full",
+      "memory": "No result: not enough memory",
+      "environment": "No result: the server could not prepare it"
+    },
+    "onRunner": "project's runner",
+    "kind": {
+      "check": "check run",
+      "repair": "repair of the base branch",
+      "promotion": "release",
+      "quick_check": "quick check",
+      "agent": "agent's build"
+    },
+    "again": "Started again.",
+    "cancelConfirm": "Cancel this build?"
+  },
   "pause": {
     "title": "Pause everything",
     "description": "Brings every project to rest, for an update or a restart of the server. Agents finish their current step and save their work, and PlainBoard stops their background jobs and preview servers. Nothing is lost: everything goes on where it stopped when you resume, and agents start again what they still need.",
@@ -2501,6 +2655,9 @@
     "branches_one": "{{count}} branch",
     "branches_other": "{{count}} branches",
     "blocked": "Checks passed, but it could not be merged",
+    "waits": "Landed. The check run waits on purpose: at most one every {{count}} min.",
+    "startsAt": "Starts {{time}}",
+    "startsNext": "Starts next",
     "repairedGroup": "Repaired branches, checked again together",
     "approvalWaits": "Checks passed, waits for approval from {{who}}",
     "approvalOpen": "Pull request",
@@ -2566,6 +2723,7 @@
     "side": {
       "title": "Landing",
       "quiet": "Nothing on its way",
+      "startsAt": "at {{time}}",
       "waiting": "{{count}} handed over",
       "repairing": "{{count}} being repaired"
     },

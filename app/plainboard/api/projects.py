@@ -181,8 +181,10 @@ async def delete_project(project_id: int, session: Session, runs: Runs, files: b
         raise ServiceError("Stop all running agents of this project first")
     for job in await job_service.running_for_project(session, project_id):
         await runs.stop_job(session, job, settle=False)  # nothing of it keeps running on the runner
+    await runs.builds.project_goes(session, project_id)
     await project_service.delete(session, project, runs.runners.of(project_id), files=files)
     runs.runners.assign(project_id, None)
+    runs.builds.changed()
 
 
 @router.post("/projects/{project_id}/check-github", response_model=CheckOut)

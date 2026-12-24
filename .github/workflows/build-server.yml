@@ -1,0 +1,63 @@
+name: Build server
+
+# The builder with real Docker (runner/tests_e2e): only when something it consists of changes, or by hand.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - runner/plainboard_runner/builder/**
+      - runner/plainboard_runner/build_source.py
+      - runner/plainboard_runner/build_command.py
+      - runner/plainboard_runner/connect.py
+      - runner/plainboard_runner/selfupdate.py
+      - runner/tests_e2e/**
+      - runner/Dockerfile
+      - runner/launcher.py
+      - app/plainboard/orchestration/tunnel.py
+      - protocol/plainboard_protocol/builds.py
+      - protocol/plainboard_protocol/tunnel.py
+      - deploy/build-server-compose.yml
+      - .github/workflows/build-server.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-server-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # In two halves on machines of their own (runner/tests_e2e/conftest.py): a machine has one builder, and the
+  # tests about its disk and its restart allow no other test next to them.
+  end-to-end:
+    name: Builds in real containers (${{ matrix.shard }}/2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      # The slow layers from what the last publish built, the browser too: without it, everything after it
+      # would be built anew.
+      # By Docker itself, not by a builder in a container (setup-buildx-action), and uncompressed: packing the
+      # image, handing it over and unpacking it again took 35 s.
+      - name: Build the runner's image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: runner/Dockerfile
+          provenance: false
+          outputs: type=image,name=thoenehannes/plainboard-runner:e2e,compression=uncompressed,unpack=true
+          cache-from: type=gha,scope=plainboard-runner-amd64
+      - run: pip install ./protocol httpx websockets pytest pytest-asyncio pytest-timeout
+      - name: Run the builds
+        env:
+          RUNNER_TAG: e2e
+          PLAINBOARD_TEST_SHARD: ${{ matrix.shard }}/2
+          PYTHONPATH: runner
+        run: python -m pytest -c /dev/null --rootdir . -p no:cacheprovider -v -s --durations=0 --timeout 240 -o asyncio_mode=auto -o asyncio_default_fixture_loop_scope=module runner/tests_e2e

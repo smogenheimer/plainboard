@@ -12,6 +12,7 @@ from ..models import Assignment, Job, JobStatus, Landing, LandingStatus, Reposit
 from ..orchestration import prompts
 from ..orchestration.runner_client import RunnerError
 from ..services import board as board_service
+from ..services import builds as build_service
 from ..services import flow_check as flow_check_service
 from ..services import flow_log
 from ..services import landings as landing_service
@@ -67,6 +68,17 @@ class QuickCheckGoesOn(Exception):
     """Someone needs the agent while it waits for its quick check: the wait ends, the check does not (#215)."""
 
 
+async def _without_result(ctx: ToolContext, repo: Repository, script: str) -> str:
+    """The last quick check of this commit ran on a build server and can't have a result there: it is over its limit, or
+    needs more memory than there is. As a quick check that takes too long it is skipped, not run again."""
+    key = await ctx.session.scalar(select(Job.runner_id).where(Job.agent_id == ctx.agent.id, Job.command == script).order_by(Job.id.desc()).limit(1))
+    build = await build_service.by_key(ctx.session, key) if ctx.project.build_settings is not None else None
+    if not build_service.no_result(build) or build.stop == build_service.CANCELLED or build.end not in ("stopped", "memory"):
+        return ""
+    why = f"did not end within {QUICK_CHECK_SECONDS // 60} min" if build.end == "stopped" else "needs too much memory"
+    return f" The quick check of {repo.name} {why} and was skipped: say so in your report, it is not quick."
+
+
 async def _quick_check(ctx: ToolContext, repo: Repository, branch: str, head: str) -> str:
     """Run the repository's quick check on the commit that is handed over. A failure comes back in
     this call, while the agent still knows the change; it never reaches a train, where it would cost
@@ -79,11 +91,25 @@ async def _quick_check(ctx: ToolContext, repo: Repository, branch: str, head: st
     if not re.fullmatch(r"[0-9a-f]{7,64}", head):
         return ""
     script = quick_check_script(repo.name, branch, head, repo.quick_check_command)
+
+    async def goes_on(why: str) -> QuickCheckGoesOn:
+        await flow_log.record(
+            ctx.session, ctx.project.id, "landing.quick_check_goes_on", agent_id=ctx.agent.id, run_id=ctx.run.run_id, assignment_id=ctx.run.assignment_id,
+            repository=repo.name, branch=branch, head=head, job_id=job.id, by=why,
+        )  # fmt: skip
+        return QuickCheckGoesOn(
+            f"Not handed over yet, and nothing failed: {why}, so PlainBoard stopped waiting. The quick check of {repo.name} goes on as job #{job.id} "
+            "and its result reaches you as an update. Deal with what came in, then hand the branch over again with merge_when_green: "
+            "it takes this check's result (or waits for the rest of it) and does not run it again." + await _news(ctx)
+        )
+
     job = await ctx.session.scalar(
         select(Job).where(Job.agent_id == ctx.agent.id, Job.command == script, Job.status.in_((JobStatus.RUNNING, JobStatus.SUCCEEDED))).order_by(Job.id.desc()).limit(1)
     )
+    if job is None and (skipped := await _without_result(ctx, repo, script)):
+        return skipped  # ended after the agent's wait for it did
     if job is None:
-        job = await ctx.runs.start_job(ctx.session, ctx.project, ctx.agent, script, ctx.run.assignment_id)
+        job = await ctx.runs.start_quick_check(ctx.session, ctx.project, ctx.agent, repo, head, script, QUICK_CHECK_SECONDS, ctx.run.assignment_id, ctx.run.task_id)
     await ctx.session.commit()  # don't hold a DB transaction while waiting
     result = None
     if job.status == JobStatus.RUNNING:
@@ -91,16 +117,15 @@ async def _quick_check(ctx: ToolContext, repo: Repository, branch: str, head: st
         try:
             result = await ctx.runs.wait_job(job.id, max(left, 0), ctx.run.run_id)
         except WaitEnded as exc:
-            await flow_log.record(
-                ctx.session, ctx.project.id, "landing.quick_check_goes_on", agent_id=ctx.agent.id, run_id=ctx.run.run_id, assignment_id=ctx.run.assignment_id,
-                repository=repo.name, branch=branch, head=head, job_id=job.id, by=str(exc),
-            )  # fmt: skip
-            raise QuickCheckGoesOn(
-                f"Not handed over yet, and nothing failed: {exc}, so PlainBoard stopped waiting. The quick check of {repo.name} goes on as job #{job.id} "
-                "and its result reaches you as an update. Deal with what came in, then hand the branch over again with merge_when_green: "
-                "it takes this check's result (or waits for the rest of it) and does not run it again." + await _news(ctx)
-            ) from exc
+            raise await goes_on(str(exc)) from exc
     await ctx.session.refresh(job)
+    if job.runner_id in ctx.runs.builds.keys:  # it may have waited for its turn, and its limit counts from its start: not stopped here
+        if job.status == JobStatus.RUNNING:
+            raise await goes_on("it takes a while until it is its turn")
+        if skipped := await _without_result(ctx, repo, script):
+            return skipped
+        if job.exit_code is None:
+            raise ToolError(f"Not handed over, and nothing failed: the quick check of {repo.name} ended without a result. Hand the branch over again.\n" + (result or ""))
     if job.status == JobStatus.RUNNING or job.exit_code != 0:
         why = "too_slow" if job.status == JobStatus.RUNNING else "not_as_pushed" if job.exit_code == NOT_AS_PUSHED else "failed"
         await flow_log.record(

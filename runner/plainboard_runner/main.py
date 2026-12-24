@@ -16,8 +16,11 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import Response, StreamingResponse
 from plainboard_protocol import ACCOUNT_KEY_PATTERN, DEFAULT_ACCOUNT, BranchRef, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CommitRef, CompletionResult, CompletionSpec, Credentials, DeleteSpec, ErrorEvent, FolderMoves, NoticesReadEvent, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, JobPort, JobTiming, JobSpec, JobState, LeftoverResult, LeftoverSpec, LimitsEvent, MachineUsage, ProjectFiles, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, files_digest, PullRequestCheck, PullRequestComment, PullRequestRef, PullRequestState, RepoSpec, RerunRef, RunSpec, SkillFetch, TidyResult, TidySpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamRef, UpstreamState
+from plainboard_protocol.builds import BuildDescription, BuildPackSpec, BuildPlace, MirrorJobEnd, MirrorJobLength, MirrorJobSpec
 from pydantic import BaseModel, Field
 
+from . import build_command
+from . import build_source
 from . import cleanup
 from . import claude_cli, codex_cli, gemini_cli, opencode_cli
 from . import config
@@ -30,12 +33,12 @@ from . import leftovers
 from . import notices
 from . import ports
 from . import promote
-from . import selfupdate
 from . import signins
 from . import skills
 from . import snapshots
 from . import trains
 from . import translate
+from . import updates
 from . import usage
 from .providers import get_provider, list_providers
 from .runlog import Gone, RunLog
@@ -52,6 +55,10 @@ _background: set[asyncio.Task[None]] = set()
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     signins.remove(signins.ROOT)  # private sign-in folders a former process left (killed mid-run): nothing uses them now
+    try:
+        build_command.install()
+    except OSError:
+        log.warning("Could not put %s on the agents' PATH", build_command.NAME, exc_info=True)
     _background.add(asyncio.create_task(usage.keep_measured()))
     _background.add(asyncio.create_task(usage.keep_sampling()))
     _background.add(asyncio.create_task(codex_cli.keep_current()))  # a newer Codex CLI, for new models
@@ -69,6 +76,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="PlainBoard Runner", lifespan=lifespan)
+app.include_router(updates.router)
 app.include_router(translate.router)  # for the harness of a turn on a model server that speaks Chat Completions
 _active: dict[str, asyncio.Task[None]] = {}
 
@@ -248,6 +256,10 @@ async def sign_ins_ack(body: list[SignInAck]) -> None:
     SIGN_INS.ack(body)
 
 
+def _builds_env(env: dict[str, str]) -> dict[str, str]:
+    return build_command.environment(env, connect.APP_URL if connect.enabled() else "")
+
+
 async def _execute(spec: RunSpec, queue: asyncio.Queue[str | None]) -> None:
     bridge: ToolBridge | None = None
     spec = spec.model_copy(update={"env": {**spec.env, "PLAINBOARD_RUN": spec.run_id}})  # what it leaves running is found by it (leftovers.py)
@@ -255,6 +267,7 @@ async def _execute(spec: RunSpec, queue: asyncio.Queue[str | None]) -> None:
         provider = get_provider(spec.provider)
         workspace, problems = await prepare_workspace(spec.workspace, spec.credentials)
         bridge = ToolBridge(spec.bridge, workspace)
+        spec = spec.model_copy(update={"env": _builds_env(spec.env)})
         await _snapshot(spec, workspace)
         if (folder := provider.skills_folder(spec, workspace)) is not None:
             problems += await skills.sync(folder, spec.skills, bridge.skill_archive)
@@ -415,33 +428,6 @@ async def put_upload(name: str, request: Request) -> dict[str, bool]:
     return {"ok": True}
 
 
-@app.post("/update")
-async def stage_update(request: Request) -> dict[str, bool]:
-    """An external runner's self-update (selfupdate.py): the app's code, checked and unpacked; started with /update/restart.
-    409: this runner can't take it (a new image is needed); 400: it did not arrive whole."""
-    data = await request.body()
-    try:
-        await asyncio.to_thread(selfupdate.stage, data, request.headers.get("x-plainboard-sha256", ""), request.headers.get("x-plainboard-commit", ""))
-    except selfupdate.Refused as exc:
-        raise HTTPException(409, str(exc)) from exc
-    except selfupdate.Broken as exc:
-        raise HTTPException(400, str(exc)) from exc
-    return {"staged": True}
-
-
-class UpdateRestart(BaseModel):
-    commit: str
-
-
-@app.post("/update/restart")
-async def restart_for_update(body: UpdateRestart) -> dict[str, bool]:
-    try:
-        selfupdate.restart(body.commit)
-    except selfupdate.Broken as exc:
-        raise HTTPException(409, str(exc)) from exc
-    return {"restarting": True}
-
-
 @app.get("/runs")
 async def active_runs() -> list[str]:
     """The turns running here: one the app still waits for but that is not listed was lost."""
@@ -460,7 +446,7 @@ async def cancel_run(run_id: str) -> dict[str, bool]:
 @app.post("/jobs", response_model=JobState)
 async def start_job(spec: JobSpec) -> JobState:
     try:
-        return await jobs.start(spec)
+        return await jobs.start(spec.model_copy(update={"env": _builds_env(spec.env)}))
     except (ValueError, WorkspaceError, OSError) as exc:
         raise HTTPException(400, str(exc)[:500]) from exc
 
@@ -503,6 +489,60 @@ async def forget_job(job_id: str) -> dict[str, bool]:
 @app.post("/jobs/{job_id}/stop")
 async def stop_job(job_id: str) -> dict[str, bool]:
     return {"stopped": jobs.stop(job_id)}
+
+
+@app.post("/jobs/mirror", response_model=JobState)
+async def mirror_job(body: MirrorJobSpec) -> JobState:
+    """A job without a process: it shows a build that runs on a build server (jobs.py)."""
+    try:
+        return jobs.mirror(body.id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+def _no_mirror(exc: Exception) -> HTTPException:
+    return HTTPException(404, "Unknown job") if isinstance(exc, KeyError) else HTTPException(409, str(exc))
+
+
+@app.put("/jobs/{job_id}/mirror", response_model=MirrorJobLength)
+async def mirror_output(job_id: str, request: Request, offset: int = Query(ge=0)) -> MirrorJobLength:
+    data = await request.body()
+    try:
+        return MirrorJobLength(length=await asyncio.to_thread(jobs.mirror_output, job_id, offset, data))
+    except (KeyError, ValueError) as exc:
+        raise _no_mirror(exc) from exc
+    except OSError as exc:
+        raise HTTPException(507, f"The output could not be written: {exc.strerror}") from exc
+
+
+@app.post("/jobs/{job_id}/mirror/end", response_model=JobState)
+async def end_mirror(job_id: str, body: MirrorJobEnd) -> JobState:
+    try:
+        return await jobs.end_mirror(job_id, body.exit_code, body.hide)
+    except (KeyError, ValueError) as exc:
+        raise _no_mirror(exc) from exc
+
+
+@app.post("/builds/describe", response_model=BuildDescription)
+async def describe_build_source(body: BuildPlace) -> BuildDescription:
+    """The branches, tags and submodules a build of this commit has to find on a build server (build_source.py)."""
+    try:
+        return await build_source.describe(body)
+    except build_source.NoCommit as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (WorkspaceError, OSError) as exc:
+        raise HTTPException(422, str(exc)[:500]) from exc
+
+
+@app.post("/builds/pack")
+async def pack_build_source(body: BuildPackSpec) -> StreamingResponse:
+    """A commit of a clone here as a git pack, for a build server (build_source.py)."""
+    try:
+        return StreamingResponse(await build_source.pack(body), media_type="application/x-git-packed-objects")
+    except build_source.NoCommit as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (WorkspaceError, OSError) as exc:
+        raise HTTPException(422, str(exc)[:500]) from exc
 
 
 class RunNotice(BaseModel):

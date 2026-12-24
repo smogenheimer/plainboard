@@ -241,6 +241,13 @@ function handle(qc: QueryClient, pid: number, event: ServerEvent) {
       invalidateSoon(qc, qk.flow(pid));
       invalidateSoon(qc, ["taskflow"]);
       break;
+    case "build":
+      invalidateSoon(qc, qk.builds(pid));
+      break;
+    case "build_servers":
+      invalidateSoon(qc, qk.buildServers);
+      invalidateSoon(qc, qk.buildSettings(pid));
+      break;
     case "task":
     case "comment":
     case "attachment":

@@ -6,9 +6,11 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 import httpx
 from plainboard_protocol import FolderMoves, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, ProjectFiles, TidyResult, TidySpec, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CompletionResult, CompletionSpec, Credentials, DeleteSpec, JobPort, JobSpec, JobState, LeftoverResult, LeftoverSpec, JobTiming, LimitsEvent, MachineUsage, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, PullRequestCheck, PullRequestComment, PullRequestState, RepoSpec, RunEvent, RunSpec, SkillFetch, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamState, parse_event
+from plainboard_protocol.builds import BuildDescription, BuildPackSpec, BuildPlace
 
 from ..services.errors import ServiceError
 
@@ -21,6 +23,14 @@ RESUME_RETRY_SECONDS = 1.0
 
 class RunnerError(RuntimeError):
     pass
+
+
+class RunnerRefused(RunnerError):
+    """The runner answered, but did not do it. ``status``: its answer."""
+
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.status = status
 
 
 class RunnerUnavailable(RunnerError):
@@ -47,6 +57,22 @@ def unreachable(exc: BaseException) -> str:
     """``Runner unreachable: ExceptionType: text``; some httpx errors (a reset connection) have no text at all."""
     text = str(exc).strip()
     return f"Runner unreachable: {type(exc).__name__}: {text}" if text else f"Runner unreachable: {type(exc).__name__}"
+
+
+async def stage_update(client: httpx.AsyncClient, data: bytes, sha256: str, commit: str, timeout: float = 90) -> None:
+    """The self-update of a runner or a builder: both take it the same way (the runner's selfupdate.py)."""
+    try:
+        resp = await client.post("/update", content=data, headers={"x-plainboard-sha256": sha256, "x-plainboard-commit": commit}, timeout=timeout)
+    except httpx.HTTPError as exc:
+        raise RunnerError(unreachable(exc)) from exc
+    if resp.status_code in (404, 405):
+        raise UpdateRefused("its image is from before runners could update themselves")
+    if resp.status_code >= 400:
+        try:
+            detail = str(resp.json().get("detail"))
+        except (ValueError, AttributeError):
+            detail = resp.text
+        raise (UpdateRefused if resp.status_code == 409 else RunnerError)(detail[:300])
 
 
 class RunnerClient:
@@ -109,18 +135,7 @@ class RunnerClient:
     async def stage_update(self, data: bytes, sha256: str, commit: str, timeout: float = 90) -> None:
         """An external runner's self-update (services/runner_update.py): it checks and unpacks the code.
         UpdateRefused: it can't take it; RunnerError: it did not arrive whole or the line broke."""
-        try:
-            resp = await self._client.post("/update", content=data, headers={"x-plainboard-sha256": sha256, "x-plainboard-commit": commit}, timeout=timeout)
-        except httpx.HTTPError as exc:
-            raise RunnerError(unreachable(exc)) from exc
-        if resp.status_code in (404, 405):
-            raise UpdateRefused("its image is from before runners could update themselves")
-        if resp.status_code >= 400:
-            try:
-                detail = str(resp.json().get("detail"))
-            except (ValueError, AttributeError):
-                detail = resp.text
-            raise (UpdateRefused if resp.status_code == 409 else RunnerError)(detail[:300])
+        await stage_update(self._client, data, sha256, commit, timeout)
 
     async def restart_update(self, commit: str) -> None:
         """The staged update starts: the runner restarts."""
@@ -155,6 +170,42 @@ class RunnerClient:
     async def job_status(self, ids: list[str]) -> dict[str, JobState]:
         """States of the jobs the runner knows; a missing id means it restarted in the meantime."""
         return {k: JobState.model_validate(v) for k, v in (await self._post_job("/jobs/status", ids)).json().items()}
+
+    # --- builds on build servers (#299): the code goes out from here, and a job without a process shows each build
+
+    async def _build(self, method: str, path: str, **options) -> httpx.Response:
+        try:
+            resp = await self._client.request(method, path, **options)
+        except httpx.HTTPError as exc:
+            raise RunnerError(unreachable(exc)) from exc
+        if resp.status_code >= 400:
+            raise RunnerRefused(resp.text[:500], resp.status_code)
+        return resp
+
+    async def describe_build(self, spec: BuildPlace) -> BuildDescription:
+        """What a build of this commit has to find beside its files: branches, tags, submodules."""
+        return BuildDescription.model_validate((await self._build("POST", "/builds/describe", json=spec.model_dump(mode="json"), timeout=httpx.Timeout(300, connect=10))).json())
+
+    @asynccontextmanager
+    async def pack_build(self, spec: BuildPackSpec) -> AsyncIterator[AsyncIterator[bytes]]:
+        """A commit as a git pack, as it is made: it can be larger than what the app may hold."""
+        try:
+            async with self._client.stream("POST", "/builds/pack", json=spec.model_dump(mode="json"), timeout=httpx.Timeout(600, connect=10)) as resp:
+                if resp.status_code >= 400:
+                    raise RunnerRefused((await resp.aread()).decode(errors="replace")[:500], resp.status_code)
+                yield resp.aiter_bytes()
+        except httpx.HTTPError as exc:
+            raise RunnerError(unreachable(exc)) from exc
+
+    async def mirror_job(self, key: str) -> JobState:
+        return JobState.model_validate((await self._build("POST", "/jobs/mirror", json={"id": key})).json())
+
+    async def append_mirror(self, key: str, offset: int, data: bytes) -> int:
+        """Its log is cut at ``offset`` and goes on with ``data``. The length it has then."""
+        return int((await self._build("PUT", f"/jobs/{key}/mirror", params={"offset": offset}, content=data)).json()["length"])
+
+    async def end_mirror(self, key: str, exit_code: int) -> None:
+        await self._build("POST", f"/jobs/{key}/mirror/end", json={"exit_code": exit_code})
 
     async def job_ports(self, ids: list[str]) -> dict[str, list[JobPort]]:
         """The web servers running jobs have started: the runner's job id -> its ports."""

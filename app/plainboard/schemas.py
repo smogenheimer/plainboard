@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from plainboard_protocol import LimitWindow
+from plainboard_protocol.builds import BuilderLimits
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, PlainSerializer, field_validator, model_validator
 
 from .models import ProjectRole
@@ -153,6 +154,7 @@ class RepositoryCreate(BaseModel):
     land_first: bool = False  # merge finished branches at once, check the base branch afterwards
     review_gate: bool = False  # a green train waits for the user's review before it lands (#31)
     required_approvers: list[str] = Field(default_factory=list, max_length=10)  # GitHub logins whose approval a green train waits for (#28)
+    check_interval_minutes: int = Field(default=0, ge=0, le=1440)  # land_first: at least this long between the starts of two check runs; 0: none
     release_branch: str = Field(default="", max_length=200, pattern=r"^[^\s~^:?*\[\\]*$")  # promoted to on request (#129); empty: none
     tidy_branches: bool = True  # remove branches whose content is all on the base branch (orchestration/tidy.py)
     check_target_seconds: int = Field(default=0, ge=0, le=7 * 86400)  # how long a check run should take; 0: no target
@@ -193,6 +195,7 @@ class RepositoryUpdate(BaseModel):
     land_first: bool | None = None
     review_gate: bool | None = None
     required_approvers: list[str] | None = Field(default=None, max_length=10)  # []: off
+    check_interval_minutes: int | None = Field(default=None, ge=0, le=1440)  # 0: no interval
     release_branch: str | None = Field(default=None, max_length=200, pattern=r"^[^\s~^:?*\[\\]*$")  # "": no promotion step
     tidy_branches: bool | None = None
     check_target_seconds: int | None = Field(default=None, ge=0, le=7 * 86400)  # 0: no target
@@ -536,12 +539,12 @@ class RepositoryOut(ORM):
     land_first: bool = False
     review_gate: bool = False
     required_approvers: list[str] = Field(default_factory=list)
+    check_interval_minutes: int = 0
 
     @field_validator("required_approvers", mode="before")
     @classmethod
     def _none_is_empty(cls, value: list[str] | None) -> list[str]:
         return value or []
-
     release_branch: str = ""
     tidy_branches: bool = True
     check_target_seconds: int = 0
@@ -1979,6 +1982,110 @@ class RunnerCreated(BaseModel):
     compose: str  # the same as a docker-compose.yml
 
 
+# --- build servers (#299) -------------------------------------------------------------------
+
+
+BuildServerShare = Literal["private", "people", "projects", "all"]  # private: only of a person's own server
+
+
+class BuildServerIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    limits: BuilderLimits = Field(default_factory=BuilderLimits)
+    share: BuildServerShare | None = None  # None: all for the installation's, private for a person's own
+    user_ids: list[int] = Field(default=[], max_length=1000)
+    project_ids: list[int] = Field(default=[], max_length=1000)
+
+
+class BuildServerUpdate(BaseModel):
+    """Only what is given changes. ``enabled`` true also ends a pause."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    limits: BuilderLimits | None = None
+    share: BuildServerShare | None = None
+    user_ids: list[int] | None = Field(default=None, max_length=1000)
+    project_ids: list[int] | None = Field(default=None, max_length=1000)
+    enabled: bool | None = None
+
+
+BuildServerState = Literal["connected", "away", "draining", "testing", "paused"]
+
+
+class BuildServerOut(BaseModel):
+    id: int
+    name: str
+    owner_id: int | None = None  # None: the installation's; else a person's own
+    owner_name: str = ""
+    mine: bool = False
+    state: BuildServerState
+    state_detail: str = ""
+    enabled: bool
+    connected: bool
+    last_seen_at: UTCDateTime | None = None
+    version: str = ""  # short
+    arch: str = ""
+    cpus: int = 0
+    memory_mb: int = 0
+    disk_total_gb: float = 0
+    disk_used_gb: float = 0  # everything PlainBoard caused there
+    disk_free_gb: float = 0
+    limits: BuilderLimits
+    share: str
+    user_ids: list[int]
+    project_ids: list[int]
+    running: int = 0
+    waiting: int = 0  # builds that may run there and wait
+
+
+class BuildServerCreated(BaseModel):
+    """Shown once: the token is stored only as a hash."""
+
+    server: BuildServerOut
+    token: str
+    compose: str
+
+
+class BuildSettingsIn(BaseModel):
+    enabled: bool = False
+    fallback: Literal["runner", "wait"] = "runner"  # no build server usable: the project's runner, or wait for one
+    image: str = Field(default="", max_length=300, pattern=r"^\S*$")  # empty: PlainBoard's own
+    arm: bool = False  # builds may also run on ARM servers
+    secrets: list[str] = Field(default=[], max_length=100)  # names of the project's secrets its builds get
+    chosen_servers: list[int] | None = Field(default=None, max_length=1000)  # other people's servers it may use; None: as they are
+
+
+class BuildServerName(BaseModel):
+    id: int
+    name: str
+    state: BuildServerState
+    owner_name: str = ""
+    foreign: bool = False  # another person's: used only if ``chosen``
+    chosen: bool = False
+
+
+class BuildSettingsOut(BuildSettingsIn):
+    chosen_servers: list[int] = []
+    servers: list[BuildServerName] = []  # those shared with it
+    servers_reason: str = ""  # why none of them is usable; empty: fine
+
+
+class BuildOut(BaseModel):
+    id: int
+    kind: str  # repair | check | promotion | quick_check
+    status: str  # queued | preparing | running | done
+    end: str | None = None  # exited | stopped | lost | disk | memory | environment
+    exit_code: int | None = None
+    command: str
+    repository: str
+    agent: str | None = None
+    ticket_number: int | None = None
+    server: str | None = None  # None: the project's runner, or none yet
+    attempts: int = 0
+    reason: str = ""  # why it waits or ran again
+    queued_at: UTCDateTime
+    started_at: UTCDateTime | None = None
+    finished_at: UTCDateTime | None = None
+
+
 class RunnerChoice(BaseModel):
     id: int | None  # None: the built-in runner
     name: str
@@ -2026,6 +2133,7 @@ class FlowRepo(BaseModel):
     name: str
     base: str  # the base branch
     land_first: bool  # branches land before their checks (a development branch)
+    check_interval_minutes: int = 0  # at least this long between the starts of two check runs of the base branch
     typical_check_seconds: int | None  # the median of the last check runs that landed; None until there is one
     check_target_seconds: int
     red: bool  # the base branch fails its checks
@@ -2076,10 +2184,11 @@ class FlowBranch(BaseModel):
 class FlowTrain(BaseModel):
     id: int
     repository_id: int
-    status: Literal["checking", "blocked", "landed", "failed", "aborted"]
+    status: Literal["waiting", "checking", "blocked", "landed", "failed", "aborted"]
     direct: bool  # its branches landed first, the checks look at the base branch afterwards
     size: int  # branches on it; 0: a look at the base branch
     started_at: UTCDateTime
+    starts_at: UTCDateTime | None = None  # waiting: when its check run may start (the minimum interval); None: next
     finished_at: UTCDateTime | None
     check_seconds: int
     failed_checks: list[str] = Field(default_factory=list)

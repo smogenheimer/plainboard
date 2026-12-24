@@ -9,7 +9,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from .api import accounts, actions, auth, browser, chat, columns, dashboards, docs, epics, docs_api, docs_public, files, ideas, internal, issues, knowledge, mcp_consent, mcp_server, preview, projects, public, questions, repositories, runners, secrets, signals, supervisor, support, system, tasks, telegram, telegram_app, todos, tokens, users, ws
+from .api import accounts, actions, auth, browser, build_servers, chat, columns, dashboards, docs, epics, docs_api, docs_public, files, ideas, internal, issues, knowledge, mcp_consent, mcp_server, preview, projects, public, questions, repositories, runners, secrets, signals, supervisor, support, system, tasks, telegram, telegram_app, todos, tokens, users, ws
 from .api.deps import authorize
 from .api.guard import Guard, browser_navigation
 from .config import get_config
@@ -96,6 +96,7 @@ async def lifespan(app: FastAPI):
     dashboard_watcher.start()
     cleanup.start()  # also the retention of files, support messages and doc questions
     if not config.runnerless:
+        await runs.builds.start()
         job_watcher.start()
         landing.start()
         tidy.start()
@@ -124,6 +125,7 @@ async def lifespan(app: FastAPI):
         await landing.stop()
         await job_watcher.stop()
         await scheduler.stop()
+        await runs.builds.stop()
         await runs.stop()
         await runs.runners.aclose()
         await runner.aclose()
@@ -132,7 +134,7 @@ async def lifespan(app: FastAPI):
 
 
 # Every route of these is checked against its rule in services/access.py before it runs.
-API_MODULES = (auth, system, supervisor, telegram, telegram_app, accounts, actions, dashboards, users, tokens, projects, public, files, docs_public, docs_api, repositories, runners, secrets, signals, support, issues, tasks, columns, epics, todos, chat, questions, ideas, docs, knowledge, internal)
+API_MODULES = (auth, system, supervisor, telegram, telegram_app, accounts, actions, dashboards, users, tokens, projects, public, files, docs_public, docs_api, repositories, runners, build_servers, secrets, signals, support, issues, tasks, columns, epics, todos, chat, questions, ideas, docs, knowledge, internal)
 
 TG_FRAME_ANCESTORS = "frame-ancestors 'self' https://web.telegram.org"
 
@@ -161,6 +163,7 @@ def create_app() -> FastAPI:
         app.include_router(module.router, dependencies=[Depends(authorize)])
     app.include_router(dashboards.public, dependencies=[Depends(authorize)])  # the read-only link: its token
     app.include_router(runners.sockets)  # an external runner's tunnel: its token
+    app.include_router(build_servers.sockets)  # a build server's tunnel: its token
     for module in (ws, browser, preview):  # sockets and the preview proxy check by themselves
         app.include_router(module.router)
     app.include_router(docs_public.pages)  # published doc sites as HTML: no login, they check by themselves

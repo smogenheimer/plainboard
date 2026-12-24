@@ -2,6 +2,9 @@
 
 State is in memory on purpose: a runner restart kills the processes too, and the app reports a
 job this runner does not know as lost.
+
+A mirror is a job without a process: it shows a build that runs on a build server (builds.py in the
+protocol). The app appends its output and says its end; for everything else it is a job like any other.
 """
 
 from __future__ import annotations
@@ -12,6 +15,7 @@ import os
 import re
 import signal
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
@@ -32,8 +36,9 @@ RETENTION_SECONDS = 7 * 24 * 3600
 
 @dataclass
 class Job:
-    proc: asyncio.subprocess.Process
+    proc: asyncio.subprocess.Process | None  # none: a mirror
     log_path: Path
+    exit_code: int | None = None  # a mirror's
     finished_at: float | None = None
     preview: str = ""
     stopping: asyncio.Task[None] | None = None
@@ -70,6 +75,7 @@ def prune() -> int:
 
 
 async def _watch(job: Job, secrets: dict[str, str]) -> None:
+    assert job.proc is not None
     await job.proc.wait()
     if job.stopping:  # the shell dies at once, its children may still say why they stopped
         await asyncio.wait([job.stopping])
@@ -83,7 +89,7 @@ async def _watch(job: Job, secrets: dict[str, str]) -> None:
 
 async def start(spec: JobSpec, cwd: Path | None = None) -> JobState:
     """``cwd``: a folder of the runner's own outside the workspaces (a train's clone)."""
-    if spec.id in _jobs:
+    if spec.id in _jobs and not _mirrors(spec.id):  # a running mirror is taken over: its build runs here after all
         raise ValueError(f"Job {spec.id} already exists")
     cwd = cwd or resolve_workspace(WorkspaceSpec(path=spec.workspace))
     cwd.mkdir(parents=True, exist_ok=True)
@@ -109,12 +115,63 @@ async def start(spec: JobSpec, cwd: Path | None = None) -> JobState:
     return _state(job)
 
 
+def _mirrors(job_id: str) -> bool:
+    job = _jobs.get(job_id)
+    return job is not None and job.proc is None and job.finished_at is None
+
+
+def mirror(job_id: str) -> JobState:
+    """A job that only shows a build elsewhere. The same id again is the same mirror."""
+    if job_id in _jobs and not _mirrors(job_id):
+        raise ValueError(f"Job {job_id} already exists")
+    if job_id not in _jobs:
+        JOBS_ROOT.mkdir(parents=True, exist_ok=True)
+        prune()
+        log_path = JOBS_ROOT / f"{job_id}.log"
+        log_path.write_bytes(b"")
+        _jobs[job_id] = Job(proc=None, log_path=log_path)
+    return _state(_jobs[job_id])
+
+
+def _mirror(job_id: str) -> Job:
+    if job_id not in _jobs:
+        raise KeyError(job_id)
+    if not _mirrors(job_id):
+        raise ValueError(f"Job {job_id} is no running mirror")
+    return _jobs[job_id]
+
+
+def mirror_output(job_id: str, offset: int, data: bytes) -> int:
+    """Output from ``offset`` on (what was there after it goes: the build began anew elsewhere); the length
+    now. An offset past the end writes nothing: the app goes on from the length it is told."""
+    with _mirror(job_id).log_path.open("r+b") as fh:
+        size = fh.seek(0, os.SEEK_END)
+        if offset > size:
+            return size
+        fh.truncate(offset)
+        fh.seek(offset)
+        fh.write(data)
+        return offset + len(data)
+
+
+async def end_mirror(job_id: str, exit_code: int, hide: list[str]) -> JobState:
+    job = _mirror(job_id)
+    try:
+        preview = await asyncio.to_thread(_preview, job.log_path, exit_code, dict(enumerate(hide)))
+    except Exception:
+        log.warning("Could not summarize a build's output", exc_info=True)
+        preview = ""
+    if _jobs.get(job_id) is job and job.finished_at is None:  # not taken over meanwhile
+        job.exit_code, job.preview, job.finished_at = exit_code, preview, time.time()
+    return _state(job)
+
+
 SCAN_BYTES = 256 * 1024
 ERROR = re.compile(r"(?i)\b(?:\w*errors?|fail(?:ed|ures?)?|fatal|\w*exception|panicked|panic|traceback|denied|killed|timeout|not found|no such file)\b|^E +")
 WARNING = re.compile(r"(?i)\b(?:\w*warnings?|warn|deprecated)\b")
 
 
-def _preview(path: Path, code: int | None, secrets: dict[str, str]) -> str:
+def _preview(path: Path, code: int | None, secrets: Mapping[object, str]) -> str:
     """Bound the scan even for a server log. Leave the literal tail and full log alone."""
     with path.open("rb") as fh:
         size = os.fstat(fh.fileno()).st_size
@@ -202,7 +259,7 @@ def forget(job_id: str) -> bool:
 
 def _state(job: Job) -> JobState:
     running = job.finished_at is None
-    return JobState(running=running, exit_code=job.proc.returncode, log_path=str(job.log_path), tail="" if running else _tail(job.log_path), preview=job.preview)
+    return JobState(running=running, exit_code=job.proc.returncode if job.proc else job.exit_code, log_path=str(job.log_path), tail="" if running else _tail(job.log_path), preview=job.preview)
 
 
 def status(ids: list[str]) -> dict[str, JobState]:
@@ -220,10 +277,11 @@ def running_ids() -> list[str]:
 
 def sessions(ids: list[str]) -> dict[int, str]:
     """Session id -> job id of those that still run: a job's shell leads a session of its own (see ``start``)."""
-    return {_jobs[job_id].proc.pid: job_id for job_id in ids if is_running(job_id)}
+    return {job.proc.pid: job_id for job_id in ids if (job := _jobs.get(job_id)) and job.proc and job.finished_at is None}
 
 
 def _signal_group(job: Job, sig: signal.Signals) -> None:
+    assert job.proc is not None
     try:
         os.killpg(job.proc.pid, sig)
     except (ProcessLookupError, PermissionError):
@@ -231,8 +289,8 @@ def _signal_group(job: Job, sig: signal.Signals) -> None:
 
 
 def _group_runs(group: int) -> bool:
-    """Whether a process of the group still runs. One that ended but was never reaped (nobody does that for
-    orphans in a container whose first process is the runner) does not count."""
+    """Whether a process of the group still runs. One that ended but is not reaped yet (the container's
+    first process does that for orphans, a moment later) does not count."""
     try:
         os.killpg(group, 0)
     except ProcessLookupError:
@@ -256,6 +314,7 @@ def _group_runs(group: int) -> bool:
 
 async def _stop(job: Job) -> None:
     """The whole group gets the grace period, not only the shell. Then what is left is killed."""
+    assert job.proc is not None
     deadline = time.monotonic() + STOP_GRACE_SECONDS
     while _group_runs(job.proc.pid):
         if time.monotonic() >= deadline:
@@ -266,7 +325,7 @@ async def _stop(job: Job) -> None:
 
 def stop(job_id: str) -> bool:
     job = _jobs.get(job_id)
-    if job is None or job.finished_at is not None:
+    if job is None or job.finished_at is not None or job.proc is None:  # a mirror's build is stopped by the app
         return False
     if job.stopping is None:  # a second signal would cut short what the first one started
         if job.proc.returncode is not None:

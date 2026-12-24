@@ -482,3 +482,40 @@ async def test_a_command_can_be_stopped_at_any_moment():
         task.cancel()
         done, _ = await asyncio.wait({task}, timeout=5)
         assert done and (task.cancelled() or task.result())
+
+
+# --- builds on a build server: the job that mirrors one -------------------------------------------------
+
+
+async def test_a_mirror_looks_like_a_job_and_can_become_one(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from plainboard_protocol import JobSpec
+
+    monkeypatch.setattr(jobs, "JOBS_ROOT", tmp_path / "jobs")
+    monkeypatch.setattr(jobs, "_jobs", {})
+    client = TestClient(main.app)  # without the lifespan: only the routes
+    made = client.post("/jobs/mirror", json={"id": "abcdef01"}).json()
+    assert made["running"] and client.post("/jobs/mirror", json={"id": "abcdef01"}).json() == made
+    put = lambda offset, data: client.put(f"/jobs/abcdef01/mirror?offset={offset}", content=data).json()  # noqa: E731
+    assert put(0, b"old server\n") == {"length": 11}
+    assert put(50, b"too far") == {"length": 11}
+    assert put(0, b"one\n") == {"length": 4}  # it began anew elsewhere
+    assert put(4, b"token hunter22 failed\n") == {"length": 26}
+    assert client.post("/jobs/abcdef01/output").json() == {"text": "one\ntoken hunter22 failed\n"}
+    assert client.post("/jobs/abcdef01/stop").json() == {"stopped": False} and jobs.sessions(["abcdef01"]) == {}
+    ended = client.post("/jobs/abcdef01/mirror/end", json={"exit_code": 2, "hide": ["hunter22"]}).json()
+    assert (ended["running"], ended["exit_code"], ended["preview"]) == (False, 2, "one\ntoken [hidden] failed")
+    assert Path(ended["log_path"]).read_text().endswith("hunter22 failed\n")
+    assert client.put("/jobs/abcdef01/mirror?offset=0", content=b"").status_code == 409
+    assert client.put("/jobs/00000000/mirror?offset=0", content=b"").status_code == 404
+
+    jobs.mirror("abcdef02")
+    jobs.mirror_output("abcdef02", 0, b"waits for a server\n")
+    monkeypatch.setattr(jobs, "resolve_workspace", lambda _spec: tmp_path)
+    started = await jobs.start(JobSpec(id="abcdef02", command="echo here", workspace=str(tmp_path), credentials=Credentials()))
+    while jobs.is_running("abcdef02"):
+        await asyncio.sleep(0.02)
+    state = jobs.status(["abcdef02"])["abcdef02"]
+    assert state.exit_code == 0 and state.log_path == started.log_path and Path(state.log_path).read_text() == "here\n"
+    with pytest.raises(ValueError):
+        jobs.mirror("abcdef02")

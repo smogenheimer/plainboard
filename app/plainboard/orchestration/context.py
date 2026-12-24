@@ -28,6 +28,7 @@ from ..events import bus
 from ..models import Agent, Assignment, AssignmentStatus, Conversation, Message, Project, Run
 from ..schemas import MessageOut
 from ..services import agents as agent_service
+from ..services import builds as build_service
 from ..services import issue_links
 from ..services import mentions as mention_service
 from ..services import notes as notes_service
@@ -216,6 +217,7 @@ class ContextManager:
                 people=people,
                 board_columns=board_columns,
                 linked=linked,
+                builds=build_service.enabled(project) and self.runners.builds_command(project.id),
             )
 
         if conv.provider_session_id and not conv.system_prompt:

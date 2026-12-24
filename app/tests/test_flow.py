@@ -10,7 +10,7 @@ from datetime import timedelta
 import pytest
 
 from conftest import FakeRunner, agents_by_slug, idle, runs_of, wait_for
-from plainboard_protocol import JobState, PullRequestCheck, PullRequestState
+from plainboard_protocol import JobState, PromotePlan, PullRequestCheck, PullRequestState
 
 
 def chat(client, agent_id: int, text: str) -> None:
@@ -1823,6 +1823,123 @@ def test_land_first_with_a_check_command_and_without_any_checks(client, project,
     assert "is with PlainBoard now" in runs_of(client, pid)[0]["result_text"]
     land_tick(client)
     wait_for(lambda: idle(client, pid) and "feat-z (Late). This repository has no checks." in last_update(fake))
+
+
+# --- a minimum interval between check runs where branches land first -----------------------------
+
+
+def with_interval(client, pid: int, *, land_first: bool = True) -> tuple[FakeRunner, dict, object]:
+    """feat-a has gone out and its check run has passed; then the manager sets 30 minutes. Returns the runner, the repository
+    and ``at(minutes)``: a look of a watcher that knows nothing from before (as after a restart), so long after that run began."""
+    from plainboard.models import utcnow
+
+    fake = team_with_branches(client, pid, ["feat-a"], land_first=land_first)
+    began = utcnow()
+    land_tick(client)
+    finish_check(client, fake)
+    chat(client, manager_of(client, pid)["id"], "TOOL update_repository " + json.dumps({"repository": "api", "check_interval_minutes": 30}))
+    wait_for(lambda: idle(client, pid))
+    (repo,) = client.get(f"/api/projects/{pid}/repositories").json()
+    assert repo["check_interval_minutes"] == 30 and len(fake.check_specs) == 1
+
+    def at(minutes: float) -> None:
+        watcher = client.app_ref.state.landing
+        watcher._due.clear(), watcher._looked.clear(), watcher._held.clear()
+        client.portal.call(watcher.tick, began + timedelta(minutes=minutes))
+        wait_for(lambda: idle(client, pid))
+
+    return fake, repo, at
+
+
+def trains_now(client, pid: int) -> list[tuple[str, int]]:
+    return [(t["status"], t["size"]) for t in client.get(f"/api/projects/{pid}/flow").json()["trains"]]
+
+
+def test_what_lands_within_the_minimum_interval_is_checked_by_one_run_on_the_newest_base(client, project):
+    pid = project["id"]
+    fake, repo, at = with_interval(client, pid)
+    hand_over(client, pid, fake, "Dev2", "feat-b")
+    at(5)
+    assert "feat-b (Dev2). Its checks run on main in 25 min (at most one check run every 30 min)" in last_update(fake)
+    hand_over(client, pid, fake, "Dev3", "feat-c")
+    at(12)
+    assert [sorted(x.delete_branches) for x in fake.land_specs] == [["feat-a"], ["feat-b"], ["feat-c"]]  # landing waits for nothing
+    assert len(fake.check_specs) == 1 and trains_now(client, pid) == [("waiting", 2)]
+    (train,) = client.get(f"/api/projects/{pid}/flow").json()["trains"]
+    assert train["starts_at"]
+    chat(client, manager_of(client, pid)["id"], "SAY ok")
+    wait_for(lambda: idle(client, pid))
+    assert "Check run of main in api for 2 landed branches: waits on purpose (at most one every 30 min), starts in " in last_update(fake)
+    assert client.get(f"/api/projects/{pid}/flow-check").json() == []
+
+    at(29)
+    assert len(fake.check_specs) == 1
+    at(31)  # the newest state of the base branch, fetched for it, and one run for both
+    assert fake.train_specs[-1].members == [] and fake.train_specs[-1].base == "main"
+    assert len(fake.check_specs) == 2 and trains_now(client, pid) == [("checking", 2)]
+    fake.jobs[fake.check_specs[-1].id] = JobState(running=False, exit_code=1, log_path="/jobs/check.log", tail="FAILED test_x")
+    at(40)
+    order = next(s.prompt for s in fake.specs if "Nothing is taken back" in s.prompt)
+    assert "feat-b (Dev2" in order and "feat-c (Dev3" in order and "feat-a" not in order
+    (failed,) = [i["train"] for i in client.get(f"/api/projects/{pid}/flow/history").json()["items"] if i["train"] and i["train"]["status"] == "failed"]
+    assert sorted(failed["branches"]) == ["feat-b", "feat-c"]
+
+
+def test_a_red_base_its_repair_and_a_promotion_do_not_wait_for_the_interval(client, project, lands_on_red):
+    from plainboard.db import sessionmaker
+    from plainboard.models import Landing
+    from sqlalchemy import update
+
+    pid = project["id"]
+    fake, repo, at = with_interval(client, pid)
+    hand_over(client, pid, fake, "Dev2", "feat-b")
+    at(31)
+    fake.jobs[fake.check_specs[-1].id] = JobState(running=False, exit_code=1, log_path="/jobs/check.log", tail="FAILED test_x")
+    at(32)
+    (repair,) = repairs(client, pid)
+    hand_over(client, pid, fake, "Dev3", "feat-c")
+    at(33)
+    assert len(fake.check_specs) == 3 and trains_now(client, pid) == [("checking", 1)]  # red: checked at once
+    fake.jobs[fake.check_specs[-1].id] = JobState(running=False, exit_code=0, log_path="/jobs/check.log", tail="ok")
+    at(34)
+
+    # Green again: what lands waits, until a repair of the base branch lands too.
+    hand_over(client, pid, fake, "Dev4", "feat-d")
+    at(35)
+    assert trains_now(client, pid) == [("waiting", 1)]
+    hand_over(client, pid, fake, "Dev5", "fix-main")
+
+    async def as_repair() -> None:
+        async with sessionmaker()() as s:
+            await s.execute(update(Landing).where(Landing.branch == "fix-main").values(assignment_id=repair["id"]))
+            await s.commit()
+
+    client.portal.call(as_repair)
+    at(36)
+    assert len(fake.check_specs) == 4 and trains_now(client, pid) == [("checking", 2)]
+    fake.jobs[fake.check_specs[-1].id] = JobState(running=False, exit_code=0, log_path="/jobs/check.log", tail="ok")
+    at(37)
+
+    hand_over(client, pid, fake, "Dev6", "feat-e")
+    at(38)
+    assert trains_now(client, pid) == [("waiting", 1)] and len(fake.check_specs) == 4
+    assert client.patch(f"/api/repositories/{repo['id']}", json={"release_branch": "stable"}).status_code == 200
+    fake.promote_plan = PromotePlan(base="main", release="stable", sha="c0ffee" * 6 + "abcd", total=1)
+    assert client.post(f"/api/repositories/{repo['id']}/promotion", json={}).status_code == 201
+    assert len(fake.check_specs) == 5
+    # Without an interval the waiting run goes at once.
+    assert client.patch(f"/api/repositories/{repo['id']}", json={"check_interval_minutes": 1441}).status_code == 422
+    assert client.patch(f"/api/repositories/{repo['id']}", json={"check_interval_minutes": 0}).status_code == 200
+    at(39)
+    assert len(fake.check_specs) == 6 and trains_now(client, pid) == [("checking", 1)]
+
+
+def test_the_interval_changes_nothing_where_branches_land_after_their_checks(client, project):
+    pid = project["id"]
+    fake, _repo, at = with_interval(client, pid, land_first=False)
+    hand_over(client, pid, fake, "Dev2", "feat-b")
+    at(1)
+    assert len(fake.check_specs) == 2 and trains_now(client, pid) == [("checking", 1)] and len(fake.land_specs) == 1
 
 
 # --- what the second night showed (2026-11-17) -------------------------------------------------

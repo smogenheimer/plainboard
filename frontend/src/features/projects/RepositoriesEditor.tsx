@@ -17,6 +17,7 @@ export interface RepoDraft {
   land_first: boolean;
   review_gate: boolean; // a green train waits for the user's review (#31)
   required_approvers: string; // GitHub logins a green train waits for (#28), separated by commas or spaces; empty: none
+  check_interval_minutes: string; // land first: between the starts of two check runs; empty: none
   release_branch: string; // promoted to on request (#129); empty: none
   tidy_branches: boolean;
   check_target_minutes: string; // empty: no target
@@ -45,6 +46,7 @@ export const emptyRepo = (): RepoDraft => ({
   land_first: false,
   review_gate: false,
   required_approvers: "",
+  check_interval_minutes: "",
   release_branch: "",
   tidy_branches: true,
   check_target_minutes: "",
@@ -68,6 +70,7 @@ export const toDraft = (r: Repository): RepoDraft => ({
   land_first: r.land_first ?? false,
   review_gate: r.review_gate ?? false,
   required_approvers: (r.required_approvers ?? []).join(", "),
+  check_interval_minutes: r.check_interval_minutes ? String(r.check_interval_minutes) : "",
   release_branch: r.release_branch ?? "",
   tidy_branches: r.tidy_branches ?? true,
   check_target_minutes: r.check_target_seconds ? String(Math.round(r.check_target_seconds / 60)) : "",
@@ -93,6 +96,7 @@ export const toBody = (d: RepoDraft) => ({
   land_first: d.land_first,
   review_gate: d.review_gate,
   required_approvers: d.required_approvers.split(/[\s,]+/).filter(Boolean),
+  check_interval_minutes: Math.min(1440, Math.max(0, Math.round(Number(d.check_interval_minutes) || 0))),
   release_branch: d.release_branch.trim(),
   tidy_branches: d.tidy_branches,
   check_target_seconds: Math.max(0, Math.round(Number(d.check_target_minutes) || 0)) * 60,
@@ -311,6 +315,11 @@ export function RepositoriesEditor({
                 ]}
               />
             </Field>
+            {editing.land_first && (
+              <Field label={t("projects.repoCheckInterval")} hint={t("projects.repoCheckIntervalHint")}>
+                <Input type="number" min={0} max={1440} placeholder="0" className="w-28" value={editing.check_interval_minutes} onChange={(e) => setEditing({ ...editing, check_interval_minutes: e.target.value })} />
+              </Field>
+            )}
             {!editing.land_first && (
               <div className="space-y-1">
                 <Toggle checked={editing.review_gate} onChange={(v) => setEditing({ ...editing, review_gate: v })} label={t("projects.repoReviewGate")} />

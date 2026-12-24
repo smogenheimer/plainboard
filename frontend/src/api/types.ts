@@ -166,6 +166,7 @@ export interface Repository {
   review_gate?: boolean;
   /** GitHub logins whose approval a green train waits for (#28); empty: none. */
   required_approvers?: string[];
+  check_interval_minutes: number;
   /** The branch the base branch is promoted to on request (#129); empty: no promotion step. */
   release_branch: string;
   check_target_seconds?: number;
@@ -1201,6 +1202,96 @@ export interface RunnerCreated {
   compose: string;
 }
 
+export type BuildServerState = "connected" | "away" | "draining" | "testing" | "paused";
+/** `private`: only its owner's projects; the installation's own servers don't have it. */
+export type BuildServerShare = "private" | "people" | "projects" | "all";
+
+/** What a build server may use at most; null: the whole machine. */
+export interface BuildServerLimits {
+  cpus: number | null;
+  memory_mb: number | null;
+  disk_max_gb: number | null;
+  disk_free_gb: number;
+}
+
+/** A server that only runs builds and check runs. */
+export interface BuildServer {
+  id: number;
+  name: string;
+  /** Whose it is; null: the installation's. */
+  owner_id: number | null;
+  owner_name: string;
+  mine: boolean;
+  state: BuildServerState;
+  state_detail: string;
+  /** false: it takes nothing new. */
+  enabled: boolean;
+  connected: boolean;
+  last_seen_at: string | null;
+  version: string;
+  arch: string;
+  cpus: number;
+  memory_mb: number;
+  disk_total_gb: number;
+  /** Everything PlainBoard put there. */
+  disk_used_gb: number;
+  disk_free_gb: number;
+  limits: BuildServerLimits;
+  share: BuildServerShare;
+  user_ids: number[];
+  project_ids: number[];
+  running: number;
+  waiting: number;
+}
+
+export interface BuildServerCreated {
+  server: BuildServer;
+  token: string;
+  compose: string;
+}
+
+export interface ProjectBuildSettings {
+  enabled: boolean;
+  /** Without a usable server: build on the project's runner, or wait. */
+  fallback: "runner" | "wait";
+  image: string;
+  arm: boolean;
+  /** Names of the secrets builds get. */
+  secrets: string[];
+  servers: {
+    id: number;
+    name: string;
+    state: BuildServerState;
+    owner_name: string;
+    /** Another person's: used only while it is chosen. */
+    foreign: boolean;
+    chosen: boolean;
+  }[];
+  /** Why none of them can be used; empty: nothing is in the way. */
+  servers_reason?: string;
+}
+
+export interface Build {
+  id: number;
+  kind: "repair" | "check" | "promotion" | "quick_check" | "agent";
+  status: "queued" | "preparing" | "running" | "done";
+  /** Only `exited` says something about the code. */
+  end: "exited" | "stopped" | "lost" | "disk" | "memory" | "environment" | null;
+  exit_code: number | null;
+  command: string;
+  repository: string;
+  agent: string | null;
+  ticket_number: number | null;
+  /** null: the project's runner. */
+  server: string | null;
+  attempts: number;
+  /** Why it waits or ran again. */
+  reason: string;
+  queued_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
 /** Work in the project's workspaces on its current runner that is on no remote: it stays behind on a move. */
 export interface ProjectUnpushed {
   runner: string;
@@ -1280,6 +1371,8 @@ export interface FlowRepo {
   /** Branches land before their checks (a development branch). */
   land_first: boolean;
   review_gate?: boolean;
+  /** At least this long between the starts of two check runs of the base branch; 0: none. */
+  check_interval_minutes: number;
   /** The median of the last check runs that landed; null until there is one. */
   typical_check_seconds: number | null;
   check_target_seconds: number;
@@ -1331,12 +1424,14 @@ export interface FlowBranch {
 export interface FlowTrain {
   id: number;
   repository_id: number;
-  status: "checking" | "blocked" | "landed" | "failed" | "aborted";
+  status: "waiting" | "checking" | "blocked" | "landed" | "failed" | "aborted";
   /** Its branches landed first; the checks look at the base branch afterwards. */
   direct: boolean;
   /** Branches on it; 0: a look at the base branch. */
   size: number;
   started_at: string;
+  /** Waiting for the minimum interval between check runs: when it may start; null: next. */
+  starts_at: string | null;
   finished_at: string | null;
   check_seconds: number;
   failed_checks: string[];

@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import secrets
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, File, Form, Header, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import StreamingResponse
 from plainboard_protocol import TOOL_PENDING_HEADER, ToolCallResult
+from plainboard_protocol.builds import AgentBuildEnd, AgentBuildIn, AgentBuildOut
 
+from ..models import Agent
+from ..orchestration.runner_client import RunnerError
 from ..services import agents as agent_service
 from ..services import board as board_service
 from ..services import docs as docs_service
@@ -154,3 +158,53 @@ async def send_chat_files(
     except (ServiceError, ValueError) as exc:
         return ToolCallResult(text=str(exc), is_error=True)
     return ToolCallResult(text=f"Shown in your chat: {', '.join(f'{a.filename} (attachment {a.id})' for a in shown)}.")
+
+
+# --- an agent's own builds: its command pb-build asks (orchestration/agent_builds.py), with a token of its turn or job
+
+
+async def _builder(runs: Runs, session: Session, authorization: str | None = Header(default=None)) -> tuple[str, Agent]:
+    who = await runs.builds.agents.who(session, (authorization or "").removeprefix("Bearer ").strip())
+    if who is None:
+        raise HTTPException(401, "This turn or job is over")
+    return who
+
+
+Builder = Annotated[tuple[str, Agent], Depends(_builder)]
+
+
+def _again(exc: RunnerError) -> HTTPException:
+    return HTTPException(503, str(exc)[:300])  # the command asks again
+
+
+@router.post("/builds", response_model=AgentBuildOut)
+async def start_agent_build(body: AgentBuildIn, who: Builder, runs: Runs, session: Session) -> AgentBuildOut:
+    """404: it runs right there, without the queue."""
+    try:
+        return await runs.builds.agents.submit(session, *who, body)
+    except RunnerError as exc:
+        raise _again(exc) from exc
+
+
+@router.get("/builds/{key}", response_model=AgentBuildOut)
+async def agent_build(key: str, who: Builder, runs: Runs, session: Session) -> AgentBuildOut:
+    return await runs.builds.agents.state(session, who[0], key)
+
+
+@router.get("/builds/{key}/results")
+async def agent_build_results(key: str, who: Builder, runs: Runs, session: Session, log: int, offset: int = Query(0, ge=0)) -> StreamingResponse:
+    try:
+        size, pieces = await runs.builds.agents.results(session, who[0], key, log, offset)
+    except RunnerError as exc:
+        raise _again(exc) from exc
+    return StreamingResponse(pieces, media_type="application/gzip", headers={"X-Size": str(size)})
+
+
+@router.post("/builds/{key}/end", status_code=204)
+async def end_agent_build(key: str, body: AgentBuildEnd, who: Builder, runs: Runs, session: Session) -> None:
+    await runs.builds.agents.end(session, who[0], key, body)
+
+
+@router.delete("/builds/{key}", status_code=204)
+async def cancel_agent_build(key: str, who: Builder, runs: Runs, session: Session) -> None:
+    await runs.builds.agents.cancel(session, who[0], key)

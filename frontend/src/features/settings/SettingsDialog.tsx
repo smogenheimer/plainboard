@@ -12,6 +12,7 @@ import { Button, ErrorText, Field, FieldRow, IconButton, Input, PageHead, Select
 import { useStored } from "../../lib/hooks";
 import { equivalentModel } from "../../lib/models";
 import { updateHow } from "../../lib/version";
+import { BuildServersEditor } from "../builds/BuildServersEditor";
 import { DatabaseEditor } from "./DatabaseEditor";
 import { DefaultModels } from "./DefaultModels";
 import { GithubTokenField } from "./GithubTokenField";
@@ -74,7 +75,8 @@ export function SettingsDialog({ open, onClose, section }: { open: boolean; onCl
   }, [open, settings.data]);
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    // A window opened from a section closes first, by itself.
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && document.querySelectorAll('[role="dialog"]').length < 2 && onClose();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [open, onClose]);
@@ -210,6 +212,12 @@ export function SettingsDialog({ open, onClose, section }: { open: boolean; onCl
       )}
     </>
   );
+  const buildServers: SettingsSection = {
+    id: "buildServers",
+    label: t("buildServers.title"),
+    description: t(me.is_admin ? "buildServers.description" : "buildServers.descriptionOwn"),
+    content: <BuildServersEditor />,
+  };
   const own: SettingsSection[] = me.is_admin
     ? []
     : [
@@ -226,6 +234,7 @@ export function SettingsDialog({ open, onClose, section }: { open: boolean; onCl
             </div>
           ),
         },
+        buildServers,
         { id: "tokens", label: t("tokens.title"), description: t("tokens.description"), content: <TokenUsage /> },
       ];
   const admin: SettingsSection[] = !me.is_admin || !settings.data
@@ -438,6 +447,7 @@ export function SettingsDialog({ open, onClose, section }: { open: boolean; onCl
         { id: "pause", label: t("pause.title"), description: t("pause.description"), content: <PauseEditor /> },
         { id: "search", label: t("search.title"), description: t("search.description"), content: <SearchEditor enabled={stored.semantic_search ?? true} /> },
         { id: "runners", label: t("runners.title"), description: t("runners.description"), content: <RunnersEditor /> },
+        buildServers,
         { id: "telegram", label: t("telegram.title"), description: t("telegram.description"), content: <TelegramEditor /> },
         { id: "supervisor", label: t("supervisor.title"), description: t("supervisor.description"), content: <SupervisorChat /> },
         {

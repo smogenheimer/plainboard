@@ -3,6 +3,9 @@ import { api } from "./client";
 import { mergeNewest } from "./conversation";
 import type {
   Account,
+  Build,
+  BuildServer,
+  ProjectBuildSettings,
   Limits,
   Agent,
   Member,
@@ -77,6 +80,9 @@ export const qk = {
   conversation: (agentId: number) => ["conversation", agentId] as const,
   runs: (pid: number) => ["runs", pid] as const,
   flow: (pid: number) => ["flow", pid] as const,
+  buildServers: ["buildServers"] as const,
+  builds: (pid: number) => ["builds", pid] as const,
+  buildSettings: (pid: number) => ["buildSettings", pid] as const,
   assignments: (pid: number) => ["assignments", pid] as const,
   notes: (pid: number) => ["notes", pid] as const,
   signals: (pid: number) => ["signals", pid] as const,
@@ -330,6 +336,25 @@ export const useFlowHistory = (pid: number, repositoryId: number | null) =>
       return api.get<FlowHistory>(`/projects/${pid}/flow/history?${q}`);
     },
     getNextPageParam: (last) => last.next_before,
+  });
+/** The build servers; `quick` while the page waits for a new one to connect. */
+export const useBuildServers = (quick: (servers: BuildServer[]) => boolean) =>
+  useQuery({
+    queryKey: qk.buildServers,
+    queryFn: () => api.get<BuildServer[]>("/build-servers"),
+    refetchInterval: (query) => (quick(query.state.data ?? []) ? 2_000 : 15_000),
+  });
+export const useBuildSettings = (pid: number) =>
+  useQuery({ queryKey: qk.buildSettings(pid), queryFn: () => api.get<ProjectBuildSettings>(`/projects/${pid}/builds/settings`), refetchInterval: 30_000 });
+/** The project's builds, unfinished ones first, a page at a time. Pushed as `build.updated`; the poll only covers a missed event. */
+export const useBuilds = (pid: number, enabled: boolean) =>
+  useInfiniteQuery({
+    enabled,
+    queryKey: qk.builds(pid),
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => api.get<Build[]>(`/projects/${pid}/builds?offset=${pageParam}&limit=${FLOW_PAGE}`),
+    getNextPageParam: (last, _pages, offset) => (last.length < FLOW_PAGE ? undefined : offset + FLOW_PAGE),
+    refetchInterval: 60_000,
   });
 /** What promoting a repository's base branch to its release branch would bring now (#129): read from git when the dialog opens. */
 export const usePromotionPreview = (repoId: number, enabled: boolean) =>

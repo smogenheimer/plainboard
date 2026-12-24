@@ -241,6 +241,10 @@ async def update(
         user.session_version += 1
     for key, value in (await permissions.clean(session, limits or {}, user)).items():
         setattr(user, key, value)
+    if is_admin is False or enabled is False:
+        from . import builds as build_service  # it imports this module
+
+        await build_service.settle(session)
     await session.commit()
     return user
 
@@ -256,7 +260,10 @@ async def delete(session: AsyncSession, user: User) -> None:
         await _keeps_an_admin(session, user)
     from . import accounts as account_service  # it imports this module
 
+    from . import builds as build_service
+
     await account_service.delete_owned(session, user)
+    await build_service.user_goes(session, user.id)
     await session.delete(user)
     await session.commit()
 

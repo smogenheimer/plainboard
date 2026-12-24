@@ -24,6 +24,7 @@ from websockets.asyncio.client import connect
 from ..config import get_config
 from ..models import Project
 from ..services.accounts import Where
+from plainboard_protocol.builds import COMMAND_FEATURE
 from plainboard_protocol.tunnel import CLOSE_REFUSED, CLOSE_REPLACED
 
 from .runner_client import RunnerClient
@@ -95,6 +96,11 @@ class Runners:
     def build_min_age(self, runner_id: int | None) -> bool:
         """The runner checks age requirements from DeleteSpec (older runners ignore the field)."""
         return runner_id is None or "build_min_age" in ((self.hello.get(runner_id) or {}).get("features") or [])
+
+    def builds_command(self, project_id: int) -> bool:
+        """Its agents have ``pb-build``; the built-in runner has the app's version."""
+        runner_id = self.runner_id(project_id)
+        return runner_id is None or COMMAND_FEATURE in ((self.hello.get(runner_id) or {}).get("features") or [])
 
     def where(self, project_id: int | None) -> Where:
         """The project's runner, as far as the choice of a subscription goes."""

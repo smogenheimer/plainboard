@@ -12,6 +12,7 @@ import { useShell } from "../layout/shell-context";
 import { GithubTokenField } from "../settings/GithubTokenField";
 import { SecretsEditor } from "../settings/SecretsEditor";
 import { CheckBadge } from "../settings/SettingsDialog";
+import { ProjectBuildsEditor } from "../builds/ProjectBuildsEditor";
 import { MembersEditor } from "./MembersEditor";
 import { ProjectAccounts, allowedAccounts, sameAccounts, useUsableAccounts } from "./ProjectAccounts";
 import { ProjectBudget } from "./ProjectBudget";
@@ -627,6 +628,7 @@ export function ProjectSettings({ onOpenTeam, onDeleted }: { onOpenTeam: () => v
     { id: "issueAutomation", label: t("issueAutomation.label"), description: t("issueAutomation.description"), content: <IssueAutomation projectId={project.id} /> },
     { id: "tools", label: t("tools.title"), description: t("tools.subtitle"), content: <ToolsView embedded /> },
     { id: "runner", label: t("projectRunner.title"), description: t("projectRunner.description"), content: <ProjectRunnerEditor projectId={project.id} isOwner={isOwner} /> },
+    { id: "builds", label: t("projectBuilds.title"), description: t("projectBuilds.description"), content: <ProjectBuildsEditor projectId={project.id} /> },
     { id: "move", label: t("move.label"), description: t("move.description"), content: <ExportProject project={project} /> },
     {
       id: "advanced",

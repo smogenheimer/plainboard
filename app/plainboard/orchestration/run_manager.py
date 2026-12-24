@@ -26,6 +26,7 @@ import re
 import secrets
 import time
 from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -43,6 +44,8 @@ from ..models import (
     Assignment,
     AssignmentStatus,
     Attachment,
+    Build,
+    BuildStatus,
     Comment,
     Conversation,
     Decision,
@@ -66,6 +69,7 @@ from ..models import (
 from ..schemas import AssignmentOut, MessageOut, RunOut, TaskUpdate
 from ..services import agents as agent_service
 from ..services import board as board_service
+from ..services import builds as build_service
 from ..services import cleanup as cleanup_service
 from ..services import decisions as decision_service
 from ..services import docs as docs_service
@@ -232,6 +236,9 @@ class RunManager:
         self._sm = sessionmaker
         self.runner = runner  # the built-in runner: what is the installation's, not a project's
         self.runners = Runners(runner)  # each project's runner (orchestration/runners.py)
+        from .builds import Builds
+
+        self.builds = Builds(self)  # check runs on build servers (#299), for the projects that switched them on
         self.gate = cleanup_service.Gate(self._working)  # starts wait while PlainBoard deletes in their folder (#246)
         self.updates = RunnerUpdates(self)  # external runners update themselves when free
         self.runners.on_connect = lambda _runner_id: self._wake.set()
@@ -2280,7 +2287,7 @@ class RunManager:
                 ),
                 mcp_servers=await mcp_service.specs_for_agent(s, agent),
                 skills=await skill_service.specs_for_agent(s, agent),
-                env={"PLAINBOARD_AGENT": str(agent.id)},  # what the turn leaves running is found by it (_leftovers)
+                env={"PLAINBOARD_AGENT": str(agent.id), **self.builds.agents.environment(project, agent, f"run:{run.id}")},  # what the turn leaves running is found by it (_leftovers)
             )
             return spec, ctx
 
@@ -2846,14 +2853,28 @@ class RunManager:
         """``assignment_id``: the assignment that needs this job's result and stays open until it ends.
         ``env``: more environment variables (an action's options); ``folder``: a folder in the workspace to run in;
         ``action_run_id``: the action run it is (#213)."""
+        key = secrets.token_hex(8)
+        async with self._launched(s, project, agent, command, key, env, folder) as state:
+            # Only now, so that the watcher never looks for a job the runner has not accepted yet.
+            return await job_service.add(s, project.id, agent.id, key, command, state.log_path, assignment_id, action_run_id)
+
+    async def launch(self, s: AsyncSession, project: Project, agent: Agent, command: str, key: str) -> None:
+        """A build of an agent's that no build server takes runs in its workspace (orchestration/builds.py); its job exists."""
+        async with self._launched(s, project, agent, command, key, {"PLAINBOARD_BUILD": key}):  # it has its place: what it starts with pb-build waits for no other
+            pass
+
+    @asynccontextmanager
+    async def _launched(
+        self, s: AsyncSession, project: Project, agent: Agent, command: str, key: str, env: dict[str, str] | None = None, folder: str = ""
+    ) -> AsyncIterator[JobState]:
         self.require_runner()
         values = await settings_service.get_all(s)
         spec = JobSpec(
-            id=secrets.token_hex(8),
+            id=key,
             command=command,
             workspace=workspace_path(project, agent) + (f"/{folder}" if folder else ""),
             credentials=await permissions.credentials(s, project, values),
-            env={**(env or {}), "PLAINBOARD_AGENT": str(agent.id)},
+            env={**(env or {}), "PLAINBOARD_AGENT": str(agent.id), **self.builds.agents.environment(project, agent, f"job:{key}")},
         )
         if not self.runners.ready(project.id):  # at once, not after the connect timeout
             raise ServiceError("Could not start the job: the runner this project runs on is not connected")
@@ -2864,14 +2885,29 @@ class RunManager:
                 state = await self.runners.of(project.id).start_job(spec)
             except RunnerError as exc:
                 raise ServiceError(f"Could not start the job: {exc}") from exc
-            # Only now, so that the watcher never looks for a job the runner has not accepted yet.
-            return await job_service.add(s, project.id, agent.id, spec.id, command, state.log_path, assignment_id, action_run_id)
+            yield state
+
+    async def start_quick_check(self, s: AsyncSession, project: Project, agent: Agent, repo: Repository, head: str, script: str, limit: int, assignment_id: int | None, task_id: int | None) -> Job:
+        """The quick check of a branch that is handed over: on a build server if the project uses them, else ``script`` in
+        the agent's workspace. The job's command is the script either way: what passed is found by it (services/quick_checks.py)."""
+        key = secrets.token_hex(8)
+        state = await self.builds.submit(
+            project, repo, key=key, kind=build_service.QUICK, slot=f"agent-{agent.id}", commit=head, command=repo.quick_check_command.strip(),
+            pack={"workspace": workspace_path(project, agent)}, here={"agent": agent.id, "command": script}, seconds=limit, agent_id=agent.id, task_id=task_id,
+        )  # fmt: skip
+        if state is None:
+            return await self.start_job(s, project, agent, script, assignment_id)
+        return await job_service.add(s, project.id, agent.id, key, script, state.log_path, assignment_id)
 
     async def stop_job(self, s: AsyncSession, job: Job, *, settle: bool = True, by: str = "") -> bool:
         """``by``: a person stopped it in the UI. Its agent reads that with its next turn, so it does not
         hand out the link of a server that is gone."""
         try:
-            if not await self.runners.of(job.project_id).stop_job(job.runner_id):
+            if job.runner_id in self.builds.keys and (build := await build_service.by_key(s, job.runner_id)) is not None:
+                if build.status == BuildStatus.DONE:
+                    return False
+                await self.builds.cancel(s, build, by, tell_job=False)
+            elif not await self.runners.of(job.project_id).stop_job(job.runner_id):
                 return False  # already over: the watcher reports it
         except RunnerError as exc:
             raise ServiceError(f"Could not stop the job: {exc}") from exc
@@ -2945,6 +2981,18 @@ class RunManager:
             redact = secret_service.redactor(secret_service.env(await permissions.secrets(s, project)) if project else {})
             took = timing_service.duration((job.finished_at - job.created_at).total_seconds())  # the agent has no clock: say it
             text = f"{job_service.label(job)} finished with exit code {state.exit_code} after {took}. Log: {job.log_path}\nOutput:\n{redact(state.preview or state.tail)}"
+        await self._tell_job_end(s, job, project, text)
+
+    async def build_without_result(self, s: AsyncSession, build: Build) -> None:
+        """A build ended without saying anything about the code (cancelled, over its time limit): its job, if an agent
+        has one, ends too, and is no failure."""
+        job = await s.scalar(select(Job).where(Job.runner_id == build.key, Job.status == JobStatus.RUNNING))
+        if job is None:
+            return
+        await job_service.finish(s, job, JobStatus.STOPPED if build.end == "stopped" else JobStatus.LOST)
+        await self._tell_job_end(s, job, await s.get(Project, job.project_id), f"{job_service.label(job)} ended without a result, which says nothing about your change. {build.reason} Log: {job.log_path}")
+
+    async def _tell_job_end(self, s: AsyncSession, job: Job, project: Project | None, text: str) -> None:
         timing_service.forget_cache()
         waiter = self._job_waiters.pop(job.id, None)
         waiter_run = self._job_waiter_runs.pop(job.id, None)

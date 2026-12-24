@@ -6,6 +6,7 @@ from ..config import get_config
 from ..models import ProjectRole
 from ..schemas import MemberIn, MemberOut, OwnerChangeOut, MentionsOut, MentionsRead, PersonOut, UserCreate, UserOut, UserUpdate
 from ..services import accounts as account_service
+from ..services import builds as build_service
 from ..services import mentions as mention_service
 from ..services import oidc, ownership
 from ..services import permissions
@@ -79,8 +80,15 @@ async def unlink_user(user_id: int, session: Session) -> None:
 
 
 @router.delete("/users/{user_id}", status_code=204)
-async def delete_user(user_id: int, session: Session) -> None:
-    await user_service.delete(session, await user_service.get(session, user_id))
+async def delete_user(user_id: int, session: Session, runs: Runs) -> None:
+    user = await user_service.get(session, user_id)
+    own = await build_service.owned(session, user_id)
+    for server_id in own:
+        await runs.builds.server_goes(server_id)
+    await user_service.delete(session, user)
+    for server_id in own:
+        runs.builds.servers.forget(server_id)
+    runs.builds.changed()
 
 
 @router.get("/projects/{project_id}/members", response_model=list[MemberOut])
@@ -102,22 +110,29 @@ async def owner_preview(project_id: int, user_id: int, session: Session, who: Wh
 async def change_owner(project_id: int, user_id: int, session: Session, who: Who, runs: Runs) -> list[MemberOut]:
     await ownership.change(session, await project_service.get(session, project_id), who.user, user_id)
     runs.recheck()  # another owner's limit of members at work
+    runs.builds.changed()
     return await list_members(project_id, session)
 
 
 @router.put("/projects/{project_id}/members/{user_id}", response_model=list[MemberOut])
-async def set_member(project_id: int, user_id: int, body: MemberIn, session: Session) -> list[MemberOut]:
+async def set_member(project_id: int, user_id: int, body: MemberIn, session: Session, runs: Runs) -> list[MemberOut]:
     await project_service.get(session, project_id)
     await user_service.set_member(session, project_id, user_id, body.role)
     if body.role == ProjectRole.VIEWER:  # only watching: what they gave the project goes with them
         await account_service.leave(session, project_id, user_id)
+        await build_service.settle(session)
+        await session.commit()
+        runs.builds.changed(user_id)
     return await list_members(project_id, session)
 
 
 @router.delete("/projects/{project_id}/members/{user_id}", response_model=list[MemberOut])
-async def remove_member(project_id: int, user_id: int, session: Session) -> list[MemberOut]:
+async def remove_member(project_id: int, user_id: int, session: Session, runs: Runs) -> list[MemberOut]:
     await user_service.remove_member(session, project_id, user_id)
     await account_service.leave(session, project_id, user_id)
+    await build_service.settle(session)
+    await session.commit()
+    runs.builds.changed(user_id)
     return await list_members(project_id, session)
 
 

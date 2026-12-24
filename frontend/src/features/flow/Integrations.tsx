@@ -2,8 +2,9 @@ import clsx from "clsx";
 import { ArrowRight, Check } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useTaskFlow } from "../../api/queries";
+import { exactTime } from "../../lib/format";
 import { useSince } from "../../lib/time";
-import { clock, elapsedOf, typicalOf, useFlowModel } from "./flow";
+import { clock, elapsedOf, startOf, typicalOf, useFlowModel, waits } from "./flow";
 import { Branch, Held, Mark, Progress } from "./parts";
 
 /** The ticket's branches on their way to the base branch, as steps: handed over, check failed, repair, checked, landed. */
@@ -44,6 +45,7 @@ export function FlowTicket({ taskId }: { taskId: number }) {
                     <span className={clsx(s.state === "todo" ? "text-fg-3" : s.state === "now" || s.key === "failed" ? "font-semibold" : "text-fg-2")}>
                       {t(`flow.step.${s.key}`)}
                       {s.key === "checking" && s.state === "done" && train && train.check_seconds > 0 && <span className="font-normal text-fg-3"> · {clock(train.check_seconds)}</span>}
+                      {s.key === "checking" && s.state === "todo" && train && m && waits(train) && <span className="font-normal"> · {startOf(train, m.now, t)}</span>}
                       {s.detail && <span className="font-normal text-fg-3"> · {s.detail}</span>}
                     </span>
                     <span className="text-fg-3">{s.at ? since(s.at) : ""}</span>
@@ -120,10 +122,12 @@ export function FlowSide({ onOpen, variant, compact = false, bare = false, gone 
   const m = useFlowModel();
   if (!m || m.live.repositories.length === 0) return null;
   const { live } = m;
-  const train = live.trains[0];
+  const train = live.trains.find((x) => !waits(x)) ?? live.trains[0];
+  const time = train && (waits(train) ? startOf(train, m.now, t) : clock(elapsedOf(train, m.now)));
+  const short = train && waits(train) && train.starts_at ? t("flow.side.startsAt", { time: exactTime(train.starts_at) }) : time;
   const waiting = live.branches.filter((b) => b.status === "waiting").length;
   const repairing = live.branches.filter((b) => b.status === "repairing").length;
-  const typical = train ? typicalOf(m.repoOf(train.repository_id)) : null;
+  const typical = train && !waits(train) ? typicalOf(m.repoOf(train.repository_id)) : null;
   if (!train && !waiting && !repairing) return variant === "strip" ? null : (
     <section className="flex shrink-0 flex-col px-3.5">
       <h2 className="caps shrink-0 rule-b pb-1.5">{t("flow.side.title")}</h2>
@@ -138,7 +142,7 @@ export function FlowSide({ onOpen, variant, compact = false, bare = false, gone 
         <ArrowRight className="size-3.5 text-fg-3" />
         {train && (
           <span className="font-semibold text-fg">
-            {t("flow.train", { n: train.id })} · {clock(elapsedOf(train, m.now))}
+            {t("flow.train", { n: train.id })} · {time}
             {typical ? ` / ~${clock(typical)}` : ""}
           </span>
         )}
@@ -151,11 +155,11 @@ export function FlowSide({ onOpen, variant, compact = false, bare = false, gone 
       {train && (
         <div className="border-b border-line py-[7px]">
           <div className="flex items-baseline gap-2">
-            <span className="mk mk-run" />
+            <span className={waits(train) ? "mk mk-plan" : "mk mk-run"} />
             <span className="flex-1 truncate">
-              {t("flow.train", { n: train.id })} · {t("flow.branches", { count: train.size })}
+              {t("flow.train", { n: train.id })}{waits(train) ? "" : ` · ${t("flow.branches", { count: train.size })}`}
             </span>
-            <span className="text-fg-2">{clock(elapsedOf(train, m.now))}</span>
+            <span className="shrink-0 text-fg-2">{short}</span>
           </div>
           {typical && <Progress elapsed={elapsedOf(train, m.now)} typical={typical} className="mt-1.5" />}
         </div>
@@ -177,11 +181,11 @@ export function FlowSide({ onOpen, variant, compact = false, bare = false, gone 
   // Little height: one line, the train if there is one, else what waits. The full block stays as an invisible probe to measure against.
   const one = train ? (
     <p className="flex items-baseline gap-2 border-b border-line py-[7px]">
-      <span className="mk mk-run" />
+      <span className={waits(train) ? "mk mk-plan" : "mk mk-run"} />
       <span className="flex-1 truncate">
-        {t("flow.train", { n: train.id })} · {t("flow.branches", { count: train.size })}
+        {t("flow.train", { n: train.id })}{waits(train) ? "" : ` · ${t("flow.branches", { count: train.size })}`}
       </span>
-      <span className="text-fg-2">{clock(elapsedOf(train, m.now))}</span>
+      <span className="shrink-0 text-fg-2">{short}</span>
     </p>
   ) : (
     <p className="flex items-baseline gap-2 border-b border-line py-[7px]">

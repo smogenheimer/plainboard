@@ -81,6 +81,7 @@ SETTINGS: dict[str, SettingDef] = {
     "attachment_retention_min_mb": SettingDef(0),  # only files from this size; 0: all
     # An external runner updating itself waits this long at most for running turns, jobs and check runs, then restarts (services/runner_update.py).
     "runner_update_drain_seconds": SettingDef(300),
+    "builds_on_runner": SettingDef(2),  # builds each runner takes at once when no build server is usable (services/builds.py)
     "tool_details_floor": SettingDef(0, managed=True),  # message id up to which tool messages were looked at
     "checks_growth_percent": SettingDef(30),  # check runs this much slower than their baseline: the manager has them made faster
     "checks_cooldown_days": SettingDef(7),  # not again within this after it was told or its ticket was done, unless clearly slower

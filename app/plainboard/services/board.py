@@ -547,6 +547,8 @@ LONG_JOB_SECONDS = 2 * 3600  # an assignment waiting this long for one job may b
 async def in_flight(session: AsyncSession, project_id: int, now: datetime | None = None) -> tuple[list[str], int]:
     """Open assignments and branches on their way to the base branch, one line each, and how many more there are. The
     manager gets this on every turn: what is already ordered comes from here, not from its memory."""
+    from . import landings as landing_service
+
     now = now or utcnow()
     names = await agent_names(session, project_id)
     assignments = list(await session.scalars(select(Assignment).where(Assignment.project_id == project_id, Assignment.status.in_(OPEN_ASSIGNMENT_STATUSES)).order_by(Assignment.id)))
@@ -610,6 +612,12 @@ async def in_flight(session: AsyncSession, project_id: int, now: datetime | None
             lands = "PlainBoard lands it"
         name = truncate(landing.title, 160) if (landing.title or "").startswith(f"{landing.branch} carrying ") else truncate(landing.branch, 60)
         lines.append(f'- Branch {name}{ticket}, {author}: {state}; {lands}')
+    for train in await session.scalars(select(Train).where(Train.project_id == project_id, Train.status == TrainStatus.WAITING).order_by(Train.id)):
+        repo = await session.get(Repository, train.repository_id)
+        due = await landing_service.waiting_due(session, repo, train)
+        start = f"starts in {duration((due - now).total_seconds())} ({due:%H:%M} UTC)" if due is not None and due > now else "starts next"
+        landed = f"{train.size} landed branch{'es' if train.size != 1 else ''}"
+        lines.insert(0, f"- Check run of {train.base} in {repo.name} for {landed}: waits on purpose (at most one every {repo.check_interval_minutes} min), {start} with everything landed by then; nothing to do")
     return lines[:IN_FLIGHT_LINES], max(len(lines) - IN_FLIGHT_LINES, 0)
 
 

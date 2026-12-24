@@ -12,6 +12,7 @@ from ..security import decrypt, encrypt
 from . import accounts as account_service
 from . import agents as agent_service
 from . import board as board_service
+from . import builds as build_service
 from . import customer_texts
 from . import ideas as idea_service
 from . import issue_links
@@ -320,6 +321,7 @@ async def _delete(session: AsyncSession, project: Project, runner, files: bool) 
     attachments = (await session.scalars(select(Attachment).where(Attachment.project_id == project.id))).all()
     files = [storage_path(a) for a in attachments]
     peers = await issue_links.project_goes(session, project.id)
+    await build_service.project_goes(session, project.id)
     await session.delete(project)
     await session.commit()
     for peer in peers:
