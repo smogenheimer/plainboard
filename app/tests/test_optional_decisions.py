@@ -16,7 +16,7 @@ OPTIONS = [{"label": "Wait for the change"}, {"label": "Release now"}]
 def ask(client, pid: int, *, status: str = "in_progress", **args) -> dict:
     """A ticket with a decision the manager asked for. Returns the ticket."""
     ticket = client.post(f"/api/projects/{pid}/tasks", json={"title": "Next beta", "status": status}).json()
-    args = {"task_number": ticket["number"], "question": "Wait or release?", "options": OPTIONS, **args}
+    args = {"task_number": ticket["number"], "question": "Wait or release?", "options": OPTIONS, "no_evidence_reason": "A question of timing", **args}  # the fork asks for evidence (#20)
     chat(client, manager_of(client, pid)["id"], f"TOOL request_decision {json.dumps(args)}")
     wait_for(lambda: idle(client, pid))
     return client.get(f"/api/tasks/{ticket['id']}").json()

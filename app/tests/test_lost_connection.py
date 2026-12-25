@@ -101,7 +101,8 @@ def ran_once(client, pid: int, dev: dict, task: dict) -> None:
 
 
 # After the first commits, in the middle, and as the last thing before the runner gets the turn.
-STEPS = pytest.mark.parametrize("module, name", [(inbox, "consume"), (timing, "cached_overview"), (mcp, "specs_for_agent")])
+# The fork takes the updates with consume_items: it keeps the items to give them back (kept_back).
+STEPS = pytest.mark.parametrize("module, name", [(inbox, "consume_items"), (timing, "cached_overview"), (mcp, "specs_for_agent")])
 
 
 @STEPS
