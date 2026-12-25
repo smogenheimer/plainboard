@@ -1,8 +1,12 @@
 import type { Conversation, Message } from "./types";
 
+/** Pages fetched to close the gap for someone at the end of the chat. */
+const SMALL_GAP = 2;
+
 /** What a refetch of the chat's newest page makes of the messages already there. `before`: those there
  * when it was asked for, so what came in or changed meanwhile is newer than the answer. `keep`: someone reads
- * further up. The older messages stay in one piece then: the ones missed in between are fetched too (`older`). */
+ * further up. The older messages stay in one piece then: the ones missed in between are fetched too (`older`).
+ * Otherwise they are only for a small gap: someone may start to scroll up before the answer is on screen. */
 export async function mergeNewest(
   fresh: Conversation,
   before: Message[],
@@ -12,9 +16,11 @@ export async function mergeNewest(
 ): Promise<Conversation> {
   let messages = fresh.messages;
   let hasMore = fresh.has_more;
+  let pages = 0;
   const joins = () => !!current()?.messages.some((m) => m.id === messages[0]?.id);
-  while (messages.length && hasMore && current()?.id === fresh.id && keep() && !joins() && messages[0].id > (current()?.messages[0]?.id ?? Infinity)) {
+  while (messages.length && hasMore && current()?.id === fresh.id && (keep() || pages < SMALL_GAP) && !joins() && messages[0].id > (current()?.messages[0]?.id ?? Infinity)) {
     const page = await older(messages[0].id);
+    pages += 1;
     messages = [...page.messages, ...messages];
     hasMore = page.has_more;
     if (!page.messages.length) break;

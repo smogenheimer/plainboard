@@ -29,12 +29,11 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from plainboard_protocol import CompletionSpec, Credentials, ProviderInfo, RunSpec, ToolBridgeSpec, WorkspaceSpec
+from plainboard_protocol import CompletionSpec, ProviderInfo, RunSpec, ToolBridgeSpec, WorkspaceSpec
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import get_config
 from ..models import DocRelease, DocSite, Project, Run, RunStatus, RunTrigger, utcnow
-from ..security import decrypt
 from ..services import accounts as account_service
 from ..services import agents as agent_service
 from ..services import docs as docs_service
@@ -49,7 +48,8 @@ from ..services.errors import NotFound, ServiceError
 from ..services.util import truncate
 from ..tools import docs_assistant as assistant_tools
 from ..tools import registry
-from . import questions
+from . import question_check, questions
+from .question_check import CheckSetup
 
 if TYPE_CHECKING:
     from .run_manager import RunContext, RunManager
@@ -63,20 +63,6 @@ PING_SECONDS = 15.0
 SEND_SECONDS = 0.2  # the answer so far goes out at most this often
 FOLDER = ".docs-assistant"  # the empty workspace of a site without the code switch
 MAX_CHATS = 5000
-
-
-@dataclass
-class CheckSetup:
-    """How this question is checked (#226): the site's settings when it was asked."""
-
-    mode: str  # "model" | "jev"
-    threshold: float
-    fail_open: bool
-    model: str = ""
-    credentials: Credentials | None = None
-    account_key: str | None = None
-    key: str = ""  # Jev AI's, decrypted; never shown
-    problem: str = ""  # why it cannot run: the check fails
 
 
 @dataclass
@@ -151,29 +137,13 @@ class DocsAssistant:
         return provider, model, site.assistant_effort or None
 
     async def _check_setup(self, s: AsyncSession, site: DocSite, provider: str, manager, where, values: dict) -> CheckSetup | None:
-        """The site's check of this question, None when it has none. What keeps it from running is its ``problem``."""
+        """The site's check of this question, None when it has none."""
         if site.assistant_check not in ("model", "jev"):
             return None
-        setup = CheckSetup(mode=site.assistant_check, threshold=site.assistant_check_threshold, fail_open=site.assistant_check_fail_open)
-        if setup.mode == "jev":
-            setup.model = docs_check.JEV_MODEL
-            setup.key = decrypt(site.assistant_check_key_enc) if site.assistant_check_key_enc else ""
-            if not setup.key:
-                setup.problem = "No Jev AI key is stored for the site"
-            return setup
-        setup.model = site.assistant_check_model
-        if not setup.model:
-            try:
-                catalog = await account_service.catalog(s, await self.runs.runner.providers())
-            except Exception:
-                catalog = []
-            setup.model = questions.default_model(provider, catalog)
-        account = await account_service.pick(s, provider, manager, None, model=setup.model, fresh=True, where=where)
-        if account is None and (why := await account_service.shut_out(s, provider, manager) or await account_service.not_signed_in(s, provider, manager, where)):
-            setup.problem = f"The check model cannot run: {why}"
-        setup.credentials = settings_service.credentials(values, account=account_service.fields(account))
-        setup.account_key = account.key if account else None
-        return setup
+        return await question_check.setup(
+            self.runs, s, mode=site.assistant_check, threshold=site.assistant_check_threshold, fail_open=site.assistant_check_fail_open,
+            model=site.assistant_check_model, key_enc=site.assistant_check_key_enc, whose="the site", provider=provider, manager=manager, where=where, values=values,
+        )  # fmt: skip
 
     async def _check(self, chat: Chat, provider: str, question: str) -> Checked:
         """Checks the question; never raises but for a cancel. A failure is the outcome's ``error``."""

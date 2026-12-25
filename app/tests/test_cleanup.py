@@ -149,7 +149,7 @@ def test_a_failed_cleanup_run_is_tried_again_and_the_manager_hears_it_once_witho
         CleanupCandidate(path="/home/agent/fw-jobs", what="home", bytes=26 * GB, safety="unsure", why="fw-jobs/run.log is not in a clone"),
     ]
     cleanups = client.app_ref.state.cleanup.cleanups
-    assert _tick(client) == storage.FAST_SECONDS
+    assert _tick(client) == storage.ALERT_SECONDS
     client.portal.call(cleanups.wait)
     assert not getattr(fake, "cleanups", [])  # below the emergency level nothing goes by itself
     (note,) = [t for t in _inbox(client, manager["id"]) if "Disk space" in t]
@@ -210,39 +210,133 @@ def test_near_full_safe_things_go_by_themselves_and_the_manager_hears_what(clien
     wait_for(lambda: idle(client, pid))
     fake = client.app_ref.state.runner
     fake.machine_usage = MachineUsage(volumes=[_volume(98)])
-    fake.cleanup_result = CleanupResult(freed=10 * GB, items=[CleanedItem(path=f"/workspaces/{slug}/gone", what="folder", bytes=10 * GB)])
+    went = CleanupResult(freed=10 * GB, items=[CleanedItem(path=f"/workspaces/{slug}/gone", what="folder", bytes=10 * GB)])
+    fake.urgent = _once(went)
     _tick(client)
-    (spec,) = fake.cleanups
-    assert spec.level == "soft" and spec.need == 18 * GB  # down to the target
+    assert all(s.urgent and len(s.folders) <= 1 for s in fake.cleanups) and all(t.urgent for t in fake.trims)  # step by step, nothing measured
+    assert fake.cleanups[0].level == "soft" and fake.cleanups[0].need == 18 * GB  # down to the target
     manager = agents_by_slug(client, pid)["manager"]
     (prompt,) = [t for t in _inbox(client, manager["id"]) if "PlainBoard deleted by itself" in t]
     assert f"/workspaces/{slug}/gone (folder) 10.0 GB" in prompt and "Now about 88 % used" in prompt and "Disk space: 88 % used" in prompt
     assert "Nothing of your project can go now by the safety rules: no cleanup run." in prompt and not _told(fake, "Disk space")  # no turn for it
     (done,) = client.get("/api/usage").json()["cleanups"]
     assert done["level"] == "emergency" and done["freed"] == 10 * GB
-    _tick(client, utcnow() + timedelta(minutes=5))
-    assert len(fake.cleanups) == 1  # not again within the hour
+    rounds = len(fake.cleanups)
+    _tick(client, utcnow() + timedelta(minutes=1))
+    assert len(fake.cleanups) > rounds  # still that full: again at the next look
+    rounds = len(fake.cleanups)
+    _tick(client, utcnow() + timedelta(minutes=2))
+    assert len(fake.cleanups) == rounds  # nothing could go: a little later ...
+    fake.urgent = _once(went)
+    _tick(client, utcnow() + timedelta(minutes=7))
+    assert len(fake.cleanups) > rounds  # ... but not only after an hour
+    assert len([t for t in _inbox(client, manager["id"]) if "Disk space" in t]) == 1  # the notice only once an hour, what went each time
+    assert len([t for t in _inbox(client, manager["id"]) if "PlainBoard deleted by itself" in t]) == 2
 
+    rounds = len(fake.cleanups)
     assert client.put("/api/settings", json={"values": {"cleanup": False}}).status_code < 300
     _tick(client, utcnow() + timedelta(hours=2))
-    assert len(fake.cleanups) == 1  # switched off
+    assert len(fake.cleanups) == rounds  # switched off
+
+
+def _once(result):
+    """The first urgent step frees that, the others nothing."""
+    results = [result]
+
+    async def urgent(spec):
+        return results.pop() if results else CleanupResult()
+
+    return urgent
+
+
+def test_the_emergency_starts_while_a_listing_never_returns_and_while_another_cleanup_or_folder_hangs(client, project):
+    import asyncio
+
+    pid, slug = project["id"], project["slug"]
+    other = client.post("/api/projects", json={"name": "Other Project", "description": "Someone else's"}).json()
+    wait_for(lambda: idle(client, pid) and idle(client, other["id"]))
+    fake, watcher, gate = client.app_ref.state.runner, client.app_ref.state.cleanup, client.app_ref.state.runs.gate
+    mine, theirs = f"/workspaces/{slug}/manager", f"/workspaces/{other['slug']}/manager"
+    real = fake.cleanup_candidates
+
+    async def scenario():
+        never, listing, freed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def hangs(spec):
+            listing.set()
+            await never.wait()
+
+        async def urgent(spec):
+            if [f.path for f in spec.folders] != [theirs]:
+                return CleanupResult(skipped=["a cleanup runs already"]) if not spec.folders else CleanupResult()
+            freed.set()
+            return CleanupResult(freed=GB, items=[CleanedItem(path=f"{theirs}/repo/target", what="build", bytes=GB)])
+
+        fake.cleanup_candidates, fake.urgent = hangs, urgent
+        start = utcnow()
+        fake.machine_usage = MachineUsage(volumes=[_volume(90)])
+        assert await asyncio.wait_for(watcher.look(start), 5) == storage.ALERT_SECONDS
+        await asyncio.wait_for(listing.wait(), 5)  # the sweep's listing hangs from now on
+        fake.machine_usage = MachineUsage(volumes=[_volume(98)])
+        async with gate.closed([mine]):  # a deletion hangs in one folder
+            assert await asyncio.wait_for(watcher.look(start + timedelta(minutes=1)), 5) == storage.ALERT_SECONDS
+            await asyncio.wait_for(freed.wait(), 5)
+        assert round(storage.TREND.forecast().percent) == 98
+        assert mine not in {f.path for s in fake.cleanups for f in s.folders}
+        never.set()
+        fake.cleanup_candidates = real
+        await asyncio.wait_for(asyncio.gather(*watcher._tasks.values()), 10)
+        assert None not in watcher._emergency_after  # the runner and a folder were taken: again at the next look
+        before = len(fake.cleanups)
+        await watcher.tick(start + timedelta(minutes=2))
+        assert mine in {f.path for s in fake.cleanups[before:] for f in s.folders}
+
+    client.portal.call(scenario)
+
+
+def test_an_emergency_step_that_hangs_ends_neither_the_round_nor_the_next_one(client, project, monkeypatch):
+    import asyncio
+
+    pid, slug = project["id"], project["slug"]
+    wait_for(lambda: idle(client, pid))
+    fake, watcher, gate = client.app_ref.state.runner, client.app_ref.state.cleanup, client.app_ref.state.runs.gate
+    monkeypatch.setattr(storage, "EMERGENCY_ROUND", 0.3)
+    fake.machine_usage = MachineUsage(volumes=[_volume(98)])
+    folder = f"/workspaces/{slug}/manager"
+
+    async def scenario():
+        never = asyncio.Event()
+
+        async def urgent(spec):
+            if spec.folders:
+                await never.wait()
+                return CleanupResult(freed=GB, items=[CleanedItem(path=f"{folder}/repo/target", what="build", bytes=GB)])
+            return CleanupResult()
+
+        fake.urgent = urgent
+        await asyncio.wait_for(watcher.tick(utcnow()), 10)
+        assert gate.held(folder)  # no turn starts there while the runner may still delete
+        before = len(fake.cleanups)
+        await asyncio.wait_for(watcher.tick(utcnow() + timedelta(minutes=1)), 10)
+        assert len(fake.cleanups) > before
+        steps = list(watcher._steps)
+        never.set()
+        await asyncio.wait_for(asyncio.gather(*steps), 10)
+        assert not gate.held(folder)
+
+    client.portal.call(scenario)
+    assert any(c["freed"] == GB for c in client.get("/api/usage").json()["cleanups"])  # logged all the same
 
 
 def test_a_busy_agents_folder_is_left_to_the_manager(client, project):
     pid, slug = project["id"], project["slug"]
     wait_for(lambda: idle(client, pid))
     manager = agents_by_slug(client, pid)["manager"]
-
-    async def running_job() -> None:
-        async with sessionmaker()() as s:
-            s.add(Job(project_id=pid, agent_id=manager["id"], runner_id="j-busy", command="cargo build"))
-            await s.commit()
-
-    client.portal.call(running_job)
+    _job(client, manager["id"], pid)
     fake = client.app_ref.state.runner
     fake.machine_usage = MachineUsage(volumes=[_volume(98)])
     _tick(client)
-    assert f"/workspaces/{slug}/manager" not in {f.path for f in fake.cleanups[-1].folders}  # the emergency cleanup leaves it alone
+    assert f"/workspaces/{slug}/manager" not in {f.path for s in fake.cleanups for f in s.folders}  # the emergency cleanup leaves it alone
     assert next(f for f in fake.candidate_specs[-1].folders if f.path == f"/workspaces/{slug}/manager").busy  # the manager sees it, marked busy
 
 
@@ -343,7 +437,7 @@ def test_the_manager_lists_and_deletes_only_his_projects_data_by_the_safety_rule
     refused = f"Refused, not in your project's folders (only its own data can be deleted; give the paths as list_cleanup shows them): {theirs}, {shared}, /etc."
     assert refused in first and f"{gone}: gone already" in first  # in its own folders, but no candidate (any more): the runner says why
     assert forced.startswith(f"Deleted 9.0 GB: {workdir} 6.0 GB, {busy}") and f"{kept}: keep" in forced and f"{theirs}, {shared}." in forced  # force changes nothing about whose it is
-    assert [d.paths for d in fake.deletes] == [[safe, busy, kept, gone], [workdir, busy, kept]]
+    assert [d.paths for d in fake.deletes] == [[safe, busy, gone], [kept], [workdir, busy], [kept]]
     assert next(f for f in fake.candidate_specs[-1].folders if f.path == f"/workspaces/{slug}/manager").clones is not None  # extra work folders are offered
     assert any(c.path == theirs for c in fake.candidates)
 
@@ -459,7 +553,7 @@ def test_the_regular_cleanup_keeps_the_disk_small_below_the_target_and_the_manag
     assert spec.tmp_days == storage.TMP_DAYS and not spec.folders  # logs, old cache files, temp leftovers: no agent folder
     (trim,) = fake.trims
     assert trim.need == storage.ROUTINE_TRIM and trim.large == storage.TRIM_LARGE  # whatever the disk
-    assert [d.paths for d in fake.deletes] == [[gone, extra]]  # the build output's agent worked just now: it stays for now
+    assert [d.paths for d in fake.deletes] == [[gone], [extra]]  # folder by folder; the build output's agent worked just now: it stays for now
     assert not any(d.force for d in fake.deletes)
     (note,) = [t for t in _inbox(client, manager["id"]) if "Regular cleanup" in t]
     assert f"{gone} 4.0 GB" in note and f"{extra} 3.0 GB" in note and f"/tmp/{slug}-parity1 1.0 GB" in note
@@ -750,16 +844,99 @@ def test_near_full_build_outputs_of_a_member_at_work_go_in_the_gap_after_its_job
     gate = client.app_ref.state.runs.gate
     target = f"/workspaces/{slug}/manager/repo/target"
     fake.machine_usage = MachineUsage(volumes=[_volume(98)])
-    fake.candidates = [CleanupCandidate(path=target, what="build", bytes=30 * GB, safety="busy", unused=True, modified=time.time())]
+    folder = f"/workspaces/{slug}/manager"
+
+    async def urgent(spec):
+        if not spec.folders:
+            return CleanupResult()
+        return CleanupResult(freed=30 * GB, items=[CleanedItem(path=target, what="build", bytes=30 * GB)])
+
+    fake.urgent = urgent
     job = _job(client, manager["id"], pid)
     _tick(client)
-    assert f"/workspaces/{slug}/manager" not in {f.path for f in fake.cleanups[-1].folders}  # the emergency cleanup leaves it alone
-    assert not [d for d in getattr(fake, "deletes", []) if target in d.paths]  # nothing stops the job
-    assert gate.drains[f"/workspaces/{slug}/manager"].paths == [target]  # it waits for the gap
+    assert folder not in {f.path for s in fake.cleanups for f in s.folders}  # nothing stops the job
+    assert folder in gate.drains  # it waits for the gap
 
     _end_job(client, job)
     _tick(client, utcnow() + timedelta(minutes=5))  # the job ended: the gap
-    assert [(d.paths, d.force) for d in fake.deletes if target in d.paths] == [([target], True)] and not gate.drains
+    (spec,) = [s for s in fake.cleanups if s.folders]
+    assert (spec.level, spec.folders[0].path, spec.folders[0].locked) == ("hard", folder, False) and not gate.drains
     (note,) = [t for t in _inbox(client, manager["id"]) if "in the gap before its next turn or job" in t]
     assert f"{target} 30.0 GB" in note and "No work stopped" in note
-    assert client.get("/api/usage").json()["cleanups"][0]["level"] == "gap"
+    assert "gap" in [c["level"] for c in client.get("/api/usage").json()["cleanups"]]
+
+
+@pytest.mark.parametrize("first", ["gap", "round"])
+def test_the_gap_and_the_emergency_round_never_clean_the_same_folder_twice(client, project, monkeypatch, first):
+    import asyncio
+
+    monkeypatch.setattr(storage, "EMERGENCY_AT_ONCE", 1)
+    pid, slug = project["id"], project["slug"]
+    wait_for(lambda: idle(client, pid))
+    manager = agents_by_slug(client, pid)["manager"]
+    fake, watcher, gate = client.app_ref.state.runner, client.app_ref.state.cleanup, client.app_ref.state.runs.gate
+    fake.machine_usage = MachineUsage(volumes=[_volume(98)])
+    folder = f"/workspaces/{slug}/manager"
+    job = _job(client, manager["id"], pid)
+    _tick(client)
+    assert folder in gate.drains
+    _end_job(client, job)
+    at_once, real_idle = [], gate.idle
+
+    async def scenario():
+        cleaned = asyncio.Event()
+
+        async def urgent(spec):
+            if not spec.folders:  # the round's first step: held until the gap is over
+                if first == "gap":
+                    await asyncio.wait_for(cleaned.wait(), 5)
+                    while gate.held(folder):
+                        await asyncio.sleep(0.01)
+                return CleanupResult()
+            assert gate.held(folder) and not at_once
+            at_once.append(folder)
+            await asyncio.sleep(0.05)
+            at_once.clear()
+            cleaned.set()
+            return CleanupResult(freed=2 * GB, items=[CleanedItem(path=f"{folder}/repo/target", what="build", bytes=2 * GB)])
+
+        async def idle_later():
+            await asyncio.wait_for(cleaned.wait(), 5)
+            await real_idle()
+
+        fake.urgent = urgent
+        if first == "round":
+            monkeypatch.setattr(gate, "idle", idle_later)
+        await watcher.tick(utcnow() + timedelta(minutes=5))
+
+    client.portal.call(scenario)
+    assert [f.path for s in fake.cleanups for f in s.folders] == [folder] and not gate.drains
+    assert [c["level"] for c in client.get("/api/usage").json()["cleanups"] if c["freed"]] == ["gap"]
+
+
+def test_a_listing_on_a_busy_machine_says_that_it_still_measures_or_how_old_it_is():
+    import asyncio
+
+    import httpx
+    from plainboard_protocol import CandidatesSpec
+
+    from plainboard.orchestration.runner_client import RunnerClient, RunnerError
+
+    def still_looking(request):
+        return httpx.Response(503, json={"detail": "Still looking through the folders (3 of 60 done)"})
+
+    def times_out(request):
+        raise httpx.ReadTimeout("")
+
+    for answer, text in ((still_looking, "3 of 60 done"), (times_out, "still measuring")):
+        client = RunnerClient("http://runner", transport=httpx.MockTransport(answer))
+        with pytest.raises(RunnerError, match=text) as failed:
+            asyncio.run(client.cleanup_candidates(CandidatesSpec(wait=1)))
+        assert "unreachable" not in str(failed.value)
+
+    project = Project(id=1, name="Own", slug="own")
+    old = CleanupCandidate(path="/workspaces/own/dev/repo/target", what="build", bytes=GB, safety="safe", measured=time.time() - 7200, looked=time.time() - 1800)
+    listed = storage.Listing([storage.Item(old, 1)], [project], [], set(), MachineUsage(), [])
+    assert "this is an earlier look, 30 min ago" in storage.tool_listing(listed, project, None, SETTINGS)
+    old.looked = time.time()
+    assert "earlier look" not in storage.tool_listing(listed, project, None, SETTINGS)

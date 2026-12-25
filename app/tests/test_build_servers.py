@@ -26,6 +26,7 @@ from plainboard.orchestration.build_servers import BuilderClient
 from plainboard.orchestration.builds import Builds
 from plainboard.orchestration.runner_client import RunnerError, RunnerUnavailable
 from plainboard.orchestration.tunnel import Tunnel, TunnelClosed
+from plainboard.services import board as board_service
 from plainboard.services import builds as build_service
 from plainboard.services.builds import Running, Server, Waiting, choose
 
@@ -131,6 +132,12 @@ def test_the_runner_is_the_last_resort_with_few_places():
     full = [Running(9, 1, 32000, 8, (1, "x"))]
     assert choose([wait(1, 1)], [BOX], full, {}, {"built-in": 2}).start == {}  # a server that is only full is waited for
     assert choose([wait(1, 1, must=True)], [BOX], [], {}, {"built-in": 2}).start == {1: None}
+
+
+def test_places_on_the_runner_take_turns_between_projects():
+    many = [wait(i, 1, (), waited=100 - i) for i in range(4)]
+    out = choose([*many, wait(9, 2, ())], [], [], {2: 30.0}, {"built-in": 1})
+    assert out.start == {0: None} and out.places == {9: (1, 4), 1: (2, 4), 2: (3, 4), 3: (4, 4)}
 
 
 # --- in the app ---------------------------------------------------------------------------------
@@ -253,6 +260,7 @@ class Farm:
         async def once() -> None:
             self.builds._later.clear()
             self.builds._asked.clear()
+            self.builds.watch.looked = -1e9
             await self.builds.tick(wait=True)
             await asyncio.gather(*self.builds._giving.values())
 
@@ -1040,3 +1048,142 @@ def test_a_server_cannot_fill_the_apps_memory_with_what_nobody_reads():
             tunnel.feed(frame)
 
     asyncio.run(run())
+
+
+# --- no build server is left, and the manager hears it (#317) -------------------------------------
+
+
+class Watched:
+    """What the manager was told about the project's build servers, with clocks that can be moved on."""
+
+    def __init__(self, client, farm: Farm, pid: int) -> None:
+        self.client, self.farm, self.pid = client, farm, pid
+
+    def later(self, seconds: float) -> None:
+        self.farm.look()
+        watch = self.farm.builds.watch
+        watch._without = {k: (at - seconds, since) for k, (at, since) in watch._without.items()}
+        watch._with = {k: at - seconds for k, at in watch._with.items()}
+        self.farm.look()
+
+    def told(self) -> list[str]:
+        async def texts() -> list[str]:
+            async with sessionmaker()() as s:
+                q = select(InboxItem.text).join(Agent, Agent.id == InboxItem.agent_id).where(Agent.project_id == self.pid, Agent.is_manager).order_by(InboxItem.id)
+                return [t for t in await s.scalars(q) if "usable build server" in t]
+
+        return self.client.portal.call(texts)
+
+
+@pytest.fixture
+def watched(client, project, farm) -> Watched:
+    return Watched(client, farm, project["id"])
+
+
+def test_the_manager_hears_once_that_no_server_is_left_and_once_that_one_is_back(client, watched):
+    farm, pid = watched.farm, watched.pid
+    first, _ = farm.add("Big \n box")
+    second, _ = farm.add("Small box")
+    farm.switch(pid)
+    farm.look()
+    farm.leave(first)
+    watched.later(400)
+    assert watched.told() == []  # one is left
+    farm.leave(second)
+    watched.later(100)
+    assert watched.told() == []
+    farm.connect(second)  # a short break, or its update
+    farm.look()
+    farm.leave(second)
+    watched.later(250)
+    farm.restart()  # the servers get time to connect again
+    watched.later(250)
+    assert watched.told() == []
+    watched.later(100)
+    farm.restart()
+    watched.later(1000)
+    (text,) = watched.told()
+    assert '"Small box": it is offline' in text and "Big" not in text and " UTC. " in text and "at most 2 at once" in text
+    wait_for(lambda: [r["trigger"] for r in runs_of(client, pid)] == ["wake"])
+    farm.connect(first)
+    watched.later(100)
+    assert len(watched.told()) == 1
+    watched.later(250)
+    watched.later(1000)
+    assert len(watched.told()) == 2 and '"Big box"), after' in watched.told()[1]
+
+
+def test_a_server_that_comes_and_goes_makes_no_series(client, watched):
+    farm = watched.farm
+    server, _ = farm.add()
+    farm.switch(watched.pid)
+    farm.look()
+    for _ in range(6):
+        farm.leave(server)
+        watched.later(400)
+        farm.set(BuildServer, {"paused_until": None})
+        farm.connect(server)
+        watched.later(1200)
+    assert len(watched.told()) == 3 and "stayed for a while" in watched.told()[2]  # gone, back, gone
+
+
+@pytest.mark.parametrize("how, why", [("removed", "it was removed or is no longer shared"), ("unshared", "it is no longer shared"), ("off", "it was switched off"), ("paused", "it is paused")])
+def test_why_the_last_server_is_gone(client, watched, how, why):
+    farm = watched.farm
+    server, _ = farm.add()
+    farm.switch(watched.pid, fallback="wait")
+    farm.look()
+    if how == "removed":
+        assert client.delete(f"/api/build-servers/{server}").status_code == 204
+    elif how == "paused":
+        farm.set(BuildServer, {"paused_until": utcnow() + timedelta(hours=1)})
+    else:
+        client.patch(f"/api/build-servers/{server}", json={"enabled": False} if how == "off" else {"share": "projects", "project_ids": []})
+    watched.later(400)
+    (text,) = watched.told()
+    assert f'"Big box": {why}' in text and "They wait until one is usable again" in text
+
+
+def test_nothing_is_told_without_a_server_before_or_with_the_switch_off(client, watched):
+    farm = watched.farm
+    farm.switch(watched.pid)
+    watched.later(400)
+    server, _ = farm.add()
+    farm.look()
+    client.put(f"/api/projects/{watched.pid}/builds/settings", json={"enabled": False})
+    farm.leave(server)
+    watched.later(400)
+    farm.switch(watched.pid)
+    watched.later(400)
+    assert watched.told() == []
+
+
+def test_manager_and_author_see_why_a_quick_check_waits(client, project, farm, monkeypatch):
+    pid = project["id"]
+    farm.switch(pid)
+    client.post(f"/api/projects/{pid}/repositories", json={"url": "https://gitlab.com/acme/api.git", "check_command": "./ci.sh", "quick_check_command": "cargo clippy"})
+    client.put("/api/settings", json={"values": {"builds_on_runner": 0}})
+    monkeypatch.setattr("plainboard.tools.flow.QUICK_CHECK_SECONDS", 1)
+    dev = make_member(client, pid)
+    farm.runner.branches["feat"] = "a" * 40
+    chat(client, dev["id"], handed("feat"))
+    wait_for(lambda: farm.listed(pid))
+    farm.look()
+    wait_for(lambda: idle(client, pid))
+    assert "has not started: Waits for a free place on the project's runner" in tool_results(client, dev["id"])[-1]
+    manager = next(a for a in client.get(f"/api/projects/{pid}/agents").json() if a["is_manager"])
+    chat(client, manager["id"], "TOOL list_jobs {}")
+    wait_for(lambda: idle(client, pid) and tool_results(client, manager["id"]))
+    assert "Dev" in tool_results(client, manager["id"])[-1] and "its build has not started: Waits for a free place" in tool_results(client, manager["id"])[-1]
+
+
+def test_the_managers_turn_says_why_a_check_run_waits(client, project, farm):
+    check_waits(client, farm, project["id"], fallback="wait")
+    farm.look()
+
+    async def lines() -> list[str]:
+        async with sessionmaker()() as s:
+            return (await board_service.in_flight(s, project["id"]))[0]
+
+    (line,) = client.portal.call(lines)
+    assert "its check run has not started" in line and build_service.NOT_SHARED in line

@@ -7,12 +7,15 @@ import { api } from "../../api/client";
 import { qk, useMeta, useSupportAgents, useSupportRequests } from "../../api/queries";
 import type { SupportAgent, SupportPermissions, SupportRequest } from "../../api/types";
 import { CodeBlock, CopyButton } from "../../components/Markdown";
+import { categoryLabel } from "../../components/QuestionCheck";
 import { SaveRow, SavedAtOnce, SettingsLayout, type SettingsSection } from "../../components/SettingsLayout";
 import { Badge, Button, EmptyState, ErrorText, Field, IconButton, Input, Modal, PageHead, Select, Spinner, Textarea, Toggle } from "../../components/ui";
 import { formatCost, timeAgo } from "../../lib/format";
 import { useStored } from "../../lib/hooks";
 import { ModelSelect } from "../team/AgentEditor";
 import { useShell } from "../layout/shell-context";
+import { CheckForm, CheckResults, RequestCheck, useCheckCost } from "./SupportCheck";
+import { FilesForm, RequestFiles } from "./SupportFiles";
 
 const PERMISSIONS: (keyof SupportPermissions)[] = ["code", "tickets", "search", "notes", "ask_manager"];
 const PROVIDER = "claude_code";
@@ -209,6 +212,9 @@ function SupportAgentPage({
     { id: "general", label: t("support.section.general"), description: t("support.section.generalHint"), content: <GeneralForm agent={agent} onSave={patch} onDelete={remove} /> },
     { id: "notes", label: t("support.section.notes"), description: t("support.section.notesHint"), content: <NotesForm agent={agent} onSave={patch} /> },
     { id: "permissions", label: t("support.section.permissions"), description: t("support.section.permissionsHint"), content: <PermissionsForm agent={agent} onSave={patch} /> },
+    { id: "files", label: t("support.section.files"), description: t("support.section.filesHint"), content: <FilesForm agent={agent} onSave={patch} /> },
+    { id: "check", label: t("support.section.check"), description: t("support.section.checkHint"), content: <CheckForm agent={agent} path={path} onSave={patch} /> },
+    { id: "refused", label: t("support.section.refused"), description: t("support.section.refusedHint"), content: <CheckResults agent={agent} path={path} /> },
     {
       id: "access",
       label: t("support.section.access"),
@@ -235,7 +241,7 @@ function SupportAgentPage({
   );
 }
 
-type Save = (body: Partial<SupportAgent>) => Promise<void>;
+export type Save = (body: Partial<SupportAgent>) => Promise<void>;
 
 function GeneralForm({ agent, onSave, onDelete }: { agent: SupportAgent; onSave: Save; onDelete: () => Promise<void> }) {
   const { t } = useTranslation();
@@ -435,14 +441,20 @@ HEADERS = {"Authorization": "Bearer ${key}"}
 posted = set()  # messages close together share one request: post its answer once
 
 def read(conversation, message, answer=True):
-    """message: {"id", "author", "at", "text"}. answer=False only reads it along (no turn)."""
+    """message: {"id", "author", "at", "text"}. answer=False only reads it along (no turn).
+    Returns what to post: [(text, id of the message to reply to)]."""
     body = {"conversation": conversation, "messages": [message], "answer": answer, "wait": 30}
     r = requests.post(f"{URL}/messages", headers=HEADERS, json=body).json()["request"]
     while r and r["status"] in ("queued", "working", "asking_manager"):
         r = requests.get(f"{URL}/requests/{r['id']}?wait=30", headers=HEADERS).json()
-    if r and r["status"] == "answered" and r["id"] not in posted:  # not: no_reply, failed, cancelled
-        posted.add(r["id"])
-        return r["answer"], r["reply_to"]  # reply_to: the message's id it answers
+    if not r or r["id"] in posted:
+        return []
+    posted.add(r["id"])
+    # with a question check: messages it kept out while the others got their answer
+    out = [(also["text"], also["message_id"]) for also in r["also_refused"]]
+    if r["status"] in ("answered", "refused", "check_failed"):  # not: no_reply, failed, cancelled
+        out.append((r["answer"], r["reply_to"]))
+    return out
 
 # e.g. in a Discord bot: read every message along (a thread is a conversation of its own)
 # and reply to the message the answer refers to
@@ -451,11 +463,9 @@ def read(conversation, message, answer=True):
 #     own = message.author == client.user  # its own posts: context only
 #     msg = {"id": str(message.id), "author": message.author.display_name,
 #            "at": message.created_at.isoformat(), "text": message.content}
-#     result = await asyncio.to_thread(read, f"discord-{message.channel.id}", msg, not own)
-#     if result:
-#         answer, reply_to = result
+#     for text, reply_to in await asyncio.to_thread(read, f"discord-{message.channel.id}", msg, not own):
 #         target = await message.channel.fetch_message(int(reply_to)) if reply_to else message
-#         await target.reply(answer)`;
+#         await target.reply(text)`;
 
   return (
     <>
@@ -542,6 +552,8 @@ const MARK: Record<SupportRequest["status"], string> = {
   asking_manager: "mk-run",
   answered: "mk-done",
   no_reply: "",
+  refused: "",
+  check_failed: "mk-you",
   failed: "mk-you",
   cancelled: "",
 };
@@ -550,6 +562,7 @@ function Requests({ agent }: { agent: SupportAgent }) {
   const { t } = useTranslation();
   const { project } = useShell();
   const requests = useSupportRequests(project.id, agent.id);
+  const checkCost = useCheckCost();
   if (requests.isLoading) return <Spinner />;
   if (requests.error) return <ErrorText error={requests.error} />;
   if (!requests.data?.length) return <p className="text-fg-3">{t("support.noRequests")}</p>;
@@ -561,25 +574,35 @@ function Requests({ agent }: { agent: SupportAgent }) {
             <summary className="grid cursor-pointer list-none grid-cols-[9px_minmax(0,1fr)_auto] items-baseline gap-x-2.5 py-2.5 hover:bg-sunk">
               <span className={clsx("mk", MARK[r.status])} aria-hidden />
               <span className="min-w-0">
-                <span className="line-clamp-2 font-medium group-open:line-clamp-none">{r.question}</span>
+                {r.question && <span className="line-clamp-2 font-medium group-open:line-clamp-none">{r.question}</span>}
+                <RequestFiles files={r.files} />
                 <span className="block text-fg-3">
                   {t(`support.status.${r.status}`)}
+                  {r.status === "refused" && r.category ? ` (${categoryLabel(t, r.category)})` : ""}
                   {r.status === "working" && r.activity ? ` · ${r.activity}` : ""}
                   {r.conversation ? ` · ${r.conversation}` : ""}
                   {r.reply_to ? ` · ${t("support.replyTo", { id: r.reply_to })}` : ""}
                   {r.cost_usd ? ` · ${[r.model, formatCost(r.cost_usd)].filter(Boolean).join(" · ")}` : ""}
+                  {checkCost(r) && ` · ${checkCost(r)}`}
+                  {r.checked === "partial" && ` · ${t("support.check.partial")}`}
+                  {r.also_refused.length > 0 && ` · ${t("support.check.also", { count: r.also_refused.length })}`}
                 </span>
               </span>
               <span className="text-right whitespace-nowrap text-fg-3">{timeAgo(r.created_at)}</span>
             </summary>
             <div className="pb-3 pl-[19px] whitespace-pre-wrap">
               {r.answer ? (
-                r.answer
+                r.status === "refused" || r.status === "check_failed" ? (
+                  t("support.check.told", { text: r.answer })
+                ) : (
+                  r.answer
+                )
               ) : r.error ? (
                 <span className="text-you-fg">{r.error}</span>
               ) : (
                 <span className="text-fg-3">{t(r.status === "no_reply" ? "support.noReply" : "support.noAnswer")}</span>
               )}
+              <RequestCheck request={r} />
             </div>
           </details>
         </li>

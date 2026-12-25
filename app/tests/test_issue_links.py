@@ -1,10 +1,13 @@
 """Linked projects (#293, services/issue_links.py): bugs passed on as issues, and what comes back."""
 
 import json
+import re
+from itertools import count
+from types import SimpleNamespace
 
 import pytest
 from conftest import idle, wait_for
-from test_flow import manager_of, runner
+from test_flow import manager_of, runner, tool_results
 from test_issues import tick
 from test_signals import inbox_of, manager_tool
 from test_transfer import bring_in, export
@@ -251,3 +254,55 @@ def test_a_person_declines_or_removes_and_a_deleted_ticket_lets_go(client, proje
     assert client.delete(f"/api/projects/{cid}/issues/{second['id']}").status_code == 204
     (gone,) = [r for r in reports(client, pid) if r["title"] == "Second"]
     assert gone["state"] == "declined" and not gone["linked"]
+
+
+def long_text(size: int) -> str:
+    return "".join(f"Line {n} of {size}.\n" for n in range(size))[: size - 4] + " END"
+
+
+def read_all(client, pid: int, monkeypatch, name: str, ident: int, start: str) -> str:
+    """The comment beginning with ``start`` as the manager reads it in one turn: the page, then what its hint names."""
+    ids = count()
+    monkeypatch.setattr("plainboard.services.tool_outputs.secrets", SimpleNamespace(token_hex=lambda _: f"out{next(ids)}"))
+    call = f"TOOL {name} {json.dumps({'ids': [ident]})}"
+    page = manager_tool(client, pid, call)
+    text = page[page.index(start) :]
+    hint = re.search(r"\n… (\d+)/(\d+) chars\. More this turn: read_output\(id='(\w+)', offset=(\d+)\)\.", text)
+    if hint is None:
+        return text
+    shown, size, key, offset = int(hint[1]), int(hint[2]), hint[3], int(hint[4])
+    assert shown == offset == hint.start()
+    ids = count()  # the same ids again: they count for one turn
+    reads = [f"TOOL read_output {json.dumps({'id': key, 'offset': at, 'limit': 5000})}" for at in range(offset, size, 5000)]
+    before = len(tool_results(client, manager_of(client, pid)["id"]))
+    manager_tool(client, pid, "\n".join([call, *reads]))
+    rest = tool_results(client, manager_of(client, pid)["id"])[before + 1 :]
+    assert len(rest) == len(reads)
+    return text[: hint.start()] + "".join(re.sub(r"\n… \d+/\d+ chars\. More: read_output.*$", "", r) for r in rest)
+
+
+@pytest.mark.parametrize("size", [3_500, 20_000])
+def test_long_comments_are_read_completely_in_the_other_project(client, project, core, monkeypatch, size):
+    pid, cid = project["id"], core["id"]
+    bug(client, pid)
+    (issue,), (report,) = issues(client, cid), reports(client, pid)
+    text = long_text(size)
+    assert "Reply sent" in tool(client, cid, "reply_issue", issue_id=issue["id"], text=text)
+    assert read_all(client, pid, monkeypatch, "list_reports", report["id"], "Line 0 ") == text
+    back = text.replace("Line", "Step")
+    assert "Sent to Core" in tool(client, pid, "comment_report", report_id=report["id"], text=back)
+    assert read_all(client, cid, monkeypatch, "get_issue", issue["id"], "Step 0 ") == back
+
+
+def test_a_ticket_says_where_the_rest_of_a_shortened_comment_is(client, project, core):
+    pid, cid = project["id"], core["id"]
+    bug(client, pid)
+    (issue,), (report,) = issues(client, cid), reports(client, pid)
+    hint = f"20000 characters in all. The manager reads the rest with get_issue, issue id {issue['id']}."
+    tool(client, pid, "comment_report", report_id=report["id"], text=long_text(20_000))
+    task = client.post(f"/api/projects/{cid}/issues/{issue['id']}/ticket", json={}).json()
+    assert hint in client.get(f"/api/tasks/{task['id']}").json()["description"]
+    tool(client, pid, "comment_report", report_id=report["id"], text=long_text(20_000))
+    tool(client, pid, "comment_report", report_id=report["id"], text="Short")
+    long, short = client.get(f"/api/tasks/{task['id']}").json()["comments"][-2:]
+    assert hint in long["body"] and long["body"].endswith("…") and "Shortened" not in short["body"]

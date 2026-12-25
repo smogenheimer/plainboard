@@ -17,6 +17,7 @@ How to set PlainBoard up, use it, and find every setting. For the design of the 
 - [Updating](#updating)
 - [Moving a project to another PlainBoard](#moving-a-project-to-another-plainboard)
 - [On a server](#on-a-server)
+- [Build servers](#build-servers)
 - [Behind a reverse proxy](#behind-a-reverse-proxy)
 - [PostgreSQL](#postgresql)
 - [Preview](#preview)
@@ -121,6 +122,7 @@ whole installation. Everyone finds their own account here; the rest is for admin
 | Repositories | The repositories: by address, chosen from GitHub, or newly created there. Click one for its address, base branch, checks and access |
 | Team | Pause this project for good; how many agents work at once, which subscription they run on, whether the manager is told when work is finished |
 | Board | When tickets leave *Review* and when done tickets are archived |
+| Builds | Whether it builds on [build servers](#build-servers), on which, and what happens when none is there |
 | Secrets | Keys and tokens for this project's agents only |
 | Members | Who sees the project, as viewer, member or owner |
 | Public API | Keys for showing progress on a website |
@@ -355,6 +357,21 @@ The address in the file is the one you opened PlainBoard at. It has to be reacha
 other server: behind a reverse proxy that is its public address (the proxy must pass WebSockets on,
 as for the UI). Plan limits, sign-ins of subscriptions and the Storage page stay with the built-in runner.
 
+## Build servers
+
+A build server is a machine that only builds: check runs and the agents' builds and tests run there and don't
+slow down the agents. Switch them on per project in **Project settings > Builds**. **When no server is there**
+decides what happens without one: the project's runner takes over, a few builds at a time, or builds wait.
+
+When a project's last usable build server is gone for more than five minutes (offline, paused, switched off,
+removed or no longer shared), its manager hears once which one, since when and why, and once more when a server
+is back and stays. A short break, an update or a restart of PlainBoard causes no message.
+
+Agents build with `pb-build -- <command>`. A build that waits says why: the servers are full, or there is none and
+it waits for its turn on the runner, with its approximate place. With `pb-build --no-local` a command never runs on
+the runner: if no build server can take it, or the last one goes away meanwhile, it ends with exit code 69 and a line
+that says why, so a script can go to another machine. A server that is only busy is waited for.
+
 ## Behind a reverse proxy
 
 PlainBoard speaks plain HTTP on one port. For HTTPS and a name of your own, put a reverse proxy in
@@ -468,7 +485,7 @@ signed-in API, name it: `PLAINBOARD_ALLOWED_ORIGINS=https://other.example.com` (
 a name, each further try waits twice as long (up to five minutes); from another address the person
 signs in as usual. An address gets 30 tries in five minutes. Before PlainBoard knows who sends a
 request, its body may have 1 MB; files and project files only after sign-in (agents' uploads with
-their run's token). The address of a request is the one of the other end, or the one a proxy names in
+their run's token, files for a support agent, up to 64 MB a call, with its key). The address of a request is the one of the other end, or the one a proxy names in
 `CF-Connecting-IP` or `X-Forwarded-For` when that proxy runs on the same host or in a private
 network. A proxy elsewhere: `PLAINBOARD_TRUSTED_PROXIES=203.0.113.10,198.51.100.0/24`.
 
@@ -674,6 +691,88 @@ board.example.com {
 
 With nginx, a `location` for each of `/tg`, `/assets/` and `/api/telegram/app/` as in
 [Behind a reverse proxy](#behind-a-reverse-proxy), and `return 404;` for `/`.
+
+## Files for support agents
+
+A support agent answers questions from outside, e.g. from a Discord bot, with a key of its own (**Support**). People
+often add a log, a configuration file or a screenshot. By default it takes none. Under **Support** set per agent which
+text file types it takes (e.g. `.txt`, `.log`, `.toml`), whether it takes images (PNG, JPEG, WebP), how large a file may
+be (5 MB, at most 20), how many come with a message (5, at most 10) and how much room all its files get (200 MB, at most
+2000; when it is full, files older than an hour make room). The manager cannot change this.
+
+```bash
+curl https://your-plainboard/api/v1/support/limits -H "Authorization: Bearer pbsa_..."
+curl https://your-plainboard/api/v1/support/requests -H "Authorization: Bearer pbsa_..." \
+  -F question="Why does it crash?" -F conversation=discord-123 -F wait=30 -F "file=@latest.log" -F "file=@error.png"
+curl https://your-plainboard/api/v1/support/messages -H "Authorization: Bearer pbsa_..." \
+  -F 'payload={"conversation": "thread-1", "messages": [{"id": "7", "text": "help"}, {"id": "8", "text": ""}]}' \
+  -F "files[1]=@latest.log"
+```
+
+`limits` tells the bot what is accepted, so it downloads nothing for nothing. With `messages`, `files[<n>]` belongs to
+the message at position n, counted from 0. A question or message may be only a file. The answer has two more fields:
+
+```json
+{"files": [{"message": 0, "message_id": "", "file": 0, "name": "latest.log", "size": 48213, "kind": "text"}],
+ "files_refused": [{"message": 0, "message_id": "", "file": 1, "name": "world.zip", "size": 9120, "kind": "", "code": "type_not_allowed", "text": "This type of file is not accepted."}]}
+```
+
+`file` is the position among the files of that message. Codes: `type_not_allowed`, `images_off`, `too_large`, `too_many`,
+`empty`, `not_text`, `not_an_image`, `image_too_large` (over 24 megapixels or 10,000 pixels a side), `storage_full`. A
+refused file never fails the question. A message without text none of whose files was taken is left out; a question like
+that gets status 422 with the same `files_refused`. A whole call may have 64 MB, else it is refused with 413.
+
+Files come from strangers, so their content counts, not only their name: text must be text, images are redrawn and
+scaled down, archives are never unpacked. The agent treats them as data, reads only those of its own conversation, and
+nobody can open them through a link. They are deleted with their messages (after the agent's days to keep), and with the
+agent or the project.
+
+## Checking questions to support agents
+
+Anyone who can write to your bot starts turns of the support agent. Under **Support** you can have every message checked
+first, per agent and off by default. A message that only wants to misuse the bot is refused: it starts no turn, and the
+agent never gets to see it, not later in the conversation either. The manager cannot change these settings.
+
+| Setting | Default | |
+|---|---|---|
+| Check (`check_mode`) | off | `model`: a small model of your accounts (`check_model`). `jev`: Jev AI with a DefAPI key of its own |
+| Threshold (`check_threshold`) | 0.7 | how sure the check must be to refuse |
+| Answer when the check fails (`check_fail_open`) | no | otherwise the asker is told to try again |
+| What it is there for (`check_purpose`) | empty | one or two sentences; they help to tell misuse from real questions |
+| Text on refusal (`check_refusal`) | empty | empty: a short sentence in the asker's language |
+
+Refused are attempts to steer the agent (`jailbreak`), to get at others' data (`data_extraction`), `abuse`, `hate`,
+`sexual`, `violence`, `spam`, and using it as a free general AI (`general_ai`: homework, whole programs to order). Short,
+naive, badly written or angry questions pass. The last messages of the conversation go along, so "and on Windows?" passes.
+
+**Jev AI is a third party.** Every message for this agent, the last ones of its conversation and excerpts of text files
+are then sent to DefAPI and TypeSafe AI. Author names, message and conversation ids are not sent, and names of the
+conversation's people and Discord ids are cut out of the text. Images never go there: your own model checks them.
+
+**What your bot has to handle.** Before you switch the check on, teach the bot two more final statuses, in the answer to
+`requests` and `messages`, the status call and the webhook alike:
+
+```json
+{"id": "sr_...", "status": "refused", "category": "general_ai", "answer": "Sorry, I can't help with that here.",
+ "reply_to": "8", "checked": "complete", "also_refused": []}
+```
+
+- `refused` and `check_failed`: post `answer` as a reply to `reply_to`, as for `answered`. Whoever asked must notice.
+  After `check_failed` the same message may be sent again, with the same id.
+- `also_refused`, with any status: further messages of the same batch that were kept out, while the others were answered.
+  Post each `text` to its `message_id`. Entries: `{"message_id", "status", "category", "text"}`.
+- `checked`: `complete`, `partial` (long files only by their beginning, end and suspicious lines), `failed`, or empty
+  without a check.
+
+`no_reply` still means that nobody asked the agent anything. A question it will not answer gets a short sentence.
+
+Messages only read along (`"answer": false`) are checked together with the next question; a refused one is left out
+silently, as nobody asked for an answer. All messages of a turn take one check, and a refused request counts against the
+limits per minute and day like an answered one, so nobody can run up checks beyond them.
+
+A check can be wrong. Under **Support** people see how many messages were refused and why, what the checks cost, and the
+refused messages themselves, until the agent's days to keep are over. The same through the API:
+`GET /api/projects/<id>/support-agents/<agent>/check-stats?days=30` and `.../refused?days=30&category=&status=`.
 
 ## MCP server: PlainBoard in your own AI client
 
@@ -955,6 +1054,12 @@ You ──chat──▶ Manager ──delegate──▶ Agent A ─┐
 - **Your decisions**: the manager can ask you on a ticket, e.g. to choose between two design
   proposals with screenshots. Pick an option with one click, answer in your own words, or discuss it
   in chat. The ticket is marked until you have decided.
+- **Optional decisions** don't hold up the work: the manager says what it would choose, and
+  everything that doesn't depend on your answer goes on. If you don't choose, the manager decides:
+  when the time limit it may have set has passed, otherwise at the latest when the team has nothing
+  else to do. You can choose until it has decided, and the ticket says what it chose and why. What
+  can't be undone, costs money, deletes data or is reserved for you (say so in a standing rule)
+  stays a normal decision, which only you can answer.
 - You can chat with any agent directly; the full-page **Chat** view lists all conversations.
 
 ## Token efficiency

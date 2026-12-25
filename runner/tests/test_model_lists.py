@@ -166,3 +166,17 @@ async def test_a_newer_claude_code_is_used_once_it_lists_models(tmp_path, monkey
     monkeypatch.setattr(claude_cli, "bundled_version", lambda: "2.1.354")
     monkeypatch.setenv("PLAINBOARD_CLAUDE_UPDATE", "0")
     assert claude_cli.binary(tmp_path) is None and await claude_cli.update(tmp_path, check=passes) is None
+
+
+async def test_a_completion_shows_claude_its_images_and_others_refuse_them():
+    import httpx
+    from plainboard_protocol import CompletionSpec, Credentials, ToolImage
+    from plainboard_runner.main import app
+    from plainboard_runner.providers.claude_code import _with_images
+
+    spec = CompletionSpec(provider="mock", model="m", system_prompt="s", prompt="what is it?", credentials=Credentials(), images=[ToolImage(media_type="image/webp", data="QUJD")])
+    (message,) = [m async for m in _with_images(spec)]
+    assert message["message"]["content"] == [{"type": "image", "source": {"type": "base64", "media_type": "image/webp", "data": "QUJD"}}, {"type": "text", "text": "what is it?"}]
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://runner") as client:
+        resp = await client.post("/complete", json=spec.model_dump(mode="json"))
+    assert resp.status_code == 502 and "takes no images" in resp.text

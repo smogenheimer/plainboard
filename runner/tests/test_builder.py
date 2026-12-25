@@ -97,8 +97,13 @@ class FakeDocker:
         return {"Id": container, "State": state | {"Paused": box.get("paused", False)}, "SizeRw": box["size"]}
 
     async def stop(self, container: str, grace: int) -> None:
+        proc = self.boxes[container]["proc"]
         self.send(container, signal.SIGTERM)
-        await asyncio.to_thread(self.boxes[container]["proc"].wait, 10)
+        try:
+            await asyncio.to_thread(proc.wait, min(grace, 5))
+        except subprocess.TimeoutExpired:  # as Docker does: a signal just before the command begins is lost
+            self.send(container)
+            await asyncio.to_thread(proc.wait, 10)
 
     def send(self, container: str, sig: signal.Signals = signal.SIGKILL) -> None:
         os.killpg(self.boxes[container]["proc"].pid, sig)

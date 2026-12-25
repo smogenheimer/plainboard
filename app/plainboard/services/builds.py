@@ -27,7 +27,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from plainboard_protocol.builds import BuilderLimits
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import ACTIVE_BUILDS, Agent, Build, BuildServer, BuildStatus, Project, ProjectRole, Repository, Task, User, utcnow
@@ -60,7 +60,7 @@ PLACED = 60.0  # counted for each build just started, so projects take turns
 REPAIR, CHECK, PROMOTION, QUICK, AGENT = "repair", "check", "promotion", "quick_check", "agent"
 RANK = {REPAIR: 0, CHECK: 1, PROMOTION: 1, QUICK: 1, AGENT: 2}
 
-CANCELLED, LIMIT = "cancelled", "limit"  # Build.stop
+CANCELLED, LIMIT, NOWHERE = "cancelled", "limit", "no_server"  # Build.stop; NOWHERE: not on the runner (``no_local``), and no server can take it
 
 
 # --- the project's side ---------------------------------------------------------------------
@@ -155,6 +155,34 @@ async def settings_out(session: AsyncSession, hub, project: Project) -> BuildSet
         for s in shown
     ]  # fmt: skip
     return BuildSettingsOut(**settings_of(project).model_dump(exclude={"chosen_servers"}), chosen_servers=[s.id for s in names if s.chosen], servers=names, servers_reason=reason)
+
+
+# --- a project whose last build server is gone ------------------------------------------------
+
+
+def usable(server: BuildServer, project: Project, state: str) -> bool:
+    """Could the project's builds go there now, apart from how full it is?"""
+    return state == "connected" and may_use(server, project) and arch_ok(project, server) and not broken(project, server) and project.id not in (server.forget or [])
+
+
+def why_not(server: BuildServer | None, project: Project, state: str) -> str:
+    """Why the project can't build there any more, as far as it may know: how a server is only while it is shared with it.
+    Empty: its environment fails there, which the manager hears with the output."""
+    if server is None:
+        return "it was removed or is no longer shared with this project"
+    if not offered(server, project):
+        return "it is no longer shared with this project"
+    if not may_use(server, project):
+        return "it belongs to somebody else and is not chosen in this project's settings any more"
+    if not arch_ok(project, server):
+        return "it is an ARM server, which this project's settings do not allow"
+    if broken(project, server):
+        return ""
+    if not server.enabled:
+        return "it was switched off"
+    if state == "paused":
+        return "it is paused, because its connection kept breaking off"
+    return "it is offline" if state == "away" else "it is connected, but not ready to build"
 
 
 async def _choose(session: AsyncSession, project: Project, ids: list[int], user: User | None) -> list[int]:
@@ -446,6 +474,26 @@ async def by_key(session: AsyncSession, key: str | None) -> Build | None:
     return await session.scalar(select(Build).where(Build.key == key)) if key else None
 
 
+def no_local(build: Build) -> bool:
+    """It never runs on the project's runner (``pb-build --no-local``)."""
+    return bool(build.here.get("no_local"))
+
+
+async def waits(session: AsyncSession, jobs: Iterable[str | None]) -> dict[str, str]:
+    """Of these jobs (their ids on the runner) those that only wait for a build's turn, with the reason: check runs that
+    are builds, and jobs whose ``pb-build`` waits. ``orchestration/builds.waits`` knows more about it."""
+    return {key: b.reason or "Waits for its turn." for key, b in (await queued_of(session, jobs)).items()}
+
+
+async def queued_of(session: AsyncSession, jobs: Iterable[str | None]) -> dict[str, Build]:
+    keys = [k for k in jobs if k]
+    if not keys:
+        return {}
+    owners = {f"job:{k}": k for k in keys}
+    q = select(Build).where(Build.status == BuildStatus.QUEUED, or_(Build.key.in_(keys), Build.owner.in_(owners))).order_by(Build.id.desc())
+    return {owners.get(b.owner, b.key): b for b in await session.scalars(q)}
+
+
 async def alive(session: AsyncSession, keys: Iterable[str]) -> set[str]:
     """Which of these jobs are builds that have no result yet."""
     keys = [k for k in keys if k]
@@ -594,9 +642,12 @@ class Server:
 class Choice:
     start: dict[int, int | None]  # build -> server, None: the project's runner
     reasons: dict[int, str]  # the others -> why they wait
+    places: dict[int, tuple[int, int]] = field(default_factory=dict)  # of those that wait for a runner's turn: about the how manieth of how many
 
 
 NO_SERVER = "Waits for a build server: none that this project may use is ready."
+NOT_SHARED = "Waits for a build server: none is shared with this project."
+BROKEN = "Waits: the project's image or setup script fails on the build servers until one of them changes."
 SOON = "Waits for a build server that is just connecting."
 LARGER = "Waits for a build server with more memory: what the ready ones have was not enough."
 FULL = "Waits for free memory on a build server."
@@ -604,6 +655,31 @@ BUSY = "Waits for free CPU on a build server: other builds of this project are r
 SAME_PLACE = "Waits for another build that uses the same folder."
 RUNNER_TURN = "Waits for a free place on the project's runner."
 RUNNER_FULL = "Waits for a free place on the project's runner, because no build server is ready."
+NOT_READY = "No build server that this project may use is ready."
+ENDS = {  # the same for a build that does not wait then (``no_local``)
+    NOT_SHARED: "No build server is shared with this project.",
+    BROKEN: "The project's image or setup script fails on the build servers.",
+    LARGER: "No other build server is ready that has more memory: what it had was not enough.",
+}
+
+
+def _places(waiting: list[Waiting], spent: dict[int, float]) -> dict[int, tuple[int, int]]:
+    """Who waits for a runner's turn, in the order they would get it if nothing changed: projects take turns here too."""
+    out: dict[int, tuple[int, int]] = {}
+    for runner in {w.runner for w in waiting}:
+        turns = dict(spent)
+        left: dict[int, list[Waiting]] = {}
+        for w in waiting:
+            if w.runner == runner:
+                left.setdefault(w.project, []).append(w)
+        many = sum(map(len, left.values()))
+        for n in range(many):
+            project = min(left, key=lambda p: (turns.get(p, 0.0), -max(w.waited for w in left[p]), p))
+            out[left[project].pop(0).id] = (n + 1, many)
+            turns[project] = turns.get(project, 0.0) + PLACED
+            if not left[project]:
+                del left[project]
+    return out
 
 
 def choose(waiting: list[Waiting], servers: list[Server], running: list[Running], usage: dict[int, float], runner_free: dict[str, int]) -> Choice:
@@ -632,6 +708,7 @@ def choose(waiting: list[Waiting], servers: list[Server], running: list[Running]
     held: set[int] = set()  # servers whose room a big build waits for
     start: dict[int, int | None] = {}
     reasons: dict[int, str] = {}
+    line: list[Waiting] = []  # for a place on a runner
     left: dict[int, list[Waiting]] = {}
     for w in sorted(waiting, key=lambda w: (RANK.get(w.kind, 2) - w.waited / RANK_STEP, w.id)):
         left.setdefault(w.project, []).append(w)
@@ -661,6 +738,7 @@ def choose(waiting: list[Waiting], servers: list[Server], running: list[Running]
                 spent[project] = spent.get(project, 0.0) + PLACED
             else:
                 reasons[w.id] = RUNNER_TURN if w.must else RUNNER_FULL
+                line.append(w)
             continue
         open_places = [i for i in usable if (i, *w.place) not in places]
         fits = [i for i in open_places if i not in held and need(w, i) <= memory[i]]
@@ -677,4 +755,4 @@ def choose(waiting: list[Waiting], servers: list[Server], running: list[Running]
         reasons[w.id] = SAME_PLACE if not open_places else BUSY if fits else FULL
         if open_places and not fits and w.waited >= HOLD_AFTER:
             held.add(max(open_places, key=lambda i: (memory[i], i)))
-    return Choice(start, reasons)
+    return Choice(start, reasons, _places(line, spent))

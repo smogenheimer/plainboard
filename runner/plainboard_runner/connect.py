@@ -41,7 +41,7 @@ MAX_BACKOFF = 60.0
 REFUSED_BACKOFF = 300.0
 REPLACED_BACKOFF = 600.0
 INSTANCE = uuid.uuid4().hex  # new with every start: PlainBoard tells a restart from a reconnect by it
-FEATURES = ["signins", "notice_keys", "build_min_age", MIRROR_FEATURE, FLOW_FEATURE, COMMAND_FEATURE]  # what PlainBoard may send here: "signins": kept sign-ins (Credentials.login_files, signins.py); "notice_keys": notices whose reading the turn reports (notices.py); "build_min_age": DeleteSpec.min_age_seconds is checked here (cleanup.py); "builds": packs code and mirrors builds (build_source.py, jobs.py); "flow": windows (tunnel.py); "build_command": agents have pb-build (build_command.py)
+FEATURES = ["signins", "notice_keys", "build_min_age", MIRROR_FEATURE, FLOW_FEATURE, COMMAND_FEATURE, "completion_images"]  # what PlainBoard may send here: "signins": kept sign-ins (Credentials.login_files, signins.py); "notice_keys": notices whose reading the turn reports (notices.py); "build_min_age": DeleteSpec.min_age_seconds is checked here (cleanup.py); "builds": packs code and mirrors builds (build_source.py, jobs.py); "flow": windows (tunnel.py); "build_command": agents have pb-build (build_command.py); "completion_images": CompletionSpec.images
 
 
 def enabled() -> bool:

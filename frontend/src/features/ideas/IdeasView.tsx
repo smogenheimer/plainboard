@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next";
 import clsx from "clsx";
 import { Check, ChevronDown, ChevronUp, CornerDownLeft, Lightbulb, Loader2, MessageSquare, Paperclip, PencilRuler, RotateCcw, Send, Settings, Shuffle, TriangleAlert, Undo2, X } from "lucide-react";
 import {
@@ -662,7 +663,7 @@ function Notice({ error, onDismissError, byId }: { error: string; onDismissError
   );
 }
 
-function noticeText(change: IdeaChange, board: Map<number, Idea>, t: (key: string, o?: Record<string, unknown>) => string): string {
+function noticeText(change: IdeaChange, board: Map<number, Idea>, t: TFunction): string {
   const s = change.summary;
   // A change that came as an event holds no ideas: those on the board stand in.
   const byId = new Map([...board, ...change.ideas.map((i) => [i.id, i] as const)]);

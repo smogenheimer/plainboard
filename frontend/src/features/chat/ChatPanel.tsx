@@ -22,11 +22,15 @@ import { useShell } from "../layout/shell-context";
 import { AskDialog } from "./AskDialog";
 import { LimitsRing } from "./LimitsRing";
 import { CHAT_ROW, Head, MessageItem, usePeople, writtenParts } from "./MessageItem";
-import { movedFrom, takePlace, type Place } from "./readingPlace";
+import { movedFrom, takePlace, toEndOf, type Place } from "./readingPlace";
 import { StoppingAgents } from "./StoppingAgents";
 import { dragsFiles, droppedFiles } from "../../lib/drag";
 
 const GROUP_MS = 5 * 60_000;
+/** This close to the end, the chat stays at the end. */
+const AT_END = 80;
+/** So many messages stay loaded when what was loaded further up is let go. */
+const KEPT = 100;
 
 export function ChatPanel({
   agentId,
@@ -58,7 +62,13 @@ export function ChatPanel({
   // picture that loads) doesn't move it.
   const place = useRef<Place | null>(null);
   const rest = useRef(0);
-  const fetchingOlder = useRef(false);
+  // The scroller's measures at the last look: with them, where one stood before a change.
+  const seen = useRef({ height: 0, client: 0 });
+  // On the way to the end by the button.
+  const heading = useRef(false);
+  const watching = useRef<ResizeObserver | null>(null);
+  const fetchingOlder = useRef<number | null>(null);
+  const trimming = useRef<number>(undefined);
   // Far enough up, a button leads back to the end. What the agent wrote since one left the end counts on it.
   const [away, setAway] = useState(false);
   const [seenId, setSeenId] = useState<number | null>(null);
@@ -173,64 +183,89 @@ export function ChatPanel({
       </div>
     ));
 
-  // The scroller is reversed (column-reverse): its offset counts from the end, so whatever changes above
-  // the text one reads (older messages, a picture that loads) keeps it still by itself. Only a change below
-  // it, or of the scroller's height, moves it; that is measured against the content, not against the scroll
-  // offset, so a scroll whose event has not arrived yet (touch momentum) is never undone, and scrollTop is
-  // only touched when something moved.
+  // Whatever changes around the text one reads (older messages, a picture that loads, a new answer), the
+  // text stays where it is: how far it moved is measured against the content, not against the scroll offset,
+  // so a scroll that is still going on is never undone. Only to be called within a frame: between frames the
+  // page does not know yet how far one has scrolled meanwhile.
   const keepView = () => {
     const el = scroller.current;
     const inner = content.current;
     if (!el || !inner) return;
-    // At the end the reversed scroller keeps the end in view by itself. Setting scrollTop here would
-    // pull every scroll that starts upwards back down while it is still within reach of the end.
-    if (stickToBottom.current) {
-      place.current = null;
+    const grown = el.scrollHeight - seen.current.height - (el.clientHeight - seen.current.client);
+    const now = toEndOf(el);
+    // Where one stood before the change; content that got shorter may have taken one to its end.
+    stickToBottom.current = now <= 1 || now - grown < AT_END;
+    seen.current = { height: el.scrollHeight, client: el.clientHeight };
+    let moved = 0;
+    if (now <= 1 && !("onscrollend" in window)) heading.current = false;
+    if (heading.current) rest.current = 0;
+    else if (stickToBottom.current) {
+      if (now > 1) moved = grown;
       rest.current = 0;
-      return;
-    }
-    if (place.current) {
+    } else if (place.current) moved = movedFrom(place.current, inner) + rest.current;
+    if (Math.abs(moved) >= 1) {
+      const before = el.scrollTop;
+      el.scrollBy({ top: moved, behavior: "instant" });
       // Some browsers keep whole pixels only: what is left over is made up next time.
-      const moved = movedFrom(place.current, el, inner) + rest.current;
-      rest.current = 0;
-      if (Math.abs(moved) >= 1) {
-        const before = el.scrollTop;
-        el.scrollTop = before + moved;
-        const left = moved - (el.scrollTop - before);
-        rest.current = Math.abs(left) < 1 ? left : 0;
-      } else rest.current = moved;
-    }
+      const left = moved - (el.scrollTop - before);
+      rest.current = !stickToBottom.current && Math.abs(left) < 1 ? left : 0;
+    } else if (!stickToBottom.current) rest.current = moved;
     place.current = takePlace(el, inner);
   };
 
-  useLayoutEffect(keepView, [messages, streaming, queued.length, agentId, activeRuns.length, outgoing.length]);
+  // A row can also give way to another one of the same height (the live answer to the stored message).
+  useEffect(() => {
+    const frame = requestAnimationFrame(keepView);
+    return () => cancelAnimationFrame(frame);
+  }, [messages, streaming, queued.length, activeRuns.length, outgoing.length]);
 
-  // Heights also change on their own: pictures load, diagrams render, details open, the message field grows.
+  // Every change of a height: new rows, pictures that load, diagrams, details, the message field.
   useEffect(() => {
     if (!scroller.current || !content.current) return;
     const observer = new ResizeObserver(() => keepView());
     observer.observe(content.current);
     observer.observe(scroller.current);
+    watching.current = observer;
     return () => observer.disconnect();
   }, [!!agent]);
 
+  // Another chat opens at its end, and nothing of the one before counts any more.
   useLayoutEffect(() => {
     stickToBottom.current = true;
+    heading.current = false;
+    place.current = null;
+    rest.current = 0;
     setAway(false);
     setSeenId(null);
-    if (scroller.current) scroller.current.scrollTop = 0;
-    return () => void readingUp.delete(agentId);
-  }, [agentId]);
+    const el = scroller.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+      seen.current = { height: el.scrollHeight, client: el.clientHeight };
+    }
+    return () => {
+      window.clearTimeout(trimming.current);
+      readingUp.delete(agentId);
+      letGoOfOlder(agentId, KEPT);
+    };
+  }, [agentId, !!agent]);
+
+  // What was loaded far above is let go again: it comes back the same way. The chat stays as old as it
+  // was, so that coming back to it still asks for what one missed.
+  const letGoOfOlder = (id: number, above: number) => {
+    const chat = qc.getQueryState<Conversation>(qk.conversation(id));
+    if (chat?.data && chat.data.messages.length > above)
+      qc.setQueryData<Conversation>(qk.conversation(id), { ...chat.data, messages: chat.data.messages.slice(-KEPT), has_more: true }, { updatedAt: chat.dataUpdatedAt });
+  };
 
   // Older messages are fetched while the reader is still a few screens below the top, page after
   // page, so scrolling up never runs into the end of what is loaded.
   const loadOlder = () => {
     const el = scroller.current;
     const conv = conversation.data;
-    if (!el || !conv?.has_more || !conv.messages.length || fetchingOlder.current) return;
-    if (el.scrollHeight - el.clientHeight + el.scrollTop > Math.max(2000, 3 * el.clientHeight)) return;
-    fetchingOlder.current = true;
+    if (!el || !conv?.has_more || !conv.messages.length || fetchingOlder.current === agentId) return;
+    if (el.scrollHeight - el.clientHeight - toEndOf(el) > Math.max(2000, 3 * el.clientHeight)) return;
     const id = agentId;
+    fetchingOlder.current = id;
     const before = conv.messages[0].id;
     api
       .get<Conversation>(`/agents/${id}/conversation?before_id=${before}&limit=100`)
@@ -241,31 +276,59 @@ export function ChatPanel({
       )
       .catch(() => undefined)
       .finally(() => {
-        fetchingOlder.current = false;
+        if (fetchingOlder.current === id) fetchingOlder.current = null;
       });
   };
 
-  useEffect(loadOlder, [conversation.data]);
+  useEffect(() => {
+    const frame = requestAnimationFrame(loadOlder);
+    return () => cancelAnimationFrame(frame);
+  }, [conversation.data]);
 
   const onScroll = () => {
     const el = scroller.current;
     if (!el) return;
-    stickToBottom.current = -el.scrollTop < 80;
-    setAway(-el.scrollTop > Math.max(400, el.clientHeight));
+    // A change that came in since the last look still counts: scrolling itself doesn't change the place.
+    keepView();
+    // A gliding scroll moves on within this frame, after its event: observed anew, the observer looks again
+    // at what is painted.
+    watching.current?.unobserve(el);
+    watching.current?.observe(el);
+    const end = toEndOf(el);
+    setAway(end > Math.max(400, el.clientHeight));
     if (stickToBottom.current) readingUp.delete(agentId);
     else readingUp.add(agentId);
     if (stickToBottom.current) setSeenId(null);
     else if (seenId === null) setSeenId(messages[messages.length - 1]?.id ?? 0);
-    // Back at the bottom, what was loaded far above is let go again: it comes back the same way.
-    const conv = conversation.data;
-    if (stickToBottom.current && conv && conv.messages.length > 400 && !fetchingOlder.current)
-      qc.setQueryData<Conversation>(qk.conversation(agentId), (cur) => cur && { ...cur, messages: cur.messages.slice(-100), has_more: true });
-    // A change that came in since the last look still counts: scrolling itself doesn't change the place.
-    keepView();
+    // Only once one rests at the end: someone who turns round there still needs what is above.
+    window.clearTimeout(trimming.current);
+    if (stickToBottom.current)
+      trimming.current = window.setTimeout(() => {
+        if (stickToBottom.current && fetchingOlder.current !== agentId) letGoOfOlder(agentId, 400);
+      }, 2000);
     loadOlder();
   };
 
-  const toEnd = () => scroller.current?.scrollTo({ top: 0, behavior: "smooth" });
+  const toEnd = () => {
+    const el = scroller.current;
+    if (!el || toEndOf(el) <= 1) return;
+    heading.current = true;
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  };
+  const stopHeading = () => {
+    heading.current = false;
+  };
+  // What was written on the way has moved the end further down.
+  const onScrollEnd = () => {
+    const el = scroller.current;
+    if (!el || !heading.current) return;
+    el.scrollTop = el.scrollHeight;
+    // Once more in the next frame: the last step of the glide can still come after this.
+    requestAnimationFrame(() => {
+      if (heading.current) el.scrollTop = el.scrollHeight;
+      stopHeading();
+    });
+  };
 
   if (!agent) return null;
   const newCount = seenId === null ? 0 : messages.filter((m) => m.id > seenId && said(m)).length;
@@ -316,8 +379,16 @@ export function ChatPanel({
       </header>
 
       <div className="relative flex min-h-0 flex-1 flex-col">
-      <div ref={scroller} onScroll={onScroll} className="scroll-thin flex min-h-0 flex-1 flex-col-reverse overflow-x-hidden overflow-y-auto [overflow-anchor:none]">
-        <div ref={content} className={clsx(column, "mb-auto")}>
+      <div
+        ref={scroller}
+        data-part="chat-scroll"
+        onScroll={onScroll}
+        onScrollEnd={onScrollEnd}
+        onWheel={stopHeading}
+        onTouchStart={stopHeading}
+        className={"scroll-thin min-h-0 flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none]"}
+      >
+        <div ref={content} className={column}>
         {conversation.isLoading && (
           <div className="flex justify-center py-8">
             <Spinner />

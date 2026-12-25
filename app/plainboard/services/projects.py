@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import get_config
 from ..events import bus
-from ..models import Attachment, Idea, InboxItem, Project, ProjectMember, ProjectRole, Task, User, utcnow
+from ..models import Attachment, Idea, InboxItem, Project, ProjectMember, ProjectRole, SupportAgent, Task, User, utcnow
 from ..schemas import AgentCreate, ProjectCreate, ProjectOut, ProjectUpdate, TaskCreate
 from ..security import decrypt, encrypt
 from . import accounts as account_service
@@ -294,7 +294,7 @@ async def delete(session: AsyncSession, project: Project, runner=None, *, files:
 
 async def _delete(session: AsyncSession, project: Project, runner, files: bool) -> None:
     from . import landings as landing_service
-    from . import thumbnails
+    from . import support_files, thumbnails
     from .board import storage_path
 
     if runner is not None:
@@ -320,6 +320,7 @@ async def _delete(session: AsyncSession, project: Project, runner, files: bool) 
             raise ServiceError(f"The project's folders could not be deleted, so the project is still there: {result.detail}. Try again, or delete it without them.")
     attachments = (await session.scalars(select(Attachment).where(Attachment.project_id == project.id))).all()
     files = [storage_path(a) for a in attachments]
+    supporters = list(await session.scalars(select(SupportAgent.id).where(SupportAgent.project_id == project.id)))
     peers = await issue_links.project_goes(session, project.id)
     await build_service.project_goes(session, project.id)
     await session.delete(project)
@@ -329,6 +330,7 @@ async def _delete(session: AsyncSession, project: Project, runner, files: bool) 
     for path in files:
         path.unlink(missing_ok=True)
         thumbnails.discard(path.name)
+    await support_files.discard(supporters)
 
 
 async def get(session: AsyncSession, project_id: int) -> Project:

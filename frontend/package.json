@@ -27,12 +27,12 @@
     "@tiptap/react": "^3.35.3",
     "@tiptap/starter-kit": "^3.35.3",
     "clsx": "^2.1.1",
-    "i18next": "^26.5.11",
+    "i18next": "^27.2.16",
     "lucide-react": "^1.91.0",
-    "mermaid": "^12.4.1",
+    "mermaid": "^13.0.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "react-i18next": "^17.1.9",
+    "react-i18next": "^18.0.4",
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1",
     "remark-parse": "^11.0.0",
@@ -45,8 +45,8 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
     "tailwindcss": "^4.3.3",
-    "typescript": "^7.0.2",
-    "vite": "^8.4.4"
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
   },
   "overrides": {
     "postcss-selector-parser": "^6.1.5"

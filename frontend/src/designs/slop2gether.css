@@ -137,7 +137,7 @@
 [data-design="slop2gether"] [data-part="send"] {
   border-radius: 9999px;
 }
-[data-design="slop2gether"] [data-part="you-plate"] {
+[data-design="slop2gether"] :is([data-part="you-plate"], [data-part="optional-plate"]) {
   border-radius: 9999px;
 }
 [data-design="slop2gether"] ::selection {

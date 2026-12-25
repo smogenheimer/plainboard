@@ -207,6 +207,13 @@ export const useOwnNotes = (agentId: number) =>
 /** The chats whose reader is further up, among older messages. */
 export const readingUp = new Set<number>();
 
+/** The next frame, when the page knows where its readers have scrolled to; a hidden page has none. */
+const nextFrame = () =>
+  new Promise<void>((resolve) => {
+    requestAnimationFrame(() => resolve());
+    setTimeout(resolve, 100);
+  });
+
 export function useConversation(agentId: number | null) {
   const qc = useQueryClient();
   return useQuery({
@@ -216,6 +223,7 @@ export function useConversation(agentId: number | null) {
       const current = () => qc.getQueryData<Conversation>(qk.conversation(id));
       const before = current()?.messages ?? [];
       const fresh = await api.get<Conversation>(`/agents/${id}/conversation`);
+      await nextFrame();
       return mergeNewest(fresh, before, current, () => readingUp.has(id), (beforeId) =>
         api.get<Conversation>(`/agents/${id}/conversation?before_id=${beforeId}&limit=200`),
       );

@@ -23,6 +23,7 @@ from pathlib import Path
 from plainboard_protocol import JobSpec, JobState, WorkspaceSpec
 from plainboard_protocol.leaks import scrub
 
+from . import deletions
 from .config import JOBS_ROOT
 from .workspace import resolve_workspace, tool_env
 
@@ -32,6 +33,7 @@ TAIL_CHARS = 1000
 STOP_GRACE_SECONDS = 10
 STOP_POLL_SECONDS = 0.1
 RETENTION_SECONDS = 7 * 24 * 3600
+CLEANUP_WAIT = 40  # seconds a start waits for a cleanup in its folder; the app waits 60 for the answer
 
 
 @dataclass
@@ -89,6 +91,8 @@ async def _watch(job: Job, secrets: dict[str, str]) -> None:
 
 async def start(spec: JobSpec, cwd: Path | None = None) -> JobState:
     """``cwd``: a folder of the runner's own outside the workspaces (a train's clone)."""
+    if cwd is None and not await deletions.starting(resolve_workspace(WorkspaceSpec(path=spec.workspace)), CLEANUP_WAIT):
+        raise ValueError("PlainBoard still deletes build outputs in this folder because the disk is short: start the job again in a minute")
     if spec.id in _jobs and not _mirrors(spec.id):  # a running mirror is taken over: its build runs here after all
         raise ValueError(f"Job {spec.id} already exists")
     cwd = cwd or resolve_workspace(WorkspaceSpec(path=spec.workspace))

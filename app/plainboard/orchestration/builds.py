@@ -47,6 +47,7 @@ from . import build_answers as answers
 from . import inbox, prompts
 from .agent_builds import AgentBuilds, sources
 from .build_servers import BuilderRefused, BuildServers
+from .build_watch import BuildWatch
 from .runner_client import RunnerError, RunnerRefused, RunnerUnavailable, UpdateRefused
 from .tunnel import Tunnel
 
@@ -76,7 +77,7 @@ CARRY_BYTES = 64 * 1024
 MAX_LOST = 2  # lost so often: then the project's runner
 TAIL_BYTES = 4000
 SIGN_BYTES = 128 * 1024  # of the output's end, looked through for a want of memory
-EXIT_CODES = {build_service.LIMIT: 124, build_service.CANCELLED: 130}
+EXIT_CODES = {build_service.LIMIT: 124, build_service.CANCELLED: 130, build_service.NOWHERE: 69}  # 69: as pb-build itself then ends (runner build_command.py)
 
 AGAIN = {
     "lost": "Runs again: the build server was gone.",
@@ -88,12 +89,18 @@ AGAIN = {
 NO_MEMORY = "It needs more memory than any build server has."
 
 
+def _builds(n: int) -> str:
+    return "1 build is running" if n == 1 else f"{n} builds are running"
+
+
 class Builds:
     def __init__(self, runs: RunManager) -> None:
         self._runs = runs
         self.servers = BuildServers(runs.runners)
         self.keys: set[str] = set()  # jobs that are builds
         self.agents = AgentBuilds(self)  # those agents start themselves
+        self.watch = BuildWatch(self)
+        self._details: dict[int, str] = {}  # build that waits -> more about why (AgentBuildOut.detail)
         self._agent_waits = False
         self._task: asyncio.Task[None] | None = None
         self._wake = asyncio.Event()
@@ -182,6 +189,7 @@ class Builds:
             self._begin(("look", server_id), lambda i=server_id: self._look_at(i))
         if wait:
             await asyncio.gather(*self._tasks.values())
+        self._begin(("watch", 0), self.watch.look)
         async with self._runs._sm() as s:
             if time.monotonic() - self._cleaned > 3600:
                 self._cleaned = time.monotonic()
@@ -436,6 +444,14 @@ class Builds:
             return None, build
         return shown.model_copy(update={"running": False, "exit_code": build.exit_code if build.end == "exited" else EXIT_CODES.get(build.stop, 1)}), build
 
+    def said(self, b: Build) -> str:
+        """Why a build in the queue waits, with what is known of the queue right now."""
+        return " ".join(x for x in (b.reason or "Waits for its turn.", self._details.get(b.id, "")) if x)
+
+    async def waits(self, s: AsyncSession, jobs: list[str]) -> dict[str, str]:
+        """``services/builds.waits``, with that."""
+        return {key: self.said(b) for key, b in (await build_service.queued_of(s, jobs)).items()}
+
     # ------------------------------------------------------------------ handing out
 
     async def _hand_out(self) -> None:
@@ -453,12 +469,16 @@ class Builds:
                 free.setdefault(self._runner_name(b.project_id), slots)
                 if b.on_runner and b.status != BuildStatus.QUEUED:
                     free[self._runner_name(b.project_id)] -= 1
-            waiting = []
+            waiting, nowhere = [], []
             for b in queued:
                 if not self._runs.runners.accepts(b.project_id) or not self.servers.runner_ready(b.project_id):
                     await self._waits(s, b, "Waits until the project's runner is ready.")  # its code comes from there
+                    continue
+                w = self._waiting(b, projects[b.project_id], servers, now)
+                if build_service.no_local(b) and (w.must or not w.servers and not w.soon):
+                    nowhere.append((b, w))
                 else:
-                    waiting.append(self._waiting(b, projects[b.project_id], servers, now))
+                    waiting.append(w)
             running = [
                 build_service.Running(b.project_id, b.server_id, b.memory_mb, b.cpus, (b.repository_id, b.slot))
                 for b in builds if b.server_id is not None and b.status != BuildStatus.QUEUED
@@ -469,6 +489,7 @@ class Builds:
             ]  # fmt: skip
             choice = build_service.choose(waiting, machines, running, await build_service.usage(s, now), free)
             by_id = {b.id: b for b in queued}
+            self._details = self._more(waiting, choice, running, {name: slots - n for name, n in free.items()}, slots)
             for build_id, why in choice.reasons.items():
                 await self._waits(s, by_id[build_id], why)
             for build_id, server_id in choice.start.items():
@@ -484,8 +505,39 @@ class Builds:
                     if given:
                         self._giving[build_id] = asyncio.create_task(self._give(build_id, server_id), name=f"build-{build_id}")
                         await self._tell(s, b)
+            for b, w in nowhere:
+                async with self._lock(b.id):
+                    await s.refresh(b)
+                    if b.status == BuildStatus.QUEUED:
+                        await self._finish(s, b, "stopped", stop=build_service.NOWHERE, reason=self._nowhere(b, w))
         for server_id in {x for x in choice.start.values() if x is not None}:
             log.info("Builds given to build server %s", server_id)
+
+    @staticmethod
+    def _more(waiting: list[build_service.Waiting], choice: build_service.Choice, running: list[build_service.Running], here: dict[str, int], slots: int) -> dict[int, str]:
+        """How many builds are running where these want to, and their place. ``here``: builds each runner has."""
+        there = [r.server for r in running] + [x for x in choice.start.values() if x is not None]
+        out = {}
+        for w in waiting:
+            if (place := choice.places.get(w.id)) is not None:
+                on = here.get(w.runner or "", 0) + sum(1 for x in waiting if x.runner == w.runner and choice.start.get(x.id, 0) is None)
+                out[w.id] = (
+                    f"{_builds(on)} there, at most {slots} at once. It is about number {place[0]} of {place[1]} in the queue; that can change, as projects take turns."
+                    if slots
+                    else "The runner takes no builds (its limit is 0)."
+                )
+            elif choice.reasons.get(w.id) in (build_service.FULL, build_service.BUSY):
+                out[w.id] = f"{_builds(sum(1 for x in there if x in w.servers))} on the build servers it may use."
+        return out
+
+    @staticmethod
+    def _nowhere(b: Build, w: build_service.Waiting) -> str:
+        """Why no build server can take a build that must not run on the runner."""
+        if code := b.fails.get("code"):
+            return f"A build server can't have its code: {code}."
+        if w.must:
+            return NO_MEMORY if b.fails.get("memory") and not int(b.fails.get("lost") or 0) >= MAX_LOST else "The build servers it ran on were gone before it ended."
+        return build_service.ENDS.get(w.why, build_service.NOT_READY)
 
     def _runner_name(self, project_id: int) -> str:
         return str(self._runs.runners.runner_id(project_id) or "built-in")
@@ -535,15 +587,18 @@ class Builds:
             return self.servers.away_for(server.id) < GRACE_SECONDS
         return state == "testing" and not problem and time.monotonic() - self.servers.connected_at.get(server.id, 0) < TESTING_SECONDS
 
+    def _updates(self, server: BuildServer) -> bool:
+        return server.enabled and server.id in self.servers.updating
+
     def _waiting(self, b: Build, project: Project, servers: dict[int, BuildServer], now: datetime) -> build_service.Waiting:
         settings = build_service.settings_of(project)
         shared = [x for x in servers.values() if settings.enabled and build_service.may_use(x, project) and build_service.arch_ok(project, x)]
         fit = [x for x in shared if not build_service.broken(project, x)]
         why = build_service.NO_SERVER
         if not shared:
-            why = "Waits for a build server: none is shared with this project."
+            why = build_service.NOT_SHARED
         elif not fit:
-            why = "Waits: the project's image or setup script fails on the build servers until one of them changes."
+            why = build_service.BROKEN
         if had := b.fails.get("had"):  # only where it gets what it is to have now, or all there is
             larger = [x for x in fit if self._takes(project, x, b.kind) and build_service.memory_of(x) > had]
             enough = min(b.memory_mb, max(map(build_service.memory_of, larger), default=0))
@@ -552,10 +607,11 @@ class Builds:
             fit = [x for x in larger if build_service.memory_of(x) >= enough]
         only_here = bool(b.fails.get("code") or b.fails.get("here"))
         falls_back = settings.fallback == "runner" or not settings.enabled or only_here
+        never = build_service.no_local(b)  # then ``must`` is where it ends (_hand_out)
         return build_service.Waiting(
             id=b.id, project=b.project_id, kind=b.kind, waited=(now - b.created_at).total_seconds(), memory_mb=b.memory_mb, cpus=b.cpus, place=(b.repository_id, b.slot),
-            servers=frozenset(x.id for x in fit if self._usable(project, x, b)), soon=any(self._soon(x) for x in fit),
-            runner=self._runner_name(b.project_id) if falls_back else None, must=falls_back and bool(b.fails.get("runner") or only_here), why=why,
+            servers=frozenset(x.id for x in fit if self._usable(project, x, b)), soon=any(self._soon(x) or never and self._updates(x) for x in fit),
+            runner=self._runner_name(b.project_id) if falls_back and not never else None, must=(falls_back or never) and bool(b.fails.get("runner") or only_here), why=why,
         )  # fmt: skip
 
     async def _waits(self, s: AsyncSession, b: Build, why: str) -> None:
@@ -616,7 +672,7 @@ class Builds:
             for n, place in enumerate(places):
                 spec.sources[n], problem = await self._describe(spec.project, place, detached)
                 if problem:
-                    await self._not_given(build_id, server_id, f"Runs on the project's runner. A build server can't have its code: {problem}."[:500], code=True)
+                    await self._not_given(build_id, server_id, f"Runs on the project's runner. A build server can't have its code: {problem}."[:500], code=problem[:400])
                     return
             for source, place in zip(spec.sources, places, strict=True):
                 await self._send_code(client, spec, source, place)
@@ -637,7 +693,7 @@ class Builds:
             if exc.status >= 500 and not failed:  # the runner's own trouble: once more
                 await self._not_given(build_id, None, pack=True)
             else:
-                await self._not_given(build_id, server_id, "Its code could not be packed for a build server.", code=True)
+                await self._not_given(build_id, server_id, "Its code could not be packed for a build server.", code="it could not be packed")
         except BuilderRefused as exc:
             log.warning("Build server %s did not take build %s: %s", server_id, build_id, exc)
             await self._not_given(build_id, server_id, AGAIN["disk"] if exc.status == 507 else "Runs elsewhere: the build server did not take it.")
@@ -956,6 +1012,8 @@ class Builds:
     async def _again(self, s: AsyncSession, b: Build, why: str) -> None:
         await s.commit()
         await self._new_log(b)
+        if build_service.no_local(b) and b.fails.get("code"):
+            why = ""  # that it runs on the runner now: it ends instead (_hand_out)
         if not await self._set(s, b, Build.status != BuildStatus.DONE, **self._queued(why), log_no=Build.log_no + 1):
             return
         await self._tell(s, b)
@@ -973,13 +1031,13 @@ class Builds:
         if end == "lost" and fails[end] >= MAX_LOST:
             fails["runner"] = True
         if end == "access":  # on every server
-            fails["code"] = True
+            fails["code"] = "git asks for a sign-in, which a build server does not have"
         if end == "memory":
             had, most = await self._memory(s, project, b)
             fails["had"] = max(had, int(b.fails.get("had") or 0))
             b.memory_mb = build_service.more_memory(had, b.peak_memory_mb, most) if had < most else had
             if had >= most:
-                if not falls_back:
+                if not falls_back and not build_service.no_local(b):
                     b.fails = fails
                     await self._finish(s, b, "memory", reason=NO_MEMORY)
                     return
@@ -1033,7 +1091,7 @@ class Builds:
                     self._copied.pop(key, None)
                     return False
             except RunnerError:
-                if stop != build_service.CANCELLED and not b.on_runner:
+                if stop not in (build_service.CANCELLED, build_service.NOWHERE) and not b.on_runner:
                     raise  # with the next look
         values = {"status": BuildStatus.DONE, "end": end, "exit_code": exit_code, "stop": stop, "finished_at": utcnow(), "reason": reason or self._kept(b)}
         if not await self._set(s, b, Build.status != BuildStatus.DONE, **values):

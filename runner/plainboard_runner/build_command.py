@@ -34,6 +34,9 @@ TOKEN, URL, WORKSPACE, INSIDE = "PLAINBOARD_BUILDS", "PLAINBOARD_BUILDS_URL", "P
 
 RUNNING_SECONDS, WAITING_SECONDS, LOCAL_SECONDS = 1.0, 2.0, 5.0  # between questions to the app
 SAY_WAITING_SECONDS = 15.0
+SAY_CHANGED_SECONDS = 60.0  # at the earliest after the last line about it: the reason why it waits is another one
+SAY_AGAIN_SECONDS = 600.0  # ... or the same, and only its place or the like changed
+NO_SERVER = 69  # with --no-local, as sysexits.h's "service unavailable"; the wrapper has it too
 GONE_SECONDS = 600.0  # the app does not answer for so long: the command runs here
 ASK_SECONDS = 30.0
 STOP_SECONDS = 10.0  # for a command that runs here to end, before it is killed
@@ -61,9 +64,13 @@ with the command's exit code.
   -w, --with REPOSITORY   the build also needs this other clone of your workspace, next to this one as here
   -e, --env NAME[=VALUE]  set this variable for the command; your shell's variables don't go along by themselves
   -c, --shell LINE        a shell command line instead of a command
+      --no-local          never run it right here. When no build server can take it, or the last one goes away
+                          meanwhile, it ends with exit code 69 and a line that says why; a busy one is waited for.
+                          Inside a build it changes nothing
 END
 }
 line=
+only=
 while [ $# -gt 0 ]; do
   case "$1" in
     --) shift; break ;;
@@ -75,6 +82,7 @@ while [ $# -gt 0 ]; do
         -e|--env) case "$2" in *=*) export "$2" ;; esac ;;
       esac
       shift 2 ;;
+    --no-local) only=1; shift ;;
     --shell=*) line=${1#--shell=}; shift ;;
     --env=*=*) export "${1#--env=}"; shift ;;
     --result=*|--with=*|--env=*) shift ;;
@@ -83,6 +91,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 if [ -z "$line" ] && [ $# -eq 0 ]; then usage >&2; exit 2; fi
+if [ -n "$only" ] && [ -z "$PLAINBOARD_BUILD" ]; then
+  echo "pb-build: not run (--no-local): there are no build servers for this shell." >&2
+  exit 69
+fi
 if [ -z "$line" ] && [ $# -eq 1 ]; then case "$1" in *[[:space:]]*) line=$1 ;; esac; fi
 if [ -n "$line" ]; then
   if command -v bash >/dev/null 2>&1; then exec bash -c "$line"; fi
@@ -145,6 +157,7 @@ class Options:
         self.results: list[str] = []
         self.neighbours: list[str] = []
         self.env: dict[str, str] = {}
+        self.no_local = False
         line = ""
         names = {"-c": "shell", "--shell": "shell", "-r": "result", "--result": "result", "-w": "with", "--with": "with", "-e": "env", "--env": "env"}
         while args:
@@ -154,6 +167,9 @@ class Options:
                 break
             if not word.startswith("-"):
                 break
+            if word == "--no-local":
+                self.no_local, args = True, args[1:]
+                continue
             flag, given, value = word.partition("=") if word.startswith("--") else (word, "", "")
             if flag not in names:
                 raise Usage(f"unknown option {word} ({NAME} --help)")
@@ -183,6 +199,11 @@ class Options:
 
 def say(text: str) -> None:
     print(f"{NAME}: {text}", file=sys.stderr, flush=True)
+
+
+def not_run(why: str, shown: bool = False) -> int:
+    say(f"not run (--no-local): {why}" + (" The output above does not count." if shown else ""))
+    return NO_SERVER
 
 
 # --- the state of a clone -----------------------------------------------------------------------
@@ -503,28 +524,40 @@ class Build:
         self.shown = 0  # bytes of it
         self.failed = ""  # result files that did not come back
         self.patterns: list[str] = []  # of the result files, from the top of the clone
+        self.said, self.said_at = ("", ""), 0.0  # the last line about why it waits: the reason, more about it
 
     def run(self, spec: dict[str, Any]) -> int:
         self.patterns = spec["results"]
-        begun, told = time.monotonic(), False
+        begun = time.monotonic()
         state = self.app.ask("POST", "", {"id": self.id, **spec})
         self.log = state["log"]
         while True:
+            if state.get("no_server"):
+                return not_run(state["reason"], bool(self.shown))
             if state["do"] == "local":
+                if self.options.no_local:  # an app from before that option
+                    self.cancel()
+                    return not_run("no build server takes it.", bool(self.shown))
                 return self.here()
             if state["do"] == "results":
                 self.results(state)
             elif state["do"] == "done":
                 self.show(state["log_path"], None)
                 return self.ended(state)
-            elif not state["running"] and not told and time.monotonic() - begun > SAY_WAITING_SECONDS:
-                told = True
-                say("waiting for its turn")
+            elif not state["running"] and time.monotonic() - begun > SAY_WAITING_SECONDS:
+                self.waits(state["reason"] or "waiting for its turn", state.get("detail", ""))
             chunk = self.read(state["log_path"])
             if len(chunk) < READ:
-                time.sleep(RUNNING_SECONDS if state["running"] else WAITING_SECONDS if told else 0.5)
+                time.sleep(RUNNING_SECONDS if state["running"] else WAITING_SECONDS if self.said_at else 0.5)
             state = self.app.ask("GET", f"/{self.id}")
             self.show(state["log_path"], chunk, state["log"])
+
+    def waits(self, reason: str, detail: str) -> None:
+        """Why, when that is new. Its place changes all the time: said again only now and then, as a sign of life."""
+        since = time.monotonic() - self.said_at if self.said_at else SAY_AGAIN_SECONDS
+        if since >= (SAY_CHANGED_SECONDS if reason != self.said[0] else SAY_AGAIN_SECONDS) and (reason, detail) != self.said:
+            self.said, self.said_at = (reason, detail), time.monotonic()
+            say(f"{reason} {detail}".strip())
 
     def read(self, path: str) -> bytes:
         try:
@@ -663,6 +696,8 @@ def main(args: list[str]) -> int:
         return 2
     workspace = Path(os.environ.get(WORKSPACE) or "/nowhere")
     if not os.environ.get(TOKEN) or not os.environ.get(URL) or (found := place(workspace)) is None:
+        if options.no_local:
+            return not_run("this is no clone of your workspace.")
         directly(options)
     top, clone, subdir = found
     build = Build(options, top)
@@ -689,6 +724,10 @@ def main(args: list[str]) -> int:
             except (OnlyHere, OSError) as exc:
                 why = why or f"{name} can't be built elsewhere: {exc}"[:300]
                 states.append({"folder": name, "commit": "0" * 40})
+        if options.no_local:
+            if why:
+                return not_run(f"{why}.")
+            spec["no_local"] = True
         return build.run({**spec, "sources": states, "here": why})
     except Usage as exc:
         say(str(exc))
@@ -698,6 +737,9 @@ def main(args: list[str]) -> int:
         return 130
     except Gone as exc:
         # Before anything ran this is an app that does not build on servers; after that it was lost for long.
+        if options.no_local:
+            build.cancel()
+            return not_run(f"PlainBoard gives it to no build server ({exc}).", bool(build.shown))
         if build.shown:
             say(f"PlainBoard is gone ({exc}): starting again here; the output above does not count")
         build.cancel()

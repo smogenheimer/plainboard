@@ -16,20 +16,27 @@ the user, without reading the list once: named tickets have to be answered one b
 The same tickets are brought up at most twice: once while other work still runs, and once more when
 nothing runs at all, which is the standstill that costs most. New tickets are news, but not before
 an hour has passed. A ticket that waits for the user belongs on the user's list (``user_action``):
-the manager is told so, and such a ticket is not counted. A project with nothing to do, or one that
-works one step at a time on purpose, costs nothing or next to nothing.
+the manager is told so, and such a ticket is not counted.
+
+Nobody waits for an optional decision, so its ticket counts as ready, and the decision itself is
+brought up once when the whole team rests, also without free slots or ready tickets: then the manager
+decides it, or the project would stand until the user answers. One whose limit is still to come is
+left to the user until then.
+
+A project with nothing to do, or one that works one step at a time on purpose, costs nothing or next to nothing.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models import ACTIVE_RUN_STATUSES, Agent, Assignment, Project, Run, Task, TaskStatus
+from ..models import ACTIVE_RUN_STATUSES, Agent, Assignment, Decision, Project, Run, Task, TaskStatus
 from . import board as board_service
+from . import decisions as decision_service
 from .timing import duration
 from .util import truncate
 
@@ -48,18 +55,25 @@ class Standstill:
     idle: list[str]
     quiet_seconds: float
     resting: bool  # no assignment is open: nothing will report back, the whole team rests
+    decisions: list[tuple[Decision, int]] = field(default_factory=list)  # optional ones to decide now, with their ticket's number
+    asked: dict[int, str] = field(default_factory=dict)  # ticket id -> its optional decisions that are left to the user for now
 
     @property
-    def ticket_ids(self) -> frozenset[int]:
-        return frozenset(t.id for t in self.tickets)
+    def subjects(self) -> frozenset[int]:
+        return _subjects(self.tickets, self.decisions)
+
+
+def _subjects(tickets: list[Task], decisions: list[tuple[Decision, int]]) -> frozenset[int]:
+    """What the manager hears of: tickets by their id, decisions by their negative one."""
+    return frozenset([*(t.id for t in tickets), *(-d.id for d, _ in decisions)])
 
 
 def is_news(found: Standstill, told: tuple[frozenset[int], bool] | None) -> bool:
-    """``told``: the tickets the manager heard of last, and whether the team rested then. A ticket
+    """``told``: the tickets (and optional decisions) the manager heard of last, and whether the team rested then. A ticket
     it has not heard of is news (fewer of the same are not). The same ones are, once, when the team
     has come to rest since: while work ran, leaving them could mean "after that", and now nothing
     comes after."""
-    return told is None or not found.ticket_ids <= told[0] or (found.resting and not told[1])
+    return told is None or not found.subjects <= told[0] or (found.resting and not told[1])
 
 
 async def ready(session: AsyncSession, project: Project) -> list[Task]:
@@ -70,6 +84,11 @@ async def ready(session: AsyncSession, project: Project) -> list[Task]:
         later = await board_service.untouched(session, project.id, (TaskStatus.BACKLOG,))
         tickets += sorted(later, key=lambda t: URGENCY.get(t.priority, len(URGENCY)))  # stable: the board's order within a priority
     return tickets
+
+
+async def standing(session: AsyncSession, project: Project) -> frozenset[int]:
+    """The subjects that could still be brought up, now or once a slot is free or the team rests."""
+    return _subjects(await ready(session, project), await decision_service.open_optional(session, project.id))
 
 
 async def find(session: AsyncSession, project: Project, limit: int, waiting: frozenset[int] | set[int], now: datetime) -> Standstill | None:
@@ -86,18 +105,26 @@ async def find(session: AsyncSession, project: Project, limit: int, waiting: fro
     if quiet < QUIET_SECONDS:
         return None
     capacity = await board_service.capacity(session, project.id, limit, except_run_id=0, waiting=waiting)
-    if not capacity.free or not capacity.idle:
-        return None
-    tickets = await ready(session, project)
-    if not tickets:
-        return None
+    tickets = await ready(session, project) if capacity.free and capacity.idle else []
     open_work = await session.scalar(select(Assignment.id).where(Assignment.project_id == project.id, Assignment.status.in_(board_service.OPEN_ASSIGNMENT_STATUSES)).limit(1))
-    return Standstill(manager.id, tickets, capacity.free, limit, capacity.idle, quiet, resting=open_work is None)
+    optional = await decision_service.open_optional(session, project.id)
+    decisions = [(d, n) for d, n in optional if d.decide_by is None or d.decide_by <= now] if open_work is None else []
+    if not tickets and not decisions:
+        return None
+    return Standstill(manager.id, tickets, capacity.free, limit, capacity.idle, quiet, resting=open_work is None, decisions=decisions, asked=decision_service.notes([x for x in optional if x not in decisions]))
 
 
 def text(found: Standstill) -> str:
     """The update the manager gets. It has no clock: how long nothing happened is said."""
-    lines = [f"- #{t.number} {truncate(t.title, 80)} ({t.status.replace('_', ' ')})" for t in found.tickets[:MAX_TICKETS]]
+    parts = [_tickets_text(found)] if found.tickets else []
+    if found.decisions:
+        listed = "\n".join(decision_service.line(d, number) for d, number in found.decisions)
+        parts.append(f"PlainBoard: the team rests and the user has not answered these optional decisions. Decide them now, nothing else will bring them up, and start the work they held up: {decision_service.HOW_TO_DECIDE}\n{listed}")
+    return "\n\n".join(parts)
+
+
+def _tickets_text(found: Standstill) -> str:
+    lines = [f"- #{t.number} {truncate(t.title, 80)} ({t.status.replace('_', ' ')})" + found.asked.get(t.id, "") for t in found.tickets[:MAX_TICKETS]]
     more = f"\n(+{len(found.tickets) - MAX_TICKETS} more: list_tasks)" if len(found.tickets) > MAX_TICKETS else ""
     return (
         f"PlainBoard: for {duration(found.quiet_seconds)} nothing was ordered, {found.free} of {found.limit} member slots are free "

@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 
 from plainboard_protocol import CompletionSpec
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import get_config
@@ -242,7 +243,6 @@ class ContextManager:
         uncovered = await self._uncovered(session, conv, before_id=message_id, text_only=True)
         # After a summary made in the background: what was said while it was made is not in it.
         carried = agent.id in self.carry
-        self.carry.discard(agent.id)
         if carried:
             keep = len(uncovered)
         else:
@@ -253,6 +253,8 @@ class ContextManager:
             elif len(conv.summary or "") > OVERSIZED_SUMMARY:
                 try:
                     await self.compress(session, agent, conv, before_id=message_id)
+                except SQLAlchemyError:
+                    raise  # this session cannot go on
                 except Exception as exc:  # the turn still goes on with the long memory
                     log.warning("Shortening the memory of agent %s failed: %s", agent.id, str(exc)[:200])
                 uncovered = await self._uncovered(session, conv, before_id=message_id, text_only=True)
@@ -264,6 +266,7 @@ class ContextManager:
         conv.session_sections = current
         conv.todos_shown = todos
         await session.commit()
+        self.carry.discard(agent.id)
         head = "\n\n".join(part for part in (scratchpad_service.block(scratchpad), todos, text) if part)
         return Turn(conv.system_prompt, prompts.fresh_session_prompt(recent, head), None)
 

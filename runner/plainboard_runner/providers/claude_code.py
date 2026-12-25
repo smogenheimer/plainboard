@@ -857,8 +857,14 @@ async def server_models(cli_path: str | None = None) -> list[Any]:
     return [m for m in info.get("models") or [] if isinstance(m, dict)]
 
 
+async def _with_images(spec: CompletionSpec) -> AsyncIterator[dict[str, Any]]:
+    images = [{"type": "image", "source": {"type": "base64", "media_type": i.media_type, "data": i.data}} for i in spec.images]
+    yield {"type": "user", "message": {"role": "user", "content": [*images, {"type": "text", "text": spec.prompt}]}, "parent_tool_use_id": None}
+
+
 class ClaudeCodeProvider(Provider):
     name = "claude_code"
+    sees_images = True
 
     def __init__(self) -> None:
         self._plans: dict[str, tuple[float, str | None, str | None]] = {}  # sign-in -> (when, subscription, tier)
@@ -1142,7 +1148,7 @@ class ClaudeCodeProvider(Provider):
         result: ResultMessage | None = None
         try:
             async with ClaudeSDKClient(options=options) as client:
-                await client.query(spec.prompt)
+                await client.query(_with_images(spec) if spec.images else spec.prompt)
                 async for message in client.receive_response():
                     if isinstance(message, AssistantMessage):
                         texts.extend(b.text for b in message.content if isinstance(b, TextBlock))

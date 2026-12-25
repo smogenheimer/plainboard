@@ -64,9 +64,9 @@ class Table:
 AGENT = {"created_by_agent_id": "agents"}
 # Not moved: doc_watch and repo_tags (where the docs watcher read, starts anew), search_documents and search_cursors (services/search), made again from these on the other side,
 # builds (#299: like trains; the switch for build servers starts off, they are this side's),
-# idea_changes (what can be undone right now: its ids are this side's), promotions (#129: like landings and trains, the flow of this side), action_runs (#213: runs of this side, like jobs), dashboard_values and dashboard_points (#217: fetched anew on the other side), and support_requests and support_messages (#253, #256: questions answered here, with this side's provider sessions).
+# idea_changes (what can be undone right now: its ids are this side's), promotions (#129: like landings and trains, the flow of this side), action_runs (#213: runs of this side, like jobs), dashboard_values and dashboard_points (#217: fetched anew on the other side), and support_requests, support_messages and support_files (#253, #256, #318: questions answered here, with this side's provider sessions).
 TABLES: tuple[Table, ...] = (
-    Table("projects", sealed=("github_token_enc",), reset={"workspace_path": None, "account_id": None, "account_ids": [], "blocked_account_ids": None, "runner_id": None, "owner_id": None, "system": False, "build_settings": None}),
+    Table("projects", sealed=("github_token_enc",), reset={"workspace_path": None, "account_id": None, "account_ids": [], "blocked_account_ids": None, "runner_id": None, "owner_id": None, "system": False, "build_settings": None, "build_watch": None}),
     Table("agents", reset={"account_id": None, "team_pause": False, "supervisor": False}, late={"doc_site_id": "doc_sites"}),
     Table("repositories", sealed=("token_enc", "ssh_key_enc"), reset={"tidied_at": None, "tidy_listed": None, "failing_told_at": None, "slow_told_at": None, "slow_told_seconds": None, "checks_baseline_at": None}),
     Table("mcp_servers", sealed=("env_enc", "headers_enc")),
@@ -104,7 +104,7 @@ TABLES: tuple[Table, ...] = (
     Table("issue_report_comments", ("report_id", "issue_reports"), {"report_id": "issue_reports"}),
     Table("link_questions", refs={"source_id": "issue_sources", "peer_id": "link_questions", "task_id": "tasks"}, reset={"news": ""}),  # #294
     Table("link_question_messages", ("question_id", "link_questions"), {"question_id": "link_questions"}),
-    Table("support_agents"),  # #253: with its key (only its hash), unless this installation has that key already
+    Table("support_agents", sealed=("check_key_enc",)),  # #253: with its key (only its hash), unless this installation has that key already
     Table("attachments", refs={"task_id": "tasks", "uploaded_by_agent_id": "agents", "doc_site_id": "doc_sites", "signal_id": "signals", "issue_id": "issues", "issue_comment_id": "issue_comments"}, late={"idea_id": "ideas", "replaces_id": "attachments"}),
     Table("comments", ("task_id", "tasks"), {"task_id": "tasks", "author_agent_id": "agents"}, reset={"author_user_id": None}),  # users stay behind
     Table("decisions", refs={"task_id": "tasks", "requested_by_agent_id": "agents"}, lists={"attachment_ids": "attachments"}, reset={"train_id": None}),

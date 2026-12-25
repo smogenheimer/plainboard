@@ -587,9 +587,15 @@ def news(issue: Issue, what: str) -> None:
     issue.pull, issue.delivered_at = pull, None
 
 
+def _shortened(issue: Issue, text: str, limit: int) -> str:
+    """Said before a text that a ticket gets only in part, so that no later cut takes it away."""
+    size = len(text.strip())
+    return f"(Shortened, {size} characters in all. The manager reads the rest with get_issue, issue id {issue.id}.)\n\n" if size > limit else ""
+
+
 def _forwarded(issue: Issue, comment: IssueComment) -> str:
     """A source's comment on the linked ticket: an outside person's words, not the user's."""
-    return f"**Comment on {_what(issue).lower()} {_ref(issue)} by {comment.author or 'someone'}** (outside reporter, not the user):\n\n{truncate(comment.body.strip(), 4000)}"
+    return f"**Comment on {_what(issue).lower()} {_ref(issue)} by {comment.author or 'someone'}** (outside reporter, not the user):\n\n{_shortened(issue, comment.body, 4000)}{truncate(comment.body, 4000)}"
 
 
 async def add_files(session: AsyncSession, issue: Issue, uploads: Sequence[Upload], comment: IssueComment | None = None) -> tuple[list[Attachment], int]:
@@ -762,12 +768,12 @@ def ticket_text(issue: Issue, source: IssueSource, items: list[IssueComment]) ->
     pull = issue.pull or {}
     if issue.kind == "pull" and pull.get("head"):
         head += f" Branch `{pull['head']}` into `{pull.get('base') or '?'}`{' (draft)' if pull.get('draft') else ''}."
-    parts = [head, truncate(issue.body.strip(), 8000) if issue.body.strip() else "(no text)"]
+    parts = [head, _shortened(issue, issue.body, 8000) + truncate(issue.body, 8000) if issue.body.strip() else "(no text)"]
     incoming = [c for c in items if not c.outgoing]
     if incoming:
         shown = incoming[-MAX_TICKET_COMMENTS:]
-        lines = [f"**{c.author or 'someone'}** ({c.created_at:%Y-%m-%d}): {truncate(c.body.strip(), 1500)}" for c in shown]
-        more = f"({len(incoming) - len(shown)} older comments in the issue)\n\n" if len(incoming) > len(shown) else ""
+        lines = [f"**{c.author or 'someone'}** ({c.created_at:%Y-%m-%d}): {_shortened(issue, c.body, 1500)}{truncate(c.body, 1500)}" for c in shown]
+        more = f"({len(incoming) - len(shown)} older comments: get_issue, issue id {issue.id})\n\n" if len(incoming) > len(shown) else ""
         parts.append("**Comments**\n\n" + more + "\n\n".join(lines))
     return "\n\n---\n\n".join(parts)
 

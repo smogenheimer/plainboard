@@ -685,6 +685,8 @@ class FakeRunner:
 
     async def clean_up(self, spec):
         self.cleanups = [*getattr(self, "cleanups", []), spec]
+        if spec.urgent and hasattr(self, "urgent"):
+            return await self.urgent(spec)
         return getattr(self, "cleanup_result", None) or CleanupResult()
 
     async def cleanup_candidates(self, spec):

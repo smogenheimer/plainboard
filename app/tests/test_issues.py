@@ -3,7 +3,10 @@
 import hashlib
 import hmac
 import json
+import re
 from datetime import timedelta
+from itertools import count
+from types import SimpleNamespace
 
 import httpx
 from conftest import idle, wait_for
@@ -233,6 +236,28 @@ def test_the_manager_hears_of_issues_in_bundles_and_makes_tickets_of_them(client
 
     assert "1 issues marked seen" in manager_tool(client, pid, f'TOOL dismiss_issues {{"ids": {json.dumps(ids)}}}')
     assert client.get(f"/api/projects/{pid}/issues/count").json() == {"attention": 1, "pull_attention": 0, "new": 0, "open": 2, "total": 2, "links": 0, "reports": 0, "questions": 0, "questions_open": 0}
+
+
+def test_get_issue_shows_the_newest_comments_and_counts_the_older_ones(client, project, monkeypatch):
+    pid = project["id"]
+    key = source(client, pid, kind="api", name="Helpdesk")["secret"]
+    cookies = dict(client.cookies)
+    client.cookies.clear()
+    client.post(API, json={"external_id": "h", "title": "Slow", "body": "b" * 5000, "author": "x"}, headers=bearer(key))
+    for n in range(6):
+        client.post(f"{API}/h/comments", json={"body": f"Comment {n} " + "c" * 2500, "author": "x"}, headers=bearer(key))
+    client.cookies.update(cookies)
+    (issue,) = client.get(f"/api/projects/{pid}/issues").json()["items"]
+    ids = count()
+    monkeypatch.setattr("plainboard.services.tool_outputs.secrets", SimpleNamespace(token_hex=lambda _: f"out{next(ids)}"))
+    call = f'TOOL get_issue {{"ids": [{issue["id"]}]}}'
+    page = manager_tool(client, pid, call)
+    assert "4000/5000 chars. More this turn: read_output(" in page
+    assert [n for n in range(6) if f"Comment {n} " in page] == [3, 4, 5]
+    older = re.search(r"\(3 older comments, \d+ chars\. Read this turn: read_output\(id='(\w+)'\)\.\)", page)[1]
+    ids = count()  # the same ids again: they count for one turn
+    rest = manager_tool(client, pid, f'{call}\nTOOL read_output {{"id": "{older}", "limit": 12000}}')
+    assert [n for n in range(6) if f"Comment {n} " in rest] == [0, 1, 2] and rest.count("c" * 2500) == 3
 
 
 def test_a_wake_up_held_back_by_the_quiet_time_comes_later_while_the_note_is_unread(client, project):

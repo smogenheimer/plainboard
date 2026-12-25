@@ -122,6 +122,10 @@ class Gate:
     def _lock(self, folder: str) -> asyncio.Lock:
         return self._locks.setdefault(folder, asyncio.Lock())
 
+    def held(self, folder: str) -> bool:
+        """A turn or job starts there now, or something is deleted there."""
+        return self._lock(folder).locked()
+
     @contextlib.asynccontextmanager
     async def closed(self, folders: Iterable[str]) -> AsyncIterator[None]:
         """No turn or job starts in these folders meanwhile."""
@@ -149,22 +153,25 @@ class Gate:
                     while time.monotonic() < until and await self._working(agent_id):
                         await asyncio.sleep(POLL)
                 if not await self._working(agent_id):
-                    await self._drain(folder)
+                    await self.drain(folder)
             yield
 
     async def idle(self) -> None:
         """The drains whose agent has nothing running now go at once."""
         for folder in list(self.drains):
+            if self.held(folder):  # the next time: one folder that takes long holds up no other
+                continue
             async with self._lock(folder):
                 drain = self.drains.get(folder)
                 if drain is not None and not await self._working(drain.agent_id):
-                    await self._drain(folder)
+                    await self.drain(folder)
 
     def forget(self, runner_id: int | None) -> None:
         for folder in [f for f, d in self.drains.items() if d.runner_id == runner_id]:
             del self.drains[folder]
 
-    async def _drain(self, folder: str) -> None:
+    async def drain(self, folder: str) -> None:
+        """The one waiting there goes now; the folder is closed already."""
         drain = self.drains.pop(folder)
         try:
             await drain.work(drain)

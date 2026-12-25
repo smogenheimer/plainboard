@@ -169,6 +169,7 @@ class CompletionSpec(BaseModel):
     prompt: str
     credentials: Credentials
     effort: str | None = None
+    images: list[ToolImage] = Field(default_factory=list)  # shown before the prompt; runners with the "completion_images" feature, Claude only
 
 
 class CompletionResult(BaseModel):
@@ -360,6 +361,7 @@ class CleanupSpec(BaseModel):
     need: int  # bytes to free; cleaning stops once that much is gone
     folders: list[CleanupFolder] = Field(default_factory=list)
     tmp_days: float = 0  # > 0: also leftovers in the temp folder nothing changed in for that long (the regular cleanup)
+    urgent: bool = False  # nearly full: at once, also while another cleanup runs. Without folders logs and caches only, else only these folders; hard: what no process uses, however short its agent is idle
 
 
 class CleanedItem(BaseModel):
@@ -395,6 +397,7 @@ class CleanupCandidate(BaseModel):
     agents: list[int] = Field(default_factory=list)  # home: the agents (PLAINBOARD_AGENT) whose processes work in it now
     unused: bool = False  # build: no process works in it or in the folder it is in, runs a program from it or has a file in it open (False: not known)
     measured: float = 0  # unix time its size was measured (sizes are kept for a while)
+    looked: float = 0  # unix time its safety was looked at (0: an older runner); earlier than the listing when the machine is too busy to look again in time
     locked: bool = False  # in use: a turn or job runs in its folder, or a process works in it or uses it; never deleted, not even with force
 
 
@@ -425,6 +428,7 @@ class TrimSpec(BaseModel):
     large: int  # caches below this stay as they are
     keep: int  # no cache is trimmed below this, nor below half its size
     folders: list[CleanupFolder] = Field(default_factory=list)  # whose clones are looked at: who uses a cache
+    urgent: bool = False  # nearly full: at once, also while another cleanup runs, and nothing is measured first
 
 
 class DeleteSpec(BaseModel):

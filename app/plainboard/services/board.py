@@ -461,13 +461,13 @@ async def idle_in_progress(session: AsyncSession, project_id: int) -> list[Task]
 
 async def untouched(session: AsyncSession, project_id: int, statuses: tuple[str, ...]) -> list[Task]:
     """Tickets in these columns that nothing is happening on and that aren't waiting for the user:
-    no turn, no open assignment, no branch on its way, no open question."""
+    no turn, no open assignment, no branch on its way, no open question (an optional one keeps nobody waiting)."""
     tasks = [t for status in statuses for t in await list_tasks(session, project_id, status=status)]
     if not tasks:
         return []
     busy = {
         *await session.scalars(select(Run.task_id).where(Run.project_id == project_id, Run.status.in_(ACTIVE_RUN_STATUSES))),
-        *await session.scalars(select(Decision.task_id).where(Decision.project_id == project_id, Decision.status == DecisionStatus.OPEN)),
+        *await session.scalars(select(Decision.task_id).where(Decision.project_id == project_id, Decision.status == DecisionStatus.OPEN, ~Decision.optional)),
         # An assignment stays open while it waits for its jobs, a branch is in flight until it has landed.
         *await session.scalars(select(Assignment.task_id).where(Assignment.project_id == project_id, Assignment.status.in_(OPEN_ASSIGNMENT_STATUSES))),
         *await session.scalars(select(Landing.task_id).where(Landing.project_id == project_id, Landing.status.in_(LANDING_IN_FLIGHT))),
@@ -547,6 +547,7 @@ LONG_JOB_SECONDS = 2 * 3600  # an assignment waiting this long for one job may b
 async def in_flight(session: AsyncSession, project_id: int, now: datetime | None = None) -> tuple[list[str], int]:
     """Open assignments and branches on their way to the base branch, one line each, and how many more there are. The
     manager gets this on every turn: what is already ordered comes from here, not from its memory."""
+    from . import builds as build_service
     from . import landings as landing_service
 
     now = now or utcnow()
@@ -559,6 +560,7 @@ async def in_flight(session: AsyncSession, project_id: int, now: datetime | None
     ids = [a.id for a in assignments]
     turns: dict[int, str] = {}
     jobs: dict[int, datetime] = {}
+    job_ids: dict[int, list[str]] = {}
     paused = set(await session.scalars(select(Agent.id).where(Agent.project_id == project_id, ~Agent.enabled))) if ids else set()
     if ids:
         for assignment_id, status in (await session.execute(select(Run.assignment_id, Run.status).where(Run.assignment_id.in_(ids), Run.status.in_(ACTIVE_RUN_STATUSES)))).all():
@@ -566,6 +568,9 @@ async def in_flight(session: AsyncSession, project_id: int, now: datetime | None
                 turns[assignment_id] = status
         started = select(Job.assignment_id, func.min(Job.created_at)).where(Job.assignment_id.in_(ids), Job.status == JobStatus.RUNNING).group_by(Job.assignment_id)
         jobs = dict((await session.execute(started)).all())
+        for assignment_id, runner_id in (await session.execute(select(Job.assignment_id, Job.runner_id).where(Job.assignment_id.in_(jobs), Job.status == JobStatus.RUNNING))).all():
+            job_ids.setdefault(assignment_id, []).append(runner_id)
+    waits = await build_service.waits(session, [*(k for keys in job_ids.values() for k in keys), *(t.job_id for t in trains.values())])
 
     def age(since: datetime) -> str:
         return duration((now - since).total_seconds())
@@ -578,6 +583,8 @@ async def in_flight(session: AsyncSession, project_id: int, now: datetime | None
             state = "paused with its agent; it goes on by itself when the agent is enabled again"
         elif a.status == AssignmentStatus.QUEUED:
             state = "not started yet"
+        elif a.id in jobs and (why := next((waits[k] for k in job_ids[a.id] if k in waits), "")):
+            state = f"its build or check has not started ({age(jobs[a.id])}): {why}"
         elif a.id in jobs:
             long = (now - jobs[a.id]).total_seconds() >= LONG_JOB_SECONDS
             state = f"waiting for its own job ({age(jobs[a.id])}" + ("; if it hangs: stop_job)" if long else ")")
@@ -594,6 +601,8 @@ async def in_flight(session: AsyncSession, project_id: int, now: datetime | None
             state = f"passed its checks, waits for pull request #{train.number} to be merged by hand"
         elif landing.status == LandingStatus.TRAIN and train and train.approval_waits:
             state = f"passed its checks, waits for approval from {', '.join(train.approval_waits)} on pull request #{train.number} ({age(train.finished_at or now)})"
+        elif landing.status == LandingStatus.TRAIN and train and train.job_id in waits:
+            state = f"its check run has not started ({age(train.created_at)}): {waits[train.job_id]}"
         elif landing.status == LandingStatus.TRAIN and train:
             state = f"being checked with {train.size - 1} other branch{'es' if train.size != 2 else ''} ({age(train.created_at)})" if train.size > 1 else f"being checked ({age(train.created_at)})"
         else:
@@ -770,23 +779,15 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
     ids = [t.id for t in tasks]
     comments = dict((await session.execute(select(Comment.task_id, func.count()).where(Comment.task_id.in_(ids)).group_by(Comment.task_id))).all())
     files = dict((await session.execute(select(Attachment.task_id, func.count()).where(Attachment.task_id.in_(ids)).group_by(Attachment.task_id))).all())
-    decisions: dict[int, int] = {}
+    decisions: dict[int, list[Decision]] = {}
     announced: dict[int, int] = {}
-    kinds: dict[int, list[str]] = {}
-    for task_id, kind in (
-        await session.execute(
-            select(Decision.task_id, Decision.kind).where(Decision.task_id.in_(ids), Decision.status == DecisionStatus.OPEN).group_by(Decision.task_id, Decision.kind).order_by(Decision.kind)
-        )
-    ).all():
-        kinds.setdefault(task_id, []).append(str(kind))
-    for task_id, status, count in (
-        await session.execute(
-            select(Decision.task_id, Decision.status, func.count())
-            .where(Decision.task_id.in_(ids), Decision.status.in_((DecisionStatus.OPEN, DecisionStatus.ANNOUNCED)))
-            .group_by(Decision.task_id, Decision.status)
-        )
-    ).all():
-        (decisions if status == DecisionStatus.OPEN else announced)[task_id] = count
+    for decision in await session.scalars(
+        select(Decision).where(Decision.task_id.in_(ids), Decision.status.in_((DecisionStatus.OPEN, DecisionStatus.ANNOUNCED))).order_by(Decision.id)
+    ):
+        if decision.status == DecisionStatus.OPEN:
+            decisions.setdefault(decision.task_id, []).append(decision)
+        else:
+            announced[decision.task_id] = announced.get(decision.task_id, 0) + 1
     active: dict[int, set[int]] = {}
     for task_id, agent_id in (
         await session.execute(
@@ -840,8 +841,10 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
         item.attachment_count = files.get(task.id, 0)
         item.active_agent_ids = sorted(active.get(task.id, set()))
         item.manager_active = task.id in manager_busy
-        item.open_decisions = decisions.get(task.id, 0)
-        item.open_kinds = kinds.get(task.id, [])
+        asked = decisions.get(task.id, [])
+        item.open_decisions, item.open_optional_decisions = len(asked), sum(d.optional for d in asked)
+        item.decide_by = min((d.decide_by for d in asked if d.optional and d.decide_by), default=None)
+        item.open_kinds = sorted({str(d.kind) for d in asked if not d.optional})  # optional ones keep nobody waiting
         item.announced_requests = announced.get(task.id, 0)
         item.waiting_on, item.waiting_reason = waiting_on(item, pauses.get(task.project_id))
         if found := linked.get(task.id):
@@ -885,7 +888,7 @@ def waiting_on(task: TaskOut, pause: str | None) -> tuple[str | None, str]:
     nothing. A request comes first: it waits on the user whatever else happens, in every status but done."""
     if task.archived_at is not None:
         return None, ""
-    if (task.open_decisions or task.user_action) and task.status != TaskStatus.DONE:
+    if (task.open_decisions > task.open_optional_decisions or task.user_action) and task.status != TaskStatus.DONE:  # an optional decision keeps nobody waiting
         return "you", ""
     if task.status not in WAITING_STATUSES:
         return None, ""

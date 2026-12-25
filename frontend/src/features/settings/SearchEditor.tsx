@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
 import { Fragment, useState } from "react";
@@ -9,7 +10,7 @@ import { Button, ErrorText, Modal, Toggle } from "../../components/ui";
 
 const STATUS = ["search-status"] as const;
 
-function duration(seconds: number | null, t: (key: string, options?: Record<string, unknown>) => string): string {
+function duration(seconds: number | null, t: TFunction): string {
   if (seconds == null) return "";
   if (seconds < 90) return t("search.duration.minute");
   if (seconds < 5400) return t("search.duration.minutes", { count: Math.round(seconds / 60) });

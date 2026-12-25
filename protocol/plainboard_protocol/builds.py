@@ -225,6 +225,7 @@ class AgentBuildIn(BaseModel):
     results: list[Within] = Field(default_factory=list, max_length=100)
     env: dict[str, str] = Field(default_factory=dict, max_length=100)
     here: str = Field(default="", max_length=300)  # why only the runner can build it, e.g. no commit can be made of it
+    no_local: bool = False  # never on the runner: without a build server it ends (``AgentBuildOut.no_server``)
 
 
 class AgentBuildOut(BaseModel):
@@ -239,7 +240,9 @@ class AgentBuildOut(BaseModel):
     exit_code: int | None = None
     results_missing: list[str] = Field(default_factory=list)
     results_error: str = ""
-    reason: str = ""
+    reason: str = ""  # why it waits, or ended without a result
+    detail: str = ""  # more about that which changes all the time: how many builds run, its place
+    no_server: bool = False  # ``done`` because of ``no_local``
 
 
 class AgentBuildEnd(BaseModel):

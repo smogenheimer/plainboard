@@ -37,6 +37,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..config import get_config
+from ..db import connection_lost
 from ..events import bus
 from ..models import (
     ACTIVE_RUN_STATUSES,
@@ -131,6 +132,10 @@ CUT_SHORT_SECONDS = 300
 EMPTY_TURN = "The turn ended without a single step (no answer, no tool call), also when tried once more"
 SWITCH_TRIES = 3  # a turn turned away by a used-up plan limit runs again on another account, this often at most
 RUNNER_TRIES, RUNNER_RETRY_SECONDS = 12, 5.0  # how long a turn waits for a runner that is not up yet (about a minute, plus connect timeouts)
+# A turn whose database connection breaks before the runner has it starts again after these pauses, then waits in the queue.
+START_PAUSES, START_HOLD_SECONDS = (0.5, 2.0, 5.0), 30.0
+END_PAUSES = (1.0, 2.0, 5.0, 10.0, 20.0)  # ... and one that breaks while a turn's end is written: that is written again
+HINT_SECONDS = 5.0  # how long the start of an assignment waits for the hint of related history
 LOST = "The turn broke off: the runner no longer had it"
 LOST_AFTER_SECONDS = 60  # a turn the runner does not list for this long is over (check_turns)
 # An assignment turn that a used-up plan limit or an overloaded provider ended is not a failure of the work:
@@ -139,6 +144,20 @@ LOST_AFTER_SECONDS = 60  # a turn the runner does not list for this long is over
 # setting limit_retries allows, then it goes to the manager as failed with this reason.
 LIMIT_RETRIES_EXHAUSTED = "limit retries exhausted"
 OVERLOADED = re.compile(r"overloaded|\b529\b|\b503\b.*unavailable", re.IGNORECASE)  # the provider's message, not a limit of the account
+
+
+@dataclass
+class Before:
+    """What ``_prepare`` found and changes for good, step by step, so that ``_put_back`` can undo it."""
+
+    assignment_id: int | None = None
+    task_id: int | None = None
+    conversation: dict[str, Any] = field(default_factory=dict)  # what tells the next turn what its agent has not seen yet
+    inbox: set[int] = field(default_factory=set)
+    job_news: bool = False
+    comment_news: set[int] = field(default_factory=set)
+    resumed: int | None = None
+    marks_landing: bool = False  # the assignment closes its ticket if that stays as it is: its own move to In Progress does not count
 
 
 @dataclass
@@ -282,6 +301,7 @@ class RunManager:
         self._cancel_requested: set[int] = set()
         self._streams: dict[int, float] = {}  # run id -> when its current request to the runner began
         self._preparing: set[int] = set()  # running turns not handed to the runner yet (prompt, attachments copied)
+        self._start_holds: dict[int, float] = {}  # queued turns the database was away for -> when they may start again (monotonic)
         self._missing: dict[int, float] = {}  # running turn -> since when the runner does not list it
         self._lost: set[int] = set()  # turns being ended because the runner lost them
         self._limits_asked = 0.0
@@ -1844,6 +1864,7 @@ class RunManager:
                 log.exception("Dispatcher error")
 
     async def _dispatch_once(self) -> None:
+        self._start_holds = {run_id: until for run_id, until in self._start_holds.items() if until > time.monotonic()}
         async with self._sm() as s:
             queued = (await s.scalars(select(Run).where(Run.status == RunStatus.QUEUED).order_by(Run.id))).all()
             # Every project has its own limit, and counts its own members only. 0 pauses them.
@@ -1905,6 +1926,7 @@ class RunManager:
                 and (self.runners.ready(r.project_id) if r.parent_run_id is not None or r.stop_requested_at else self.runners.accepts(r.project_id))
                 # Past the hard limit its next turn waits for the summary being made (_compress_later).
                 and r.agent_id not in self.context.holding
+                and r.id not in self._start_holds
             ]
             if candidates:
                 held = await self._held_by_limits(s, [r for r in queued if r.id in {c[0] for c in candidates}])
@@ -1988,13 +2010,11 @@ class RunManager:
         own_login = False
         self._preparing.add(run_id)
         try:
-            async with self.gate.start(await self._folder(agent_id), agent_id, turn=True):
-                prepared = await self._prepare(run_id)
+            prepared = await self._start(run_id, agent_id)
             if prepared is None:
                 return
             spec, ctx = prepared
             own_login = spec.credentials.login_files is not None
-            await self._sync_uploads(ctx.project_id, spec.prompt)
             for attempt in range(RUNNER_TRIES):
                 try:
                     self._streams[run_id] = time.monotonic()
@@ -2024,14 +2044,14 @@ class RunManager:
                 outcome = await self._stream(spec, ctx)
                 if outcome.empty:
                     outcome.error = EMPTY_TURN
-            await self._finish(run_id, outcome)
+            await self._end(run_id, outcome)
         except asyncio.CancelledError:
             ended = Outcome(error=LOST) if run_id in self._lost else Outcome(error="Run cancelled", cancelled=True)
             await asyncio.shield(self._finish(run_id, ended))
             raise
         except Exception as exc:
             log.exception("Run %s failed", run_id)
-            await self._finish(run_id, Outcome(error=str(exc)[:4000]))
+            await self._end(run_id, Outcome(error=str(exc)[:4000]))
         finally:
             if ctx:
                 self._tokens.pop(ctx.token, None)
@@ -2082,7 +2102,99 @@ class RunManager:
             row = (await s.execute(select(Project, Agent).join(Agent, Agent.project_id == Project.id).where(Agent.id == agent_id))).one_or_none()
             return workspace_path(row[0], row[1]) if row else ""
 
-    async def _prepare(self, run_id: int) -> tuple[RunSpec, RunContext] | None:
+    async def _start(self, run_id: int, agent_id: int) -> tuple[RunSpec, RunContext] | None:
+        """Everything a turn needs before the runner gets it. If the database connection breaks meanwhile, what was
+        done is undone and done again in a fresh session. If that does not help the turn waits in the queue: its work
+        has not begun, so nothing has failed. None: no turn starts now."""
+        for pause in (*START_PAUSES, None):
+            before, ctx = Before(), None
+            try:
+                async with self.gate.start(await self._folder(agent_id), agent_id, turn=True):
+                    prepared = await self._prepare(run_id, before)
+                if prepared is not None:
+                    spec, ctx = prepared
+                    self._tokens[ctx.token] = ctx  # only here: _prepare can still break when its session closes, and nobody would take it back
+                    await self._sync_uploads(ctx.project_id, spec.prompt)
+                return prepared
+            except BaseException as exc:
+                if ctx:
+                    self._tokens.pop(ctx.token, None)
+                if not connection_lost(exc):
+                    raise
+                log.warning("Run %s: the database connection broke while it was prepared", run_id, exc_info=True)
+            await self._put_back(run_id, before)
+            if run_id in self._cancel_requested:
+                await self._end(run_id, Outcome(error="Run cancelled", cancelled=True))
+                return None
+            if pause is not None:
+                await asyncio.sleep(pause)
+        log.warning("Run %s waits in the queue: the database connection kept breaking", run_id)
+        self._start_holds[run_id] = time.monotonic() + START_HOLD_SECONDS
+        asyncio.get_running_loop().call_later(START_HOLD_SECONDS + 0.1, self._wake.set)
+        return None
+
+    async def _put_back(self, run_id: int, before: Before) -> None:
+        """Back to the queue as if the turn had not been started; as soon as the database answers."""
+        pause = START_PAUSES[0]
+        while True:
+            try:
+                return await self._undo_start(run_id, before)
+            except Exception as exc:
+                if not connection_lost(exc):
+                    raise
+                log.warning("Run %s is not back in the queue yet, the database is away: %s", run_id, exc)
+            await asyncio.sleep(pause)
+            pause = min(pause * 2, START_HOLD_SECONDS)
+
+    async def _undo_start(self, run_id: int, before: Before) -> None:
+        """In one transaction, and nothing if it is undone already. A ticket moved to In Progress stays there."""
+        async with self._sm() as s:
+            run = await s.get(Run, run_id)
+            if run is None or run.status != RunStatus.RUNNING:
+                return  # its first commit did not get through
+            task_id = run.task_id
+            assignment = await s.get(Assignment, run.assignment_id) if run.assignment_id else None
+            if assignment and run.trigger == RunTrigger.ASSIGNMENT and assignment.status == AssignmentStatus.RUNNING:
+                assignment.status = AssignmentStatus.QUEUED
+            if assignment and before.marks_landing and (task := await s.get(Task, task_id)):
+                assignment.finish_on_landing_at = task.updated_at
+            run.status, run.started_at, run.account_key = RunStatus.QUEUED, None, None
+            run.assignment_id, run.task_id = before.assignment_id, before.task_id
+            conv = await agent_service.conversation_for(s, run.agent_id)
+            for name, value in before.conversation.items():
+                setattr(conv, name, value)
+            messages = list(await s.scalars(select(Message.id).where(Message.run_id == run_id, Message.role == "user")))
+            await s.execute(sql_delete(Message).where(Message.id.in_(messages)))
+            await s.execute(update(InboxItem).where(InboxItem.id.in_(before.inbox)).values(consumed_at=None))
+            await s.commit()
+            if before.job_news:
+                self._job_news.add(run.agent_id)
+            if before.comment_news:
+                self._comment_news.setdefault(run.agent_id, set()).update(before.comment_news)
+            if before.resumed is not None:
+                self._resumed.add(before.resumed)
+            for message_id in messages:
+                bus.publish(run.project_id, "message.deleted", {"id": message_id, "conversation_id": conv.id})
+            bus.publish(run.project_id, "run.upserted", RunOut.model_validate(run))
+            if assignment:
+                bus.publish(run.project_id, "assignment.upserted", AssignmentOut.model_validate(assignment))
+            await agent_service.publish_by_id(s, run.agent_id)
+            await board_service.publish_task_id(s, task_id)
+
+    async def _end(self, run_id: int, outcome: Outcome) -> None:
+        """``_finish``, again in a fresh session if the database connection breaks: the work is done, only its end is not
+        written. Once it is, another try changes nothing."""
+        for pause in END_PAUSES:
+            try:
+                return await self._finish(run_id, outcome)
+            except Exception as exc:
+                if not connection_lost(exc):
+                    raise
+                log.warning("Run %s: the database connection broke while its end was written", run_id, exc_info=True)
+            await asyncio.sleep(pause)
+        await self._finish(run_id, outcome)
+
+    async def _prepare(self, run_id: int, before: Before) -> tuple[RunSpec, RunContext] | None:
         async with self._sm() as s:
             run = await s.get(Run, run_id)
             if run is None or run.status != RunStatus.QUEUED:
@@ -2098,6 +2210,7 @@ class RunManager:
                 return None
             # A wake-up while an assignment is open continues that assignment: its end decides whether
             # the assignment is finished, and its final message is the report then.
+            before.assignment_id, before.task_id = run.assignment_id, run.task_id
             held = await self._held_assignment(s, agent.id, except_run_id=run.id) if run.trigger == RunTrigger.WAKE else None
             if run.trigger == RunTrigger.WAKE and not run.input_text and not await inbox.pending_count(s, agent.id):
                 if held is None or await job_service.running_for_assignment(s, held.id):
@@ -2111,6 +2224,7 @@ class RunManager:
                 # (a job's result, an update) before it took the assignment up.
                 run.assignment_id, run.task_id, run.effort = held.id, held.task_id, run.effort or held.effort
             conv = await agent_service.conversation_for(s, agent.id)
+            before.conversation = {name: getattr(conv, name) for name in ("session_topic", "prompt_sections", "todos_shown")}
             run.status, run.started_at = RunStatus.RUNNING, utcnow()
             await s.commit()
             await s.refresh(run)  # a chat message may have joined until now
@@ -2120,15 +2234,16 @@ class RunManager:
                 # whose work is queued again (a limit pause) stays in progress.
                 task = await s.get(Task, run.task_id)
                 if task is not None and task.status in (TaskStatus.BACKLOG, TaskStatus.TODO):
-                    previous = task.updated_at
+                    before.marks_landing = assignment is not None and assignment.finish_on_landing_at == task.updated_at
                     await board_service.update_task(s, task, TaskUpdate(status="in_progress"))
-                    if assignment and assignment.finish_on_landing_at == previous:
+                    if before.marks_landing:
                         assignment.finish_on_landing_at = task.updated_at
 
-            consumed = await inbox.consume_items(s, agent.id)
+            before.inbox = {item_id for item_id, _ in await inbox.unread_since(s, agent.id, 0)}
+            consumed = await inbox.consume_items(s, agent.id, before.inbox)
             updates = [item.text for item in consumed]
+            before.job_news, before.comment_news = agent.id in self._job_news, self._comment_news.pop(agent.id, set())
             self._job_news.discard(agent.id)
-            self._comment_news.pop(agent.id, None)
             files = await board_service.chat_attachments(s, project.id, run.attachment_ids) if run.attachment_ids else []
             if run.input_text or files:
                 text = run.input_text
@@ -2143,7 +2258,8 @@ class RunManager:
                 text = prompts.continue_prompt(held, (await timing_service.ledger(s, held)).text(), interrupted=held.id in self._resumed, order=order)
             else:
                 text = prompts.wake_prompt(agent.is_manager)
-            if held is not None:
+            if held is not None and held.id in self._resumed:
+                before.resumed = held.id
                 self._resumed.discard(held.id)
             meta: dict = {"trigger": run.trigger}
             if run.task_id:
@@ -2191,7 +2307,7 @@ class RunManager:
                 checks = (
                     prompts.in_flight_block(*await board_service.in_flight(s, project.id)),
                     prompts.red_bases_block(await board_service.red_bases(s, project.id)),
-                    prompts.board_check(await board_service.idle_in_progress(s, project.id)),
+                    prompts.board_check(await board_service.idle_in_progress(s, project.id), decision_service.notes(await decision_service.open_optional(s, project.id))),
                     prompts.review_line(await board_service.unmarked_in_review(s, project.id)),
                     prompts.preferred_line(await board_service.preferred_waiting(s, project.id)),
                     prompts.capacity_line(capacity),
@@ -2216,7 +2332,7 @@ class RunManager:
                     earlier = list(await s.scalars(done.order_by(Assignment.id.desc()).limit(3)))
                 facts = timing_service.facts_text(await timing_service.cached_overview(s, project.id, timing_service.FACTS_DAYS * 24))
                 board = prompts.assignment_opening(facts, earlier, fresh)
-                if fresh and assignment.task_id and (hint := await _related_hint(s, project, assignment)):
+                if fresh and assignment.task_id and (hint := await _related_hint(self._sm, project, assignment)):
                     board = f"{board}\n\n{hint}" if board else hint
                 if archived := await scratchpad_service.archived_block(s, assignment):
                     board = f"{board}\n\n{archived}" if board else archived
@@ -2264,7 +2380,6 @@ class RunManager:
                 task_id=run.task_id,
                 turn=(full_text, message.id, pad.scratchpad if pad else None),
             )
-            self._tokens[ctx.token] = ctx
             spec = RunSpec(
                 run_id=str(run.id),
                 provider=agent.provider,
@@ -2450,7 +2565,7 @@ class RunManager:
             run.result_text = (res.text if res and res.text else None) or outcome.last_text
             run.finished_at = utcnow()
             run.usage_details = outcome.usage_details or None
-            run.job_wait_seconds = int(self._job_waits.pop(run_id, 0))
+            run.job_wait_seconds = int(self._job_waits.get(run_id, 0))
             if res:
                 run.input_tokens, run.output_tokens = res.input_tokens, res.output_tokens
                 run.cache_read_tokens, run.cache_creation_tokens = res.cache_read_tokens, res.cache_creation_tokens
@@ -2503,6 +2618,9 @@ class RunManager:
                 await self._after_run(s, run, limit_attempt)
             except Exception:
                 log.exception("Post-run hook failed for run %s", run_id)
+                await s.rollback()  # else the session cannot go on after a broken connection
+                for row in filter(None, (run, agent, conv)):
+                    await s.refresh(row)
             if agent and conv and run.status == RunStatus.SUCCEEDED:
                 await self._compress_later(s, agent, conv, run)
 
@@ -2896,7 +3014,7 @@ class RunManager:
             pack={"workspace": workspace_path(project, agent)}, here={"agent": agent.id, "command": script}, seconds=limit, agent_id=agent.id, task_id=task_id,
         )  # fmt: skip
         if state is None:
-            return await self.start_job(s, project, agent, script, assignment_id)
+            return await self.start_job(s, project, agent, script, assignment_id, {"PLAINBOARD_BUILD": key})  # a pb-build in it only runs what it is given
         return await job_service.add(s, project.id, agent.id, key, script, state.log_path, assignment_id)
 
     async def stop_job(self, s: AsyncSession, job: Job, *, settle: bool = True, by: str = "") -> bool:
@@ -3072,17 +3190,26 @@ async def _features(s: AsyncSession, project: Project) -> frozenset[str]:
     return frozenset(found)
 
 
-async def _related_hint(s: AsyncSession, project: Project, assignment: Assignment) -> str:
+async def _related_hint(sm: async_sessionmaker[AsyncSession], project: Project, assignment: Assignment) -> str:
     """At most one line, at the start of new work on a ticket: what the project's history has that is
     very close to it. Never more than a short wait, never a failed turn."""
+
+    async def look() -> str:
+        # A session of its own: the time limit cuts off a running query, and with it the session's connection.
+        async with sm() as s:
+            task = await s.get(Task, assignment.task_id)
+            if task is None:
+                return ""
+            text = f"{task.title}. {assignment.title}. {truncate(assignment.instructions, 800)}"
+            who = {"agent_id": assignment.agent_id, "assignment_id": assignment.id, "task_id": task.id}
+            hits = await search_service.related(s, project, text, task.number, who)
+            await s.commit()  # its flow event
+            return prompts.related_hint(search_service.label, hits)
+
     try:
-        task = await s.get(Task, assignment.task_id)
-        if task is None:
-            return ""
-        text = f"{task.title}. {assignment.title}. {truncate(assignment.instructions, 800)}"
-        who = {"agent_id": assignment.agent_id, "assignment_id": assignment.id, "task_id": task.id}
-        return prompts.related_hint(search_service.label, await asyncio.wait_for(search_service.related(s, project, text, task.number, who), 5))
+        return await asyncio.wait_for(look(), HINT_SECONDS)
+    except TimeoutError:
+        log.warning("Assignment %s starts without the hint of related history: it took more than %s s", assignment.id, HINT_SECONDS)
     except Exception:
         log.exception("The hint of related history failed")
-        return ""
-
+    return ""

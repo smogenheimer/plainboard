@@ -1,14 +1,16 @@
 """Support agents (#253, services/support.py): the manager names and instructs them; a support agent's turn asks the
-manager. Permissions, limits, webhook and key are set by people of the project only: no tool here touches them."""
+manager. Permissions, limits, the check, webhook and key are set by people of the project only: no tool here touches them."""
 
 from __future__ import annotations
 
 from typing import Annotated, Literal
 
+from plainboard_protocol import ToolCallResult
 from pydantic import BaseModel, Field
 
 from ..schemas import SupportAgentConfig
 from ..services import support as support_service
+from ..services import support_files
 from .registry import MANAGER, SUPPORT, ToolContext, ToolError, tool
 
 
@@ -22,6 +24,46 @@ async def ask_manager(ctx: ToolContext, args: AskManagerArgs) -> str:
         raise ToolError("Not available.")
     await ctx.session.commit()  # no transaction is held while waiting
     return "Manager: " + await ctx.runs.support.ask_manager(ctx.run, args.question)
+
+
+async def _file(ctx: ToolContext, file_id: int):
+    if (turn := ctx.run.support) is None:
+        raise ToolError("Not available.")
+    row = await support_files.find(ctx.session, turn.support_agent_id, turn.conversation, turn.request_id, file_id, turn.checks)
+    await ctx.session.commit()  # no transaction is held while reading
+    return row
+
+
+class ReadFileArgs(BaseModel):
+    file: int = Field(description="Its id")
+    start: int = Field(default=1, description="First line; negative: from the end (-100 = the last 100)")
+    lines: int = Field(default=200, ge=1, le=support_files.LINES)
+    column: int = Field(default=1, ge=1, description="First character, for a very long line")
+
+
+@tool("read_file", "A file someone sent: lines of a text file, or an image itself.", ReadFileArgs, roles=(SUPPORT,))
+async def read_file(ctx: ToolContext, args: ReadFileArgs) -> str | ToolCallResult:
+    row = await _file(ctx, args.file)
+    if row.kind != support_files.IMAGE:
+        return await support_files.read(row, args.start, args.lines, args.column)
+    if not ctx.run.support.images:
+        raise ToolError("Your model cannot see images. Say so in your answer; do not guess what is in it.")
+    return await support_files.picture(row)
+
+
+class SearchFileArgs(BaseModel):
+    file: int = Field(description="Its id")
+    query: str = Field(min_length=1, max_length=200, description="Text, any case; a|b finds either")
+    context: int = Field(default=1, ge=0, le=5, description="Lines around each match")
+    start: int = Field(default=1, ge=1, description="From this line on")
+
+
+@tool("search_file", "Find lines in a text file someone sent.", SearchFileArgs, roles=(SUPPORT,))
+async def search_file(ctx: ToolContext, args: SearchFileArgs) -> str:
+    row = await _file(ctx, args.file)
+    if row.kind == support_files.IMAGE:
+        raise ToolError("This is an image: read_file shows it.")
+    return await support_files.search(row, args.query, args.context, args.start)
 
 
 class SupportAgentsArgs(BaseModel):
@@ -42,12 +84,14 @@ class SupportAgentsArgs(BaseModel):
 def _line(agent) -> str:
     allowed = ",".join(p for p in support_service.PERMISSIONS if (agent.permissions or {}).get(p)) or "none"
     key = "key" if agent.key_hash else "no key"
-    return f"#{agent.id} {agent.name} [{'on' if agent.enabled else 'off'}, {key}{', only relevant' if agent.only_relevant else ''}] {agent.model or 'default model'}; may: {allowed}; notes: {len(agent.notes or [])}; fresh past {agent.context_tokens} tokens or {agent.idle_minutes} min, batch {agent.batch_seconds}s"
+    takes = ",".join([*(agent.file_types or []), *(["images"] if agent.images else [])]) or "none"
+    check = f", check: {agent.check_mode}" if agent.check_mode else ""
+    return f"#{agent.id} {agent.name} [{'on' if agent.enabled else 'off'}, {key}{', only relevant' if agent.only_relevant else ''}{check}] {agent.model or 'default model'}; may: {allowed}; files: {takes}; notes: {len(agent.notes or [])}; fresh past {agent.context_tokens} tokens or {agent.idle_minutes} min, batch {agent.batch_seconds}s"
 
 
 @tool(
     "support_agents",
-    "Support agents answer outside questions via API (briefing support). List, create or update name, model, effort, instructions, notes, only_relevant, context limits, batching; permissions, rate limits and keys only people set.",
+    "Support agents answer outside questions via API (briefing support). List, create or update name, model, effort, instructions, notes, only_relevant, context limits, batching; permissions, files, the check of messages, rate limits and keys only people set.",
     SupportAgentsArgs,
     roles=(MANAGER,),
 )

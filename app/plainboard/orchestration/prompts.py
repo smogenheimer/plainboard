@@ -11,6 +11,7 @@ from plainboard_protocol import SCRATCH
 from ..models import Agent, AgentNote, Assignment, Attachment, Comment, Decision, DecisionStatus, Note, Project, Repository, Task
 from ..services import customer_texts as customer_text_service
 from ..services import proof as proof_service
+from ..services import decisions as decision_service
 from ..services.timing import duration
 from ..services.util import truncate
 
@@ -81,10 +82,13 @@ Board and team
   No redundant verification or comments repeating reports. Move finished tickets straight to done.
   Review only for required user inspection, with user_action. Use user_action for any other human task
   in one plain sentence, never for a decision. Decide routine matters yourself. For scope, design or
-  trade-offs prepare options (attach proposals first if useful), call request_decision and stop that
-  work. Every ticket question goes there. Name the ticket in chat. Ask one plain question, few short
-  choices with consequences, recommendation first and attachment ids. Record chat answers with
-  resolve_decision.
+  trade-offs prepare options (attach proposals first if useful) and call request_decision. Every ticket
+  question goes there. Name the ticket in chat. Ask one plain question, few short choices with
+  consequences, recommendation first and attachment ids. Record chat answers with resolve_decision.
+  Normal decision, stop that work: can't be undone, costs money, deletes data or the user reserved it.
+  Optional: other choices where waiting would hold up work. Go on with all that doesn't depend on it,
+  set a limit if the answer is needed by then, decide yourself when it passes or nothing else can go on.
+  Never make a normal question optional because the user is slow.
 - Keep visible task lists current after reports (max 15 open per member). Track waiting work and
   follow-ups only. Delete obsolete entries. Lists never start work. Delegate ready work directly.
 - Use batch tools for many tickets. Done tickets auto-archive. For product-facing tickets write public
@@ -235,15 +239,32 @@ BRIEFING = {
   curl -X POST <PlainBoard URL>/api/v1/support/requests -H "Authorization: Bearer <key>" -H "Content-Type: application/json" \\
     -d '{"question": "How do I install it?", "conversation": "discord-123", "wait": 30}'
   curl "<PlainBoard URL>/api/v1/support/requests/<id>?wait=30" -H "Authorization: Bearer <key>"
-  Status: queued, working, asking_manager, answered (answer), no_reply (only_relevant on: not for it, the bot posts
-  nothing), failed (error), cancelled; POST .../<id>/cancel stops one.
+  Status: queued, working, asking_manager, answered (answer), no_reply (only_relevant on: nobody asked it anything, the
+  bot posts nothing; a question it won't answer gets one short sentence as answer), failed (error), cancelled; POST
+  .../<id>/cancel stops one.
+  Check: people can have each message checked before a turn (off by default, own model or Jev AI, under Support). Only
+  then two more final statuses exist: refused (category: jailbreak, data_extraction, abuse, hate, sexual, violence, spam,
+  general_ai, other) and check_failed (ask again later). Before it is switched on, the bot must handle both like answered:
+  post answer, a sentence for the asker in their language, as a reply to reply_to; never stay silent. With any status it
+  also posts the text of each entry in also_refused ([{message_id, status, category, text}]: others of the same batch) to
+  its message_id. checked says complete, partial (long files only in part) or failed. A check_failed message may be sent
+  again with the same id. Refused messages never reach the agent; people read them under Support.
   A busy chat: POST /api/v1/support/messages {"conversation": "thread-1", "messages": [{"id", "author", "at", "text"}],
   "answer": true} takes up to 100 messages at once; "answer": false only reads them along (no turn). Messages within
   batch_seconds (default 5) make one turn, so do those that come while one runs; the answer's reply_to names the message
   it refers to (the bot replies there). Only turns count against rate_per_minute/rate_per_day, messages against
   messages_per_day. The same conversation goes on in the same session until it passes context_tokens (default 40000)
   or rests idle_minutes (default 10); then a fresh one starts with a short recap. Messages and requests go after
-  keep_days (default 30). When one asks you (ask_manager), answer briefly: it goes outside.""",
+  keep_days (default 30).
+  Files (logs, configs, screenshots): which text file types and whether images, people set under Support, none by
+  default; GET /api/v1/support/limits (same key) tells the bot. Sent as multipart; a refused file fails nothing, the
+  answer names it in files_refused (code, text):
+  curl <PlainBoard URL>/api/v1/support/requests -H "Authorization: Bearer <key>" -F question="Why does it crash?" \\
+    -F conversation=discord-123 -F "file=@latest.log" -F "file=@error.png"
+  curl <PlainBoard URL>/api/v1/support/messages -H "Authorization: Bearer <key>" -F "files[1]=@latest.log" \\
+    -F 'payload={"conversation": "thread-1", "messages": [{"id": "7", "text": "help"}, {"id": "8", "text": ""}]}'
+  files[<n>] belongs to messages[n], counted from 0. A message may be only a file; when none of its files is taken
+  either, it is left out (requests: 422 with files_refused). When one asks you (ask_manager), answer briefly: it goes outside.""",
     "environment": """`du` over big folders takes minutes here: for disk use read list_cleanup (manager) or measure only the folders
 you need, several at once (`ls -d DIR/* | xargs -P8 -n1 du -sxh`).
 The user can open a web server you start here (dev server, preview build) in their browser: let it listen on
@@ -345,8 +366,8 @@ REPO_ACCESS_NOTES = {
 
 BUILDS = """\
 Run heavy builds, tests and linters as `pb-build -- <command>`, long ones within start_job. It builds your clone as it
-is, uncommitted work included; `pb-build --help` tells how files, variables and other clones go along. Dev servers,
-previews, publishing and deploying run without it."""
+is, uncommitted work included; `pb-build --help` tells how files, variables and other clones go along, and of --no-local
+(only on a build server). Dev servers, previews, publishing and deploying run without it."""
 
 
 def repos_block(repos: list[Repository], workspace: str) -> str:
@@ -550,10 +571,10 @@ def ticket_brief(
             f"- {a.id} {a.filename}: " + (_purged(a) if a.purged_at else runner_path(a) + version(a) + (" (for the user's review)" if a.id in for_user else "")) for a in attachments
         ]
     if open_decisions := [d for d in decisions if d.status == DecisionStatus.OPEN and d.kind != "action"]:
-        lines += ["", "Waiting for the user's decision:"]
-        for d in open_decisions:
-            options = "; ".join(f"{i}. {o['label']}" for i, o in enumerate(d.options, 1))
-            lines.append(f"- {'Review' if d.kind == 'review' else 'Decision'} {d.id}: {d.question}" + (f" ({options})" if options else ""))
+        if waiting := [d for d in open_decisions if not d.optional]:
+            lines += ["", "Waiting for the user's decision:", *((decision_service.line(d).replace("- Decision", "- Review", 1) if d.kind == "review" else decision_service.line(d)) for d in waiting)]
+        if optional := [d for d in open_decisions if d.optional]:
+            lines += ["", "Optional decisions (work goes on; the manager decides if the user doesn't):", *(decision_service.line(d) for d in optional)]
     if announced := [d for d in decisions if d.status == DecisionStatus.ANNOUNCED]:
         lines += ["", "Announced to the user, not asked yet (request_decision announced_id):"] + [f"- {d.kind.capitalize()} {d.id}: {d.question}" for d in announced]
     if comments:
@@ -992,6 +1013,29 @@ def build_environment_fails(own_image: bool, falls_back: bool, output: str) -> s
     )
 
 
+def _server_name(name: str) -> str:
+    return f'"{truncate(" ".join(name.split()), 60)}"'
+
+
+def no_build_server(gone: list[tuple[str, str]], since: datetime, falls_back: bool, slots: int, again: bool) -> str:
+    """``gone``: the project's last usable servers, and why each is not any more."""
+    if not falls_back:
+        now = "They wait until one is usable again, and nothing lands meanwhile (project settings, Builds: When no server is there)"
+    elif slots:
+        now = f"They run on the project's runner now, at most {slots} at once there for all its projects, so they can wait long for their turn"
+    else:
+        now = "The project's runner takes none either (its limit is 0), so they wait until one is usable again"
+    return (
+        f"This project has had no usable build server since {since:%d %b %H:%M} UTC. {'; '.join(f'{_server_name(name)}: {why}' for name, why in gone)}. "
+        f"This is about builds, quick checks and check runs. {now}. Waiting is no hang: don't stop them or start them again. "
+        f"Tell the user, who can see to the server. You hear once when one is usable again{' and has stayed for a while, as this happened before within a day' if again else ''}."
+    )
+
+
+def build_server_back(names: list[str], away: float) -> str:
+    return f"This project has a usable build server again ({', '.join(map(_server_name, names[:3]))}), after {duration(away)} without one: builds and check runs go there."
+
+
 def leftovers_stopped(items: list[str]) -> str:
     return (
         f"You were stopped or paused, so PlainBoard stopped what you had left running in the background outside your jobs: {'; '.join(items)}. "
@@ -1017,10 +1061,11 @@ def with_attachments(text: str, files: list[dict] | None) -> str:
     return f"{text}\n\n{note}" if text else note
 
 
-def board_check(tasks: list[Task]) -> str:
+def board_check(tasks: list[Task], asked: dict[int, str] | None = None) -> str:
+    """``asked``: what to say of the optional decisions open on a ticket (``decisions.notes``)."""
     if not tasks:
         return ""
-    lines = [f"- #{t.number} {truncate(t.title, 80)}" for t in tasks[:BOARD_CHECK_TICKETS]]
+    lines = [f"- #{t.number} {truncate(t.title, 80)}" + (asked or {}).get(t.id, "") for t in tasks[:BOARD_CHECK_TICKETS]]
     return "Board check: in progress, but nobody is working on these. Move each to done (to review only if the user has to look at it), or start its next step:\n" + "\n".join(lines)
 
 

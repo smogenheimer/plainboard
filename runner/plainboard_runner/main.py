@@ -9,8 +9,10 @@ import asyncio
 import logging
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
@@ -25,6 +27,7 @@ from . import cleanup
 from . import claude_cli, codex_cli, gemini_cli, opencode_cli
 from . import config
 from . import connect
+from . import deletions
 from . import errors
 from . import github
 from .browser import browsers
@@ -44,7 +47,7 @@ from .providers import get_provider, list_providers
 from .runlog import Gone, RunLog
 from .signins import SIGN_INS
 from .tool_bridge import ToolBridge
-from .workspace import WorkspaceError, config_args, git_env, move_folders, prepare_workspace, project_folder, remove_folder, run_cmd
+from .workspace import WorkspaceError, config_args, git_env, move_folders, prepare_workspace, project_folder, remove_folder, resolve_workspace, run_cmd
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("plainboard.runner")
@@ -106,15 +109,19 @@ async def measure_usage_now() -> MachineUsage:
 
 
 _cleaning = asyncio.Lock()
+_urgent = ThreadPoolExecutor(8, thread_name_prefix="cleanup-urgent")  # nearly full: never behind other slow work in threads
 
 
 @app.post("/cleanup", response_model=CleanupResult)
 async def clean_up(body: CleanupSpec) -> CleanupResult:
-    """Free room with what can be made again (see cleanup.py); one cleanup at a time."""
+    """Free room with what can be made again (see cleanup.py); one cleanup at a time, but an urgent one waits for none."""
+    asked = time.monotonic()
+    if body.urgent:
+        return await asyncio.get_running_loop().run_in_executor(_urgent, partial(cleanup.run, body, asked=asked))
     if _cleaning.locked():
-        return CleanupResult(skipped=["a cleanup runs already"])
+        return CleanupResult(skipped=[cleanup.BUSY])
     async with _cleaning:
-        result = await asyncio.to_thread(cleanup.run, body)
+        result = await asyncio.to_thread(cleanup.run, body, asked=asked)
     if result.freed:
         usage.measure_soon(force=True)  # the sizes shown are out of date now
     return result
@@ -123,7 +130,10 @@ async def clean_up(body: CleanupSpec) -> CleanupResult:
 @app.post("/cleanup/candidates", response_model=list[CleanupCandidate])
 async def cleanup_candidates(body: CandidatesSpec) -> list[CleanupCandidate]:
     """What the manager may delete, with sizes and how safe that is (see cleanup.py)."""
-    return await asyncio.to_thread(cleanup.candidates, body)
+    try:
+        return await asyncio.to_thread(cleanup.candidates, body)
+    except cleanup.StillLooking as exc:
+        raise HTTPException(503, str(exc)) from exc
 
 
 @app.post("/workspaces/unpushed", response_model=list[UnpushedWork])
@@ -135,10 +145,13 @@ async def workspaces_unpushed(body: UnpushedSpec) -> list[UnpushedWork]:
 @app.post("/cleanup/trim", response_model=CleanupResult)
 async def cleanup_trim(body: TrimSpec) -> CleanupResult:
     """Shrink the big shared tool caches, oldest files first (see cleanup.py)."""
+    if body.urgent:
+        return await asyncio.get_running_loop().run_in_executor(_urgent, cleanup.trim, body)
+    sizes = await asyncio.to_thread(cleanup.tool_cache_sizes)
     if _cleaning.locked():
-        return CleanupResult(skipped=["a cleanup runs already"])
+        return CleanupResult(skipped=[cleanup.BUSY])
     async with _cleaning:
-        result = await asyncio.to_thread(cleanup.trim, body)
+        result = await asyncio.to_thread(cleanup.trim, body, sizes)
     if result.freed:
         usage.measure_soon(force=True)
     return result
@@ -147,8 +160,9 @@ async def cleanup_trim(body: TrimSpec) -> CleanupResult:
 @app.post("/cleanup/delete", response_model=CleanupResult)
 async def cleanup_delete(body: DeleteSpec) -> CleanupResult:
     """Delete candidates the manager chose; each is looked at again first."""
+    asked = time.monotonic()
     async with _cleaning:
-        result = await asyncio.to_thread(cleanup.delete, body)
+        result = await asyncio.to_thread(cleanup.delete, body, asked=asked)
     if result.freed:
         usage.measure_soon(force=True)
     return result
@@ -265,6 +279,8 @@ async def _execute(spec: RunSpec, queue: asyncio.Queue[str | None]) -> None:
     spec = spec.model_copy(update={"env": {**spec.env, "PLAINBOARD_RUN": spec.run_id}})  # what it leaves running is found by it (leftovers.py)
     try:
         provider = get_provider(spec.provider)
+        if spec.toolset != "read":
+            await deletions.starting(resolve_workspace(spec.workspace))
         workspace, problems = await prepare_workspace(spec.workspace, spec.credentials)
         bridge = ToolBridge(spec.bridge, workspace)
         spec = spec.model_copy(update={"env": _builds_env(spec.env)})
@@ -590,7 +606,10 @@ async def provider_models(name: str, credentials: Credentials) -> list[str]:
 @app.post("/complete", response_model=CompletionResult)
 async def complete(spec: CompletionSpec) -> CompletionResult:
     try:
-        return await get_provider(spec.provider).complete(spec)
+        provider = get_provider(spec.provider)
+        if spec.images and not provider.sees_images:
+            raise ValueError(f"{spec.provider} takes no images in a completion")
+        return await provider.complete(spec)
     except Exception as exc:
         raise HTTPException(502, str(exc)[:2000]) from exc
 

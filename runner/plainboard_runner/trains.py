@@ -224,7 +224,7 @@ async def start_check(spec: TrainCheckSpec) -> JobState:
         async with _lock(spec.key):
             await run_cmd(["git", "checkout", "-q", "-f", "--detach", spec.clean_head], cwd=where, env={})
             await _clean(where)
-    return await jobs.start(JobSpec(id=spec.id, command=spec.command, workspace=str(where), credentials=spec.credentials), cwd=where)
+    return await jobs.start(JobSpec(id=spec.id, command=spec.command, workspace=str(where), credentials=spec.credentials, env={"PLAINBOARD_BUILD": spec.id}), cwd=where)
 
 
 async def land(spec: TrainLandSpec) -> CheckResult:

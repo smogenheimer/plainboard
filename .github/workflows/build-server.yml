@@ -39,7 +39,7 @@ jobs:
         shard: [1, 2]
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       # The slow layers from what the last publish built, the browser too: without it, everything after it

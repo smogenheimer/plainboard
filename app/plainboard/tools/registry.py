@@ -57,7 +57,7 @@ class NoArgs(BaseModel):
     pass
 
 
-Handler = Callable[[ToolContext, Any], Awaitable[str]]
+Handler = Callable[[ToolContext, Any], Awaitable[str | ToolCallResult]]  # a ToolCallResult: with images
 
 
 @dataclass(frozen=True)
@@ -229,7 +229,8 @@ async def execute(name: str, ctx: ToolContext, raw_args: dict[str, Any] | None) 
         problems = "; ".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors())
         return ToolCallResult(text=f"Invalid arguments: {problems}", is_error=True)
     try:
-        return ToolCallResult(text=await tool_.handler(ctx, args))
+        result = await tool_.handler(ctx, args)
+        return result if isinstance(result, ToolCallResult) else ToolCallResult(text=result)
     except (ServiceError, ToolError) as exc:
         return ToolCallResult(text=str(exc), is_error=True)
     except Exception as exc:

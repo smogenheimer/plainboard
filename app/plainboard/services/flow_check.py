@@ -496,7 +496,7 @@ async def _cost(session, project_id, agents, since, now) -> list[Finding]:
 
 
 async def _waiting_for_user(session, project_id, agents, since, now) -> list[Finding]:
-    old = list(await session.scalars(select(Decision).where(Decision.project_id == project_id, Decision.status == DecisionStatus.OPEN, Decision.created_at < now - timedelta(hours=12)).order_by(Decision.id)))
+    old = list(await session.scalars(select(Decision).where(Decision.project_id == project_id, Decision.status == DecisionStatus.OPEN, ~Decision.optional, Decision.created_at < now - timedelta(hours=12)).order_by(Decision.id)))
     if not old:
         return []
     return [

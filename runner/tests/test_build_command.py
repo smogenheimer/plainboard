@@ -342,3 +342,29 @@ def test_a_checkout_does_not_take_over_the_machines_command(monkeypatch, tmp_pat
     build_command.install()
     assert list(tmp_path.iterdir()) == []
     assert sys.executable in build_command.wrapper(sys.executable, "x")
+
+
+def test_a_waiting_command_says_why_and_again_only_when_that_changed(monkeypatch, capsys):
+    now = [1000.0]
+    monkeypatch.setattr(build_command.time, "monotonic", lambda: now[0])
+    monkeypatch.setenv("PLAINBOARD_BUILDS_URL", "http://127.0.0.1:9")
+    build = build_command.Build(build_command.Options(["make"]), Path("/"))
+    for seconds, reason, detail in ((0, "Full.", "Place 3."), (5, "Full.", "Place 2."), (5, "Busy.", ""), (55, "Busy.", ""), (300, "Busy.", "Place 1."), (301, "Busy.", "Place 1."), (900, "Busy.", "Place 1.")):
+        now[0] += seconds
+        build.waits(reason, detail)
+    assert capsys.readouterr().err.splitlines() == ["pb-build: Full. Place 3.", "pb-build: Busy.", "pb-build: Busy. Place 1."]
+
+
+def test_no_local_ends_with_its_own_code_instead_of_running_here(desk):
+    app, made = desk.app, desk.repo / "made"
+    call = ("--no-local", "--", "touch", "made")
+    app.script = lambda n: {"do": "done", "end": "stopped", "no_server": True, "reason": "No server."}
+    assert desk.run(*call) == (69, "", "pb-build: not run (--no-local): No server.\n") and app.spec["no_local"] is True
+    app.script = lambda n: {"do": "local"}  # an app that does not know the option
+    assert desk.run(*call)[0] == 69 and app.cancelled.is_set()
+    app.status = 404
+    assert desk.run(*call)[0] == desk.run(*call, PLAINBOARD_BUILDS="")[0] == desk.run(*call, cwd=desk.workspace)[0] == 69
+    assert not made.exists() and "exit code 69" in desk.run("--help")[1]
+    assert desk.run(*call, PLAINBOARD_BUILD="within") == (0, "", "") and made.exists()
+    app.status, app.script = 200, lambda n: {"do": "done", "end": "exited", "exit_code": 3}
+    assert desk.run("make")[0] == 3 and "no_local" not in app.spec

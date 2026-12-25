@@ -17,7 +17,7 @@ from starlette.responses import JSONResponse, PlainTextResponse, RedirectRespons
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ..config import get_config
-from ..services import preview
+from ..services import preview, support_files
 
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS", "TRACE")
 # Authenticated by a token in the request, never by the login cookie; and the previewed servers' own business.
@@ -34,6 +34,8 @@ SMALL_BODY = 1024 * 1024
 UPLOADS = re.compile(r"^/api/(tasks/\d+/attachments|agents/\d+/attachments|projects/\d+/(ideas/input|ideas/\d+/attachments|docs/sites/\d+/files|skills|skills/\d+/files))$")
 RUN_PATHS = re.compile(r"^/api/internal/runs/(\d+)/")
 RUN_UPLOADS = re.compile(r"^/api/internal/runs/\d+/(attachments|doc-files|chat-files)$")
+# Questions to a support agent with files: a deliberate limit of their own, once their key was checked here.
+SUPPORT_UPLOADS = ("/api/v1/support/requests", "/api/v1/support/messages")
 # These check their key or access before they read the body.
 KEY_FIRST = ("/api/v1/signals", "/api/v1/issues", "/api/public/files/upload/", preview.PREFIX + "/", preview.BASE_PREFIX + "/")
 HSTS = (b"strict-transport-security", b"max-age=31536000")
@@ -141,6 +143,19 @@ async def _signed_in(conn: HTTPConnection) -> bool:
         return False
 
 
+async def _support_limit(authorization: str | None) -> int | JSONResponse:
+    from ..db import sessionmaker
+    from ..services import support as support_service
+    from ..services.errors import ServiceError
+
+    try:
+        async with sessionmaker()() as session:
+            await support_service.caller(session, authorization)
+    except ServiceError as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=exc.status_code)
+    return support_files.REQUEST_BYTES
+
+
 async def _body_limit(scope: Scope, conn: HTTPConnection) -> int | JSONResponse:
     """How large the request's body may be, or the answer that refuses it before it is read."""
     config = get_config()
@@ -157,11 +172,14 @@ async def _body_limit(scope: Scope, conn: HTTPConnection) -> int | JSONResponse:
         return 64 * 1024
     if path.startswith(KEY_FIRST):
         return files
-    upload = path == IMPORT_PATH or UPLOADS.match(path) is not None
+    support = path in SUPPORT_UPLOADS and conn.headers.get("content-type", "").lower().startswith("multipart/form-data")
+    upload = support or path == IMPORT_PATH or UPLOADS.match(path) is not None
     length = conn.headers.get("content-length", "")
     small = int(length) <= SMALL_BODY if length.isdigit() else scope["method"] in SAFE_METHODS or not upload
     if small:  # also streamed bodies of other routes: they are counted against 1 MB
         return SMALL_BODY
+    if support:
+        return await _support_limit(authorization=conn.headers.get("authorization"))
     if not await _signed_in(conn):
         return JSONResponse({"detail": "Not authenticated"}, status_code=401) if upload else SMALL_BODY
     return _mb(config.max_import_mb) if path == IMPORT_PATH else files if upload else _mb(config.max_upload_mb)

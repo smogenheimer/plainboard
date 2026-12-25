@@ -1,14 +1,16 @@
 import { useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
 import { Check, CircleCheck, CircleSlash, Clock, Eye, FileText, Hand, MessageCircle, UserRound } from "lucide-react";
-import { memo, useState } from "react";
+import { memo, useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { api } from "../../api/client";
+import { ApiError, api } from "../../api/client";
 import { qk } from "../../api/queries";
 import type { Attachment, Decision } from "../../api/types";
 import { VideoThumb } from "../../components/VideoThumb";
 import { isImageFile, isMediaFile, isVideoFile, thumbSrc } from "../../lib/media";
 import { useDraft } from "../../lib/drafts";
+import { exactTime } from "../../lib/format";
+import { useNow } from "../../lib/time";
 import { AttachmentLink } from "../../components/AttachmentLink";
 import { Markdown, TicketText } from "../../components/Markdown";
 import { Button, ErrorText, Textarea } from "../../components/ui";
@@ -17,9 +19,9 @@ import { useShell } from "../layout/shell-context";
 export const isImage = isImageFile;
 export const isMedia = isMediaFile;
 
-/** Attachments of open decisions: those still wait for the user's review. */
+/** Attachments of open decisions the team waits for: those still wait for the user's review. */
 export function reviewAttachmentIds(decisions: Decision[]): Set<number> {
-  return new Set(decisions.filter((d) => d.status === "open").flatMap((d) => [...d.attachment_ids, ...d.options.flatMap((o) => o.attachment_ids)]));
+  return new Set(decisions.filter((d) => d.status === "open" && !d.optional).flatMap((d) => [...d.attachment_ids, ...d.options.flatMap((o) => o.attachment_ids)]));
 }
 
 function Thumbs({ ids, attachments, onView, small }: { ids: number[]; attachments: Attachment[]; onView: (id: number) => void; small?: boolean }) {
@@ -52,7 +54,15 @@ function Thumbs({ ids, attachments, onView, small }: { ids: number[]; attachment
   );
 }
 
-function OpenDecision({ decision, attachments, onView }: { decision: Decision; attachments: Attachment[]; onView: (id: number) => void }) {
+/** What happens with an optional decision without an answer. */
+function WithoutAnswer({ decideBy }: { decideBy: string | null | undefined }) {
+  const { t } = useTranslation();
+  const now = useNow();
+  const text = !decideBy ? t("decision.noLimit") : Date.parse(decideBy) <= now ? t("decision.timeUp") : t("decision.withLimit", { when: exactTime(decideBy) });
+  return <p className="text-fg-2">{text}</p>;
+}
+
+function OpenDecision({ decision, attachments, onView, onLate }: { decision: Decision; attachments: Attachment[]; onView: (id: number) => void; onLate: (id: number, note: string) => void }) {
   const { t } = useTranslation();
   const { project, agents, agentById, openChat, chat, canWrite } = useShell();
   const qc = useQueryClient();
@@ -75,22 +85,29 @@ function OpenDecision({ decision, attachments, onView }: { decision: Decision; a
       qc.invalidateQueries({ queryKey: qk.task(decision.task_id) });
       qc.invalidateQueries({ queryKey: qk.tasks(project.id) });
     } catch (err) {
-      setError(err);
+      if (err instanceof ApiError && err.status === 409) {
+        // Someone was faster, e.g. the manager after the time limit: the closed decision shows the outcome.
+        onLate(decision.id, note.trim());
+        clearNote();
+        qc.invalidateQueries({ queryKey: qk.tasks(project.id) });
+        await qc.invalidateQueries({ queryKey: qk.task(decision.task_id) });
+      } else setError(err);
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div className="space-y-3 rounded-sm bg-you-bg p-3 ring-1 ring-you">
+    <div data-part={decision.optional ? "decision-optional" : undefined} className={clsx("space-y-3 rounded-sm p-3 ring-1", decision.optional ? "bg-sunk ring-line-2" : "bg-you-bg ring-you")}>
       <div>
-        <div className="flex flex-wrap items-center gap-x-2 font-semibold text-you-fg">
+        <div className={clsx("flex flex-wrap items-center gap-x-2 font-semibold", decision.optional ? "text-fg-2" : "text-you-fg")}>
           <span className="flex items-center gap-1">
             <Icon className="size-3.5" />
-            {t(`decision.titles.${decision.kind}`, { defaultValue: t("decision.title") })}
+            {decision.optional ? t("decision.optional") : t(`decision.titles.${decision.kind}`, { defaultValue: t("decision.title") })}
           </span>
           {asker && <span className="font-normal text-fg-3">{t("decision.requestedBy", { name: asker.name })}</span>}
         </div>
+        {decision.optional && <WithoutAnswer decideBy={decision.decide_by} />}
         <p className="mt-1 font-medium text-fg"><TicketText text={decision.question} /></p>
         {decision.details && <Markdown className="mt-1">{decision.details}</Markdown>}
       </div>
@@ -102,6 +119,7 @@ function OpenDecision({ decision, attachments, onView }: { decision: Decision; a
               <Thumbs ids={option.attachment_ids} attachments={attachments} onView={onView} />
               <div className={clsx("flex flex-1 gap-2", visual ? "flex-col" : "items-center")}>
                 <div className="min-w-0 flex-1">
+                  {index === decision.recommended_option && <div className="caps text-fg-3">{t("decision.recommended")}</div>}
                   <div className="font-medium">{option.label}</div>
                   {option.description && <Markdown className="text-fg-2">{option.description}</Markdown>}
                 </div>
@@ -164,11 +182,14 @@ function AnnouncedDecision({ decision }: { decision: Decision }) {
   );
 }
 
-function ClosedDecision({ decision, attachments, onView }: { decision: Decision; attachments: Attachment[]; onView: (id: number) => void }) {
+function ClosedDecision({ decision, attachments, onView, late }: { decision: Decision; attachments: Attachment[]; onView: (id: number) => void; late?: string }) {
   const { t } = useTranslation();
   const { agentById } = useShell();
   const chosen = decision.answer_option === null ? undefined : decision.options[decision.answer_option];
-  const answer = [decision.kind === "action" ? t("decision.done") : chosen?.label, decision.answer_text].filter(Boolean).join(" — ");
+  const byManager = decision.answered_by === "manager";
+  // The manager's text next to an option is its reason.
+  const reason = byManager && chosen ? decision.answer_text : "";
+  const answer = [decision.kind === "action" ? t("decision.done") : chosen?.label, reason ? "" : decision.answer_text].filter(Boolean).join(" — ");
   const recorder = decision.answered_by === "agent" ? agentById(decision.requested_by_agent_id) : undefined;
   return (
     <div className="flex items-start gap-2 rounded-sm bg-sunk px-3 py-2 text-fg-3">
@@ -185,6 +206,18 @@ function ClosedDecision({ decision, attachments, onView }: { decision: Decision;
         ) : (
           <div>{t("decision.withdrawn")}</div>
         )}
+        {decision.status === "answered" && byManager && (
+          <div className="text-fg-2">
+            <span className="font-semibold">{t("decision.decidedByManager")}</span>
+            {reason && <>: <TicketText text={reason} /></>}
+          </div>
+        )}
+        {late !== undefined && (
+          <div role="status" className="text-fg-2">
+            {t("decision.late")}
+            {late && <span className="block whitespace-pre-wrap">{t("decision.lateNote", { text: late })}</span>}
+          </div>
+        )}
       </div>
       {chosen && <Thumbs small ids={chosen.attachment_ids} attachments={attachments} onView={onView} />}
     </div>
@@ -192,20 +225,23 @@ function ClosedDecision({ decision, attachments, onView }: { decision: Decision;
 }
 
 export const Decisions = memo(function Decisions({ decisions, attachments, onView }: { decisions: Decision[]; attachments: Attachment[]; onView: (id: number) => void }) {
+  // Answers that came after the decision was closed, with the note typed for them.
+  const [late, setLate] = useState<Record<number, string>>({});
+  const onLate = useCallback((id: number, note: string) => setLate((old) => ({ ...old, [id]: note })), []);
   if (!decisions.length) return null;
-  const open = decisions.filter((d) => d.status === "open");
+  const open = decisions.filter((d) => d.status === "open").sort((a, b) => Number(!!a.optional) - Number(!!b.optional));
   const announced = decisions.filter((d) => d.status === "announced");
   const closed = decisions.filter((d) => d.status === "answered" || d.status === "withdrawn");
   return (
     <section className="space-y-2">
       {open.map((d) => (
-        <OpenDecision key={d.id} decision={d} attachments={attachments} onView={onView} />
+        <OpenDecision key={d.id} decision={d} attachments={attachments} onView={onView} onLate={onLate} />
       ))}
       {announced.map((d) => (
         <AnnouncedDecision key={d.id} decision={d} />
       ))}
       {closed.map((d) => (
-        <ClosedDecision key={d.id} decision={d} attachments={attachments} onView={onView} />
+        <ClosedDecision key={d.id} decision={d} attachments={attachments} onView={onView} late={late[d.id]} />
       ))}
     </section>
   );

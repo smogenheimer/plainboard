@@ -16,10 +16,16 @@ test("older messages stay in one piece when more than a page was missed", async 
   assert.deepEqual(ids(merged), ids(chat(range(301, 1500))));
 });
 
-test("at the end only the newest page is taken", async () => {
+test("at the end a small gap is closed too, as one may start to scroll up meanwhile (#311)", async () => {
+  const cur = chat(range(801, 1000));
+  const merged = await mergeNewest(chat(range(1091, 1150)), cur.messages, () => cur, () => false, server(1150));
+  assert.deepEqual(ids(merged), ids(chat(range(801, 1150))));
+});
+
+test("at the end a large gap is not", async () => {
   const cur = chat(range(301, 1000));
-  const merged = await mergeNewest(chat(range(1441, 1500)), cur.messages, () => cur, () => false, () => assert.fail("nothing to fetch"));
-  assert.deepEqual(ids(merged), ids(chat(range(1441, 1500))));
+  const merged = await mergeNewest(chat(range(2941, 3000)), cur.messages, () => cur, () => false, server(3000));
+  assert.deepEqual(ids(merged), ids(chat(range(2541, 3000))));
 });
 
 test("what came in or changed during the refetch is kept", async () => {

@@ -231,6 +231,10 @@
   border-radius: var(--radius-xs);
   font-size: 0.86em;
 }
+:is([data-design="classic"], [data-design="slop2gether"]) [data-part="optional-plate"] {
+  border-radius: var(--radius-xs);
+  font-size: 0.86em;
+}
 :is([data-design="classic"], [data-design="slop2gether"]) [data-part="agent"] {
   border-radius: 50%;
   font-size: 10px;

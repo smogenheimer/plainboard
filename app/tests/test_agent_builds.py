@@ -290,3 +290,71 @@ def test_similar_commands_start_from_what_the_last_ones_needed(client, desk):
         assert box.specs[-1].memory_mb == memory
         box.ends(call.id)
         farm.look()
+
+
+def test_a_waiting_command_hears_why_and_about_its_place(client, desk):
+    farm = desk.farm
+    server_id, _ = farm.add()
+    farm.switch(desk.pid)
+    farm.look()
+    farm.leave(server_id, seconds=500)
+    calls = [desk.command() for _ in range(4)]
+    for call in calls:
+        call.start()
+    farm.look(2)
+    third, last = calls[2].state(), calls[3].state()
+    assert third["reason"] == build_service.RUNNER_FULL and third["detail"].startswith("2 builds are running there, at most 2 at once. It is about number 1 of 2 ")
+    assert "number 2 of 2" in last["detail"] and calls[0].state()["detail"] == ""
+
+
+def _ended_nowhere(call: Command) -> str:
+    state = call.state()
+    assert (state["do"], state["no_server"], state["exit_code"]) == ("done", True, None), state
+    return state["reason"]
+
+
+def test_no_local_never_runs_on_the_runner(client, desk, monkeypatch):
+    farm = desk.farm
+    farm.switch(desk.pid)
+    none = desk.command()
+    none.start(no_local=True)
+    farm.look()
+    assert _ended_nowhere(none) == "No build server is shared with this project."
+    server_id, box = farm.add()
+    client.patch(f"/api/build-servers/{server_id}", json={"limits": {"memory_mb": 4096}})
+    farm.look()
+    runs, waits = desk.command(), desk.command()
+    for call in (runs, waits):
+        call.start(no_local=True)
+        farm.look()
+        farm.set(Build, {"slot": "another"}, Build.key == runs.id)  # else the second waits for the agent's folder
+    assert runs.state()["running"] and waits.state()["do"] == "wait"  # a busy server is waited for
+    assert "1 build is running on" in waits.state()["detail"]
+    monkeypatch.setattr("plainboard.orchestration.builds.GRACE_SECONDS", 30)
+    farm.leave(server_id, seconds=5)
+    farm.look()
+    assert waits.state()["do"] == "wait"  # a short break of the line
+    farm.leave(server_id, seconds=500)
+    farm.look(3)
+    assert _ended_nowhere(waits) == _ended_nowhere(runs) == build_service.NOT_READY
+    assert not any(b["status"] != "done" for b in desk.listed())
+
+
+def test_no_local_ends_where_only_the_runner_is_left(client, desk):
+    farm = desk.farm
+    _, box = farm.add()
+    client.post(f"/api/projects/{desk.pid}/secrets", json={"name": "DEPLOY", "value": "hush-hush-hush"})
+    farm.switch(desk.pid)
+    secret, unfit = desk.command(), desk.command()
+    first = secret.start(env={"DEPLOY": "hush-hush-hush"}, no_local=True).json()
+    assert (first["do"], first["no_server"], first["reason"]) == ("done", True, "It uses DEPLOY, which is not released for builds.")
+    assert unfit.start(here="no snapshot", no_local=True).json()["reason"] == "No snapshot." and desk.listed() == []
+    for end, why in (("memory", "It needs more memory than any build server has."), ("access", "git asks for a sign-in")):
+        call = desk.command()
+        call.start(end, no_local=True)
+        for _ in range(4):
+            farm.look()
+            if call.id in box.builds:
+                box.ends(call.id, end, None)
+        assert why in _ended_nowhere(call)
+    assert not any(b["status"] != "done" for b in desk.listed())

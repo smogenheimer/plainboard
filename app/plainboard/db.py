@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from sqlalchemy import event
+from sqlalchemy.exc import DBAPIError, OperationalError, PendingRollbackError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 _engine: AsyncEngine | None = None
@@ -57,6 +58,20 @@ def sessionmaker() -> async_sessionmaker[AsyncSession]:
 async def dispose_engine() -> None:
     if _engine is not None:
         await _engine.dispose()
+
+
+def connection_lost(exc: BaseException) -> bool:
+    """Whether the database could not be reached, or the connection broke: a fresh session may work. Not an error
+    of what was asked (a constraint, a lock, a timeout of the statement)."""
+    if isinstance(exc, PendingRollbackError):
+        return exc.code == "8s2b"  # the session went on after its connection broke
+    if not isinstance(exc, DBAPIError):
+        return False
+    if exc.connection_invalidated:
+        return True
+    # Connecting failed: psycopg has no SQLSTATE then, or one of these. SQLite's errors have no such attribute.
+    state = getattr(exc.orig, "sqlstate", "")
+    return isinstance(exc, OperationalError) and (state is None or state.startswith("08") or state in ("57P01", "57P02", "57P03", "53300"))
 
 
 async def get_session() -> AsyncIterator[AsyncSession]:

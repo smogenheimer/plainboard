@@ -471,7 +471,7 @@ class RunnerClient:
     async def clean_up(self, spec: CleanupSpec) -> CleanupResult:
         """Free room on the workspaces' volume; can take long (sizes, deleting big folders)."""
         try:
-            resp = await self._client.post("/cleanup", json=spec.model_dump(mode="json"), timeout=3 * 3600)
+            resp = await self._client.post("/cleanup", json=spec.model_dump(mode="json"), timeout=1800 if spec.urgent else 3 * 3600)
             resp.raise_for_status()
             return CleanupResult.model_validate(resp.json())
         except (httpx.HTTPError, ValueError) as exc:
@@ -480,10 +480,14 @@ class RunnerClient:
     async def cleanup_candidates(self, spec: CandidatesSpec) -> list[CleanupCandidate]:
         """What may be deleted, with sizes (measured with du, kept for some minutes) and safety."""
         try:
-            timeout = 1800 if spec.wait is None else spec.wait + 30  # the checks before the sizes take some seconds too
+            timeout = 1800 if spec.wait is None else spec.wait + 30
             resp = await self._client.post("/cleanup/candidates", json=spec.model_dump(mode="json"), timeout=timeout)
+            if resp.status_code == 503 and isinstance(detail := resp.json().get("detail"), str):
+                raise RunnerError(detail)  # it still looks, no folder sizes to answer with yet
             resp.raise_for_status()
             return [CleanupCandidate.model_validate(c) for c in resp.json()]
+        except httpx.ReadTimeout as exc:
+            raise RunnerError("The runner is still measuring, the machine is busy: ask again in some minutes.") from exc
         except (httpx.HTTPError, ValueError) as exc:
             raise RunnerError(unreachable(exc)) from exc
 

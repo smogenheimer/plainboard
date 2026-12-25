@@ -27,15 +27,35 @@ class ToolOutputs:
         for key, result in self.results.items():
             if result == (name, text):
                 return f"Same {name} result ({len(text)} chars). Reload this turn: read_output(id={key!r})."
+        key = self._keep(name, text)
+        if key is None or name in DETAILS or len(text) <= PREVIEW:
+            return text
+        return _start(key, text, PREVIEW)
+
+    def clip(self, name: str, text: str, limit: int, redact: Callable[[str], str]) -> str:
+        """One long text inside a result of ``name``: its start, and where the rest is."""
+        text = redact(text.strip())
+        if len(text) <= limit or (key := self._keep(name, text)) is None:
+            return text
+        return _start(key, text, limit)
+
+    def put(self, name: str, text: str, said: str, redact: Callable[[str], str]) -> str:
+        """What a result of ``name`` leaves out, as one line saying what it is and where."""
+        text = redact(text)
+        key = self._keep(name, text)
+        return text if key is None else f"({said}, {len(text)} chars. Read this turn: read_output(id={key!r}).)"
+
+    def _keep(self, name: str, text: str) -> str | None:
+        """The id to read it with; None: no room left (never evict a page already promised to the agent)."""
+        for key, result in self.results.items():
+            if result == (name, text):
+                return key
         if self.size + len(text) > BUDGET:
-            return text  # never evict a page already promised to the agent
+            return None
         key = secrets.token_hex(6)
         self.results[key] = (name, text)
         self.size += len(text)
-        if name in DETAILS or len(text) <= PREVIEW:
-            return text
-        end = text.rfind("\n", PREVIEW // 2, PREVIEW) + 1 or PREVIEW
-        return text[:end] + f"\n… {end}/{len(text)} chars. More this turn: read_output(id={key!r}, offset={end})."
+        return key
 
     def read(self, key: str, offset: int, limit: int, find: str, allowed: Callable[[str], bool]) -> str:
         result = self.results.get(key)
@@ -52,3 +72,8 @@ class ToolOutputs:
         end = offset + limit
         more = f"\n… {end}/{len(text)} chars. More: read_output(id={key!r}, offset={end})." if end < len(text) else ""
         return text[offset:end] + more
+
+
+def _start(key: str, text: str, limit: int) -> str:
+    end = text.rfind("\n", limit // 2, limit) + 1 or limit
+    return text[:end] + f"\n… {end}/{len(text)} chars. More this turn: read_output(id={key!r}, offset={end})."

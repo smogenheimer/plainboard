@@ -7,12 +7,14 @@ check finds problematic (``CATEGORIES``) with at least the site's ``assistant_ch
 short, friendly reply in the visitor's language (``refusal``) and the assistant's model is never called. A check that
 fails or cannot run refuses the question too, unless the site says to answer anyway (``assistant_check_fail_open``);
 either way the question is stored with category ``check_failed``. What a check costs counts to the site's caps per day
-and its statistics (it is added to the question's run).
+and its statistics (it is added to the question's run). Support agents check messages with the same verdicts and calls
+(services/support_check.py).
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import httpx
@@ -110,20 +112,27 @@ def decide(category: str, confidence: float, threshold: float) -> bool:
     return category == ALLOWED or confidence < threshold
 
 
-def from_model(text: str, threshold: float) -> Verdict:
-    """The own model's answer ``{allowed, category, confidence}`` as a verdict. ``CheckFailed`` when it holds none."""
+def model_json(text: str) -> dict:
     from .ideas import parse_json
 
     try:
-        data = parse_json(text)
+        return parse_json(text)
     except ValueError as exc:
         raise CheckFailed("The check model's answer held no JSON") from exc
+
+
+def from_model(text: str, threshold: float) -> Verdict:
+    """The own model's answer ``{allowed, category, confidence}`` as a verdict. ``CheckFailed`` when it holds none."""
+    return model_verdict(model_json(text), threshold)
+
+
+def model_verdict(data: dict, threshold: float, categories: Mapping[str, str] = CATEGORIES) -> Verdict:
     if not isinstance(data.get("allowed"), bool):
         raise CheckFailed("The check model's answer had no verdict")
     category = str(data.get("category") or "").strip().lower()
     if data["allowed"]:
         category = ALLOWED
-    elif category not in CATEGORIES or category == ALLOWED:
+    elif category not in categories or category == ALLOWED:
         category = "other"
     confidence = _confidence(data.get("confidence", 1.0))
     return Verdict(allowed=decide(category, confidence, threshold), category=category, confidence=confidence)
@@ -144,9 +153,14 @@ def jev_body(question: str) -> dict:
 
 
 def from_jev(data: dict, threshold: float) -> Verdict:
-    """Jev's answer to ``jev_body``: the share of the problematic categories decides, the likeliest of them is the
-    category. ``CheckFailed`` when it is not such an answer."""
-    answer = (data.get("answers") or {}).get("check") if isinstance(data, dict) else None
+    """Jev's answer to ``jev_body``. ``CheckFailed`` when it is not such an answer."""
+    verdict = jev_verdict((data.get("answers") or {}).get("check") if isinstance(data, dict) else None, threshold)
+    verdict.input_tokens, verdict.output_tokens, verdict.cost_usd = jev_usage(data)
+    return verdict
+
+
+def jev_verdict(answer: object, threshold: float) -> Verdict:
+    """Jev's answer to one question: the share of the problematic categories decides, the likeliest of them is the category."""
     if not isinstance(answer, dict) or not answer.get("choice"):
         raise CheckFailed("Jev's answer held no decision")
     choice = str(answer["choice"])
@@ -161,14 +175,15 @@ def from_jev(data: dict, threshold: float) -> Verdict:
         category, confidence = choice, _confidence(answer.get("confidence"))
         if category == ALLOWED:
             confidence = 1.0 - confidence  # how sure it is that it's a problem
+    return Verdict(allowed=decide(category, confidence, threshold), category=category[:40], confidence=round(confidence, 3), model=JEV_MODEL)
+
+
+def jev_usage(data: dict) -> tuple[int, int, float]:
+    """Tokens in, tokens out and the cost of a call."""
     usage = data.get("usage") or {}
     tokens_in, tokens_out = int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0)
     cost = usage.get("cost_usd", usage.get("cost", data.get("cost")))
-    cost = float(cost) if isinstance(cost, (int, float)) else (tokens_in + tokens_out) * JEV_PRICE
-    return Verdict(
-        allowed=decide(category, confidence, threshold), category=category[:40], confidence=round(confidence, 3), input_tokens=tokens_in,
-        output_tokens=tokens_out, cost_usd=cost, model=JEV_MODEL,
-    )  # fmt: skip
+    return tokens_in, tokens_out, float(cost) if isinstance(cost, (int, float)) else (tokens_in + tokens_out) * JEV_PRICE
 
 
 async def _post(url: str, body: dict, headers: dict[str, str]) -> httpx.Response:
@@ -180,17 +195,20 @@ async def ask_jev(key: str, question: str, threshold: float) -> Verdict:
     """Jev's verdict through DefAPI; ``CheckFailed`` on any failure (never says the key)."""
     if not key:
         raise CheckFailed("No Jev AI key is stored for the site")
+    return from_jev(await call_jev(key, jev_body(question)), threshold)
+
+
+async def call_jev(key: str, body: dict) -> dict:
     try:
-        resp = await _post(JEV_URL, jev_body(question), {"Authorization": f"Bearer {key}"})
+        resp = await _post(JEV_URL, body, {"Authorization": f"Bearer {key}"})
     except httpx.HTTPError as exc:
         raise CheckFailed(f"Jev AI not reachable: {type(exc).__name__}") from exc
     if resp.status_code >= 400:
         raise CheckFailed(f"Jev AI answered HTTP {resp.status_code}")
     try:
-        data = resp.json()
+        return resp.json()
     except ValueError as exc:
         raise CheckFailed("Jev AI's answer was no JSON") from exc
-    return from_jev(data, threshold)
 
 
 def check_settings(mode: str, threshold: float) -> None:

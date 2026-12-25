@@ -45,6 +45,7 @@ from .util import format_bytes
 WINDOW = timedelta(hours=3)  # samples the growth rate is taken from
 MIN_SPAN = timedelta(minutes=10)
 FAST_SECONDS = 300  # how often it looks when high or growing fast
+ALERT_SECONDS = 60  # and at the target or near the emergency level: a busy machine writes tens of GB in minutes
 WATCH_BELOW = 10.0  # points below the target from which it looks that often ...
 WATCH_HOURS = 6.0  # ... or when the target is forecast within this
 SOON_HOURS = 2.0  # full this soon: a notice again at once
@@ -53,9 +54,14 @@ WORSE_POINTS = 5.0  # clearly worse: again at once
 REMIND_GROWING = timedelta(hours=1)  # above the target and still growing: a reminder
 REMIND_STILL = timedelta(hours=6)  # above the target, not growing
 CLOSE_BELOW = 3.0  # points below the target at which it is over, and the next time is a new notice
-EMERGENCY_AGAIN = timedelta(hours=1)
+EMERGENCY_AGAIN = timedelta(minutes=5)  # near full and nothing could go: tried again after this, else at the next look
+EMERGENCY_TOLD = timedelta(hours=1)  # a notice with a cleanup run at most this often, in between only what went
+EMERGENCY_IDLE = timedelta(days=1)  # members idle this long lose build outputs first (as the runner's soft level)
+EMERGENCY_AT_ONCE = 4  # folders cleaned at once: one that hangs holds up no other
+EMERGENCY_ROUND = 600  # seconds after which a round no longer waits for a step that hangs
 KEPT = 10
 LIST_WAIT = 40  # seconds the runner waits for new sizes for a tool call, which must answer in time; earlier sizes count meanwhile
+OLD_LOOK = LIST_WAIT + 30  # a listing whose look is older than this says so
 SMALL = 100 * 2**20  # candidates below this are left out of lists
 TINY = 2**20  # extra work folders below this are not worth deleting after an assignment (an empty scratch folder)
 SHOWN = 8
@@ -153,6 +159,8 @@ def next_check(f: Forecast | None, settings: dict[str, Any], slow: float) -> flo
         return slow
     target = limit(settings, "storage_notify_percent")
     soon = f.hours_to(target)
+    if f.percent >= min(target, limit(settings, "storage_emergency_percent") - WATCH_BELOW):
+        return min(ALERT_SECONDS, slow)
     if f.percent >= target - WATCH_BELOW or (soon is not None and soon <= WATCH_HOURS):
         return min(FAST_SECONDS, slow)
     return slow
@@ -592,6 +600,9 @@ def tool_listing(listing: Listing, project: Project, f: Forecast | None, setting
         lines.append(f"Sizes measured {duration(max(0.0, time.time() - min(measured)))} ago.")
     if unmeasured := sum(1 for i in listing.items if not i.candidate.measured):
         lines.append(f"{unmeasured} not measured yet (measuring goes on): list again in some minutes.")
+    looked = min((i.candidate.looked for i in listing.items if i.candidate.looked), default=0.0)
+    if looked and time.time() - looked >= OLD_LOOK:
+        lines.append(f"The machine is busy: this is an earlier look, {duration(time.time() - looked)} ago; a new one goes on. Deleting looks at each again first.")
     if names := busy_names(listing, project.id):
         lines.append("Busy now: " + ", ".join(names) + ".")
     items = listing.visible(project.id)
@@ -793,12 +804,28 @@ async def checked(
 ) -> CleanupResult:
     """Delete through the runner after a last look right before (#246): no turn or job starts in those agent folders
     meanwhile (``gate``: they wait seconds), and what a turn or job uses now stays, whatever ``force`` says."""
-    root = get_config().workspaces_root
-    touched = {f for p in spec.paths if (f := cleanup_service.folder_of(p, root))}
+    from ..orchestration.runner_client import RunnerError
+
     if gate is None:
         return await checked_now(session, runner, spec, users, turn_of=turn_of)
-    async with gate.closed(touched):
-        return await checked_now(session, runner, spec, users, turn_of=turn_of)
+    root = get_config().workspaces_root
+    by_folder: dict[str | None, list[str]] = defaultdict(list)
+    for path in spec.paths:
+        by_folder[cleanup_service.folder_of(path, root)].append(path)
+    result = CleanupResult()
+    for folder, paths in by_folder.items():  # one at a time: a slow one keeps no other closed
+        try:
+            async with gate.closed([folder] if folder else []):
+                part = await checked_now(session, runner, spec.model_copy(update={"paths": paths}), users, turn_of=turn_of)
+        except RunnerError as exc:
+            if not result.items:
+                raise
+            result.skipped.append(f"the rest: {exc}")  # what went before is told all the same
+            break
+        result.freed += part.freed
+        result.items += part.items
+        result.skipped += part.skipped
+    return result
 
 
 async def checked_now(
@@ -843,5 +870,5 @@ def emergency_text(result: CleanupResult, percent: float, settings: dict[str, An
     return (
         f"PlainBoard deleted by itself, because the disk was {percent:.0f} % used (emergency level: {limit(settings, 'storage_emergency_percent'):g} %): "
         f"{items or 'nothing could go'}; {format_bytes(result.freed)} together. Now about {after:.0f} % used. Only what is made again "
-        "when needed went: old job logs, cache files unused for a month, folders of removed agents without unpushed work, build outputs of members idle for a day."
+        "when needed went: old job logs, cache files unused for a month, folders of removed agents without unpushed work, build outputs no process uses, never where a turn or job runs."
     )

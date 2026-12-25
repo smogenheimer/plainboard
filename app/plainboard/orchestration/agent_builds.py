@@ -110,6 +110,9 @@ class AgentBuilds:
         if any(x.folder not in repos for x in body.sources):
             raise NotHere("Not a repository of this agent")
         env, command, why = await self._without_secrets(s, project, body)
+        if why and body.no_local:
+            return AgentBuildOut(do="done", end="stopped", no_server=True, reason=f"{why[0].upper()}{why[1:]}.")
+        why = f"On the project's runner: {why}." if why else ""
         await s.commit()
         run = await s.get(Run, int(owner[4:])) if owner.startswith("run:") else None
         task_id = run.task_id if run else await _task_of_job(s, owner[4:])
@@ -118,7 +121,7 @@ class AgentBuilds:
         try:
             state = await self._builds.submit(
                 project, repo, key=body.id, kind=build_service.AGENT, slot=f"agent-{agent.id}", commit=body.sources[0].commit, command=command,
-                pack={"workspace": workspace_path(project, agent)}, here={"env": env, "why": why}, agent_id=agent.id, task_id=task_id,
+                pack={"workspace": workspace_path(project, agent)}, here={"env": env, "why": why, **({"no_local": True} if body.no_local else {})}, agent_id=agent.id, task_id=task_id,
                 neighbours=[(repos[x.folder], x.commit) for x in body.sources[1:]], owner=owner, subdir=body.subdir, results=body.results, fails={"here": True} if why else {},
             )  # fmt: skip
         except IntegrityError:  # asked twice at once
@@ -139,15 +142,17 @@ class AgentBuilds:
         hidden = [k for k, v in env.items() if k.startswith(PRIVATE) or k in credentials.secrets or redact(v) != v]
         command = redact(body.command)
         if hidden or command != body.command:
-            return {}, command, f"On the project's runner: it uses {', '.join(hidden[:3]) or 'a secret'}, which is not released for builds."
-        return env, command, f"On the project's runner: {body.here}." if body.here else ""
+            return {}, command, f"it uses {', '.join(hidden[:3]) or 'a secret'}, which is not released for builds"
+        return env, command, body.here
 
     async def state(self, s: AsyncSession, owner: str, key: str) -> AgentBuildOut:
         b = await self._get(s, owner, key)
         out = AgentBuildOut(do="wait", running=b.status == BuildStatus.RUNNING, log_path=b.here.get("log", ""), log=b.log_no, reason=b.reason)
+        if b.status == BuildStatus.QUEUED:
+            out.detail = self._builds._details.get(b.id, "")
         if b.status == BuildStatus.DONE:
             self._heard.pop(key, None)
-            return out.model_copy(update={"do": "done", "end": b.end, "exit_code": b.exit_code})
+            return out.model_copy(update={"do": "done", "end": b.end, "exit_code": b.exit_code, "no_server": b.stop == build_service.NOWHERE})
         if b.on_runner and b.status == BuildStatus.RUNNING:
             return out.model_copy(update={"do": "local"})
         if key in self._collect and key not in self._taken and self._collect[key][1] == b.log_no:

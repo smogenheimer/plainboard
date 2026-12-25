@@ -15,6 +15,7 @@ from ..services import columns as column_service
 from ..services import decisions as decision_service
 from ..services import epics as epic_service
 from ..services import projects as project_service
+from ..services.timing import duration
 from .registry import ALL, MANAGER, ToolContext, ToolError, local_tool, tool
 
 
@@ -141,12 +142,16 @@ class RequestDecisionArgs(BaseModel):
     no_evidence_reason: str = Field(default="", max_length=300, description="Only if no screenshot, file or link can show it: why (the user sees this)")
     announce: bool = Field(default=False, description="Only announce what you will need later; not the user's turn yet")
     announced_id: int | None = Field(default=None, description="Ask this announced request now")
+    optional: bool = Field(default=False, description="The team goes on without waiting; if the user doesn't choose, you decide")
+    recommended: int | None = Field(default=None, ge=1, description="Optional ones: number of the option you would choose")
+    decide_in_minutes: int | None = Field(default=None, ge=5, le=7 * 24 * 60, description="Optional ones: you are woken then to decide; empty = when the team rests")
 
 
 class ResolveDecisionArgs(BaseModel):
     decision_id: int
     option: int | None = Field(default=None, ge=1, description="Number of the chosen option")
-    note: str = Field(default="", description="The user's answer in their words")
+    note: str = Field(default="", description="The user's answer in their words, or your reason")
+    decided_myself: bool = Field(default=False, description="You decided, not the user: only optional ones, reason in note")
     withdraw: bool = Field(default=False, description="The question is no longer needed")
     attachment_ids: list[int] = Field(default_factory=list, description="Attachment version IDs the user was shown")
 
@@ -457,9 +462,13 @@ async def request_decision(ctx: ToolContext, args: RequestDecisionArgs) -> str:
     decision = await decision_service.create(
         ctx.session, task, args.question, kind=args.kind, details=args.details, options=args.options, attachment_ids=args.attachment_ids, agent_id=ctx.agent.id,
         evidence=True, no_evidence_reason=args.no_evidence_reason, announce=args.announce, announced_id=args.announced_id,
-    )
+        optional=args.optional, recommended=args.recommended - 1 if args.recommended else None, decide_in_minutes=args.decide_in_minutes,
+    )  # fmt: skip
     if args.announce:
         return f"Announced {args.kind} {decision.id} on ticket #{task.number}; ask it with announced_id={decision.id} when it is due."
+    if decision.optional:
+        when = f"in {duration(args.decide_in_minutes * 60)}" if args.decide_in_minutes else "when the team rests"
+        return f"Optional decision {decision.id} is on the user's list for ticket #{task.number}. Go on with all that doesn't depend on it. Still open {when}, you are asked to decide."
     text = f"{args.kind.capitalize()} {decision.id} is waiting for the user on ticket #{task.number}."
     if args.kind == "action":
         return text
@@ -469,16 +478,18 @@ async def request_decision(ctx: ToolContext, args: RequestDecisionArgs) -> str:
     return text
 
 
-@tool("resolve_decision", "Record the answer the user gave you directly, or withdraw the question.", ResolveDecisionArgs, roles=(MANAGER,))
+@tool("resolve_decision", "Record the answer the user gave you directly, decide an optional one yourself, or withdraw the question.", ResolveDecisionArgs, roles=(MANAGER,))
 async def resolve_decision(ctx: ToolContext, args: ResolveDecisionArgs) -> str:
     decision = await decision_service.get_in_project(ctx.session, ctx.project.id, args.decision_id)
+    if args.withdraw and args.decided_myself:
+        raise ToolError("Either withdraw it or decide it.")
     if args.withdraw:
         await decision_service.withdraw(ctx.session, decision)
         return f"Withdrew decision {decision.id}."
     option_index = args.option - 1 if args.option else None
     if decision.column_changes:
         raise ToolError("Only the user can apply or decline a board column proposal, on the board. You can withdraw it.")
-    await decision_service.answer(ctx.session, decision, option_index=option_index, text=args.note, by="agent", agent_id=ctx.agent.id, attachment_ids=args.attachment_ids)
+    await decision_service.answer(ctx.session, decision, option_index=option_index, text=args.note, by="manager" if args.decided_myself else "agent", agent_id=ctx.agent.id, attachment_ids=args.attachment_ids)
     if decision.requested_by_agent_id not in (None, ctx.agent.id):  # e.g. a doc agent's proposal (#156)
         await ctx.runs.decision_answered(ctx.session, decision)
     return f"Recorded decision {decision.id}."

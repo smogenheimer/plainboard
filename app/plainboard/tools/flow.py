@@ -97,8 +97,9 @@ async def _quick_check(ctx: ToolContext, repo: Repository, branch: str, head: st
             ctx.session, ctx.project.id, "landing.quick_check_goes_on", agent_id=ctx.agent.id, run_id=ctx.run.run_id, assignment_id=ctx.run.assignment_id,
             repository=repo.name, branch=branch, head=head, job_id=job.id, by=why,
         )  # fmt: skip
+        waits = (await ctx.runs.builds.waits(ctx.session, [job.runner_id])).get(job.runner_id)
         return QuickCheckGoesOn(
-            f"Not handed over yet, and nothing failed: {why}, so PlainBoard stopped waiting. The quick check of {repo.name} goes on as job #{job.id} "
+            f"Not handed over yet, and nothing failed: {why}, so PlainBoard stopped waiting. {f'The quick check has not started: {waits} ' if waits else ''}The quick check of {repo.name} goes on as job #{job.id} "
             "and its result reaches you as an update. Deal with what came in, then hand the branch over again with merge_when_green: "
             "it takes this check's result (or waits for the rest of it) and does not run it again." + await _news(ctx)
         )

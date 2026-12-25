@@ -213,23 +213,20 @@ function themeVariables(el: Element, dark: boolean) {
 }
 
 /** What Mermaid draws without its theme. Sankey's nodes are d3's Tableau 10, which are swapped for
- * the data colours, and its links blend by "multiply", which drowns them on a dark background. Some
- * lines (timeline, journey) and arrowheads are plain black, the timeline's take the colour of its
- * labels: they take the line colour. */
+ * the data colours, and its links blend by "multiply", which drowns them on a dark background. The
+ * timeline's lines take the colour of its labels: they take the line colour. */
 const TABLEAU10 = ["#4e79a7", "#f28e2c", "#e15759", "#76b7b2", "#59a14f", "#edc949", "#af7aa1", "#ff9da7", "#9c755f", "#bab0ab"];
 function restyle(svg: string, id: string, vars: ReturnType<typeof themeVariables>): string {
-  // :where() keeps these below every rule of Mermaid's own.
-  let css = `#${id} :where(line[stroke="black"]){stroke:${vars.lineColor}} #${id} :where(marker path:not([fill])){fill:${vars.lineColor}}`;
+  let css = "";
   // Journey writes on its coloured boxes in the text colour.
-  if (svg.includes('aria-roledescription="journey"')) css += ` #${id} .label{color:${vars.scaleLabelColor}}`;
-  if (svg.includes('aria-roledescription="timeline"')) css += ` #${id} .lineWrapper line{stroke:${vars.lineColor}}`;
+  if (svg.includes('aria-roledescription="journey"')) css += `#${id} :is(.section-label,.task-label){fill:${vars.scaleLabelColor}}`;
+  if (svg.includes('aria-roledescription="timeline"')) css += `#${id} .lineWrapper line{stroke:${vars.lineColor}} #${id} .lineWrapper .arrowhead{fill:${vars.lineColor}}`;
   if (svg.includes('aria-roledescription="sankey"')) {
     const data = vars.xyChart.plotColorPalette.split(",");
     const colors = new Map(TABLEAU10.map((c, i) => [c, data[i % data.length]]));
     svg = svg.replace(/#[0-9a-f]{6}\b/gi, (c) => colors.get(c.toLowerCase()) ?? c).replace(/mix-blend-mode:\s*multiply/g, "mix-blend-mode: normal");
-    css += ` #${id} .node-labels text{fill:${vars.textColor}}`;
   }
-  return svg.replace("</style>", `${css}</style>`);
+  return css ? svg.replace(/<svg\b[^>]*>/, (open) => `${open}<style>${css}</style>`) : svg;
 }
 
 /** Where text reaches out of the SVG's viewBox (Mermaid places some of it without measuring, a long
@@ -279,7 +276,8 @@ function thinNumbers(root: SVGSVGElement) {
 
 /** The SVG for the page and for the lightbox. On the page it fills the block's width, but shrinks
  * at most to MIN_SCALE (else its text gets too small): a wider one scrolls in its block. The
- * lightbox's copy has its own size and the design's background. */
+ * lightbox's copy has its own size and the design's background. The root's own style stays: it holds
+ * the variables with Mermaid's theme colours. */
 const MIN_SCALE = 0.75;
 function sized(svg: string, background: string): { inline: string; image: string } {
   const parsed = new DOMParser().parseFromString(svg, "image/svg+xml").documentElement;
@@ -290,9 +288,14 @@ function sized(svg: string, background: string): { inline: string; image: string
   root.setAttribute("viewBox", `${x} ${y} ${w} ${h}`);
   root.setAttribute("width", String(Math.ceil(w)));
   root.setAttribute("height", String(Math.ceil(h)));
-  root.setAttribute("style", `background-color: ${background}`);
+  root.style.maxWidth = "";
+  root.style.backgroundColor = background;
   const image = new XMLSerializer().serializeToString(root);
-  root.setAttribute("style", `width: 100%; height: auto; max-width: ${Math.ceil(w)}px; min-width: ${Math.ceil(w * MIN_SCALE)}px`);
+  root.style.backgroundColor = "";
+  root.style.width = "100%";
+  root.style.height = "auto";
+  root.style.maxWidth = `${Math.ceil(w)}px`;
+  root.style.minWidth = `${Math.ceil(w * MIN_SCALE)}px`;
   return { inline: new XMLSerializer().serializeToString(root), image };
 }
 

@@ -302,6 +302,11 @@ function handle(qc: QueryClient, pid: number, event: ServerEvent) {
         streamAgent[data.conversation_id] = data.agent_id;
         streamStore.append(data.agent_id, data.text);
       }
+      else if (type === "message.deleted") {
+        for (const [key, conv] of qc.getQueriesData<Conversation>({ queryKey: ["conversation"] })) {
+          if (conv && conv.id === data.conversation_id) qc.setQueryData<Conversation>(key, { ...conv, messages: conv.messages.filter((m) => m.id !== data.id) });
+        }
+      }
       else upsertMessage(qc, undefined, data.conversation_id, data as Message);
       break;
     case "conversation":

@@ -943,9 +943,11 @@ class TaskOut(ORM):
     attachment_count: int = 0
     active_agent_ids: list[int] = Field(default_factory=list)  # agents with open assignments
     manager_active: bool = False
-    open_decisions: int = 0
+    open_decisions: int = 0  # all of them
     open_kinds: list[str] = Field(default_factory=list)  # kinds of its open requests (decision, review, action), each once
     announced_requests: int = 0  # said ahead of time, not the user's turn yet (#18)
+    open_optional_decisions: int = 0  # how many of those the team doesn't wait for
+    decide_by: UTCDateTime | None = None  # the earliest limit of the open optional ones
     # Work is finished and only waits to land (no open assignment): its branch waits for a train, is checked, or is repaired.
     landing: Literal["waiting", "checking", "approval", "review", "repairing", "held"] | None = None
     # Who it waits on (#19, board.waiting_on): with the pause (paused_everything, project_paused, limit_paused) or the landing phase.
@@ -1543,10 +1545,13 @@ class DecisionOut(ORM):
     details: str
     options: list[DecisionOption]
     attachment_ids: list[int]
+    optional: bool = False
+    recommended_option: int | None = None
+    decide_by: UTCDateTime | None = None
     status: str
     answer_option: int | None
     answer_text: str
-    answered_by: str | None
+    answered_by: Literal["user", "agent", "manager"] | None
     answered_at: UTCDateTime | None
     created_at: UTCDateTime
 
@@ -3308,6 +3313,12 @@ class PublicDashboard(BaseModel):
 # --- support agents (#253, services/support.py) ---------------------------------------------
 
 
+SUPPORT_JEV_WARNING = (
+    "With Jev AI, every message for this agent, the last ones of its conversation and excerpts of text files are sent to DefAPI and TypeSafe AI, "
+    "a third party, to be checked. Author names and ids stay here."
+)
+
+
 class SupportPermissions(BaseModel):
     """What a support agent may look at; all off by default. Only people of the project set them."""
 
@@ -3342,6 +3353,19 @@ class SupportAgentUpdate(SupportAgentConfig):
     rate_per_day: int | None = Field(default=None, ge=1, le=100000)
     messages_per_day: int | None = Field(default=None, ge=1, le=1_000_000)
     keep_days: int | None = Field(default=None, ge=1, le=3650)
+    # Files with a question (services/support_files.py): endings of text files (".log"), none by default; images on their own.
+    file_types: list[Annotated[str, Field(max_length=20)]] | None = Field(default=None, max_length=50)
+    images: bool | None = None  # PNG, JPEG, WebP
+    max_file_mb: int | None = Field(default=None, ge=1, le=20)
+    max_files: int | None = Field(default=None, ge=1, le=10)  # per message
+    files_storage_mb: int | None = Field(default=None, ge=10, le=2000)  # all its files together; past it the oldest go
+    # The check of messages before a turn (#319): off, own model, Jev AI (its key: PUT .../check-key).
+    check_mode: Literal["", "model", "jev"] | None = None
+    check_model: str | None = Field(default=None, max_length=100)  # "": the provider's small one; with jev it checks the images
+    check_threshold: float | None = Field(default=None, gt=0, le=1)  # confidence from which a message is refused
+    check_fail_open: bool | None = None  # the check failed: answer anyway (else check_failed)
+    check_purpose: str | None = Field(default=None, max_length=1000)  # what the agent is there for
+    check_refusal: str | None = Field(default=None, max_length=500)  # shown on refusal; "": a sentence in the asker's language
     webhook_url: str | None = Field(default=None, max_length=500)
 
 
@@ -3368,6 +3392,19 @@ class SupportAgentOut(ORM):
     idle_minutes: int = 10
     batch_seconds: int = 5
     keep_days: int = 30
+    file_types: list[str] = []
+    images: bool = False
+    max_file_mb: int = 5
+    max_files: int = 5
+    files_storage_mb: int = 200
+    check_mode: str = ""
+    check_model: str = ""
+    check_threshold: float = 0.7
+    check_fail_open: bool = False
+    check_purpose: str = ""
+    check_refusal: str = ""
+    check_key_set: bool = False  # its Jev AI key (DefAPI), write-only
+    check_warning: str = ""  # with Jev, every message goes to a third party: shown beside the choice
     webhook_url: str
     webhook_secret: str
     key_hint: str | None = None
@@ -3386,10 +3423,18 @@ class SupportAgentOut(ORM):
         values["model"] = data.model or None
         values["key_hint"] = data.key_hint if data.key_hash else None
         values["permissions"] = data.permissions or {}
+        values["check_key_set"] = bool(data.check_key_enc)
+        values["check_warning"] = SUPPORT_JEV_WARNING
         return values
 
 
 class SupportKeyOut(BaseModel):
+    key: str
+
+
+class SupportCheckKey(BaseModel):
+    """A support agent's Jev AI key; "" removes it. No limits here: an error of theirs would show it."""
+
     key: str
 
 
@@ -3418,9 +3463,63 @@ class SupportMessagesIn(BaseModel):
     wait: int = Field(default=0, ge=0, le=60)
 
 
+class SupportAskForm(SupportRequestIn):
+    """The same as multipart, with files (field ``file``): then the question may be empty."""
+
+    question: str = Field(default="", max_length=4000)
+
+
+class SupportMessageForm(SupportMessageIn):
+    text: str = Field(default="", max_length=4000)  # empty only with a file
+
+
+class SupportMessagesForm(SupportMessagesIn):
+    """The JSON form in the multipart field ``payload``; the files of its nth message (from 0) are fields ``files[n]``."""
+
+    messages: list[SupportMessageForm] = Field(min_length=1, max_length=100)
+
+
+class SupportFileOut(BaseModel):
+    """A file of the call that was taken."""
+
+    message: int = 0  # the position of its message in the call, from 0
+    message_id: str = ""  # that message's own id
+    file: int = 0  # its position among the message's files, from 0
+    name: str  # cleaned: no path, no control characters
+    size: int
+    kind: str = ""  # text | image
+
+
+class SupportFileRefused(SupportFileOut):
+    """... or not: ``code`` for the bot (services/support_files.REASONS), ``text`` in words."""
+
+    code: str
+    text: str
+
+
+class SupportLimitsOut(BaseModel):
+    """What a support agent takes, for its bot."""
+
+    file_types: list[str]  # endings of text files; empty: none
+    images: bool
+    image_types: list[str]  # endings of images; empty while images are off
+    max_file_bytes: int
+    max_files: int  # per message
+    max_request_bytes: int  # a multipart call in all
+
+
+class SupportAlsoRefused(BaseModel):
+    """A further message for an answer that its check kept out of the turn (#319), beside the one ``reply_to`` names."""
+
+    message_id: str = ""
+    status: str  # refused | check_failed
+    category: str = ""
+    text: str = ""  # to show its author
+
+
 class SupportRequestOut(BaseModel):
     id: str
-    status: str  # queued | working | asking_manager | answered | no_reply | failed | cancelled
+    status: str  # queued | working | asking_manager | answered | no_reply | failed | cancelled; with a check also refused | check_failed
     activity: str = ""
     question: str
     answer: str = ""
@@ -3429,13 +3528,66 @@ class SupportRequestOut(BaseModel):
     reply_to: str = ""  # the message (its id) the answer refers to: the bot replies to it
     created_at: UTCDateTime
     finished_at: UTCDateTime | None = None
+    checked: str = ""  # its check (#319): "" none | complete | partial (files only in part) | failed
+    category: str = ""  # refused: why (services/support_check.CATEGORIES)
+    also_refused: list[SupportAlsoRefused] = []  # of a batch: their authors must be told too
+
+
+class SupportRequestFile(BaseModel):
+    """A file that came with a question, to show only: nobody opens it here."""
+
+    name: str
+    size: int
+    kind: str = ""  # text | image; empty when refused
+    refused: str = ""  # why it was not taken (services/support_files.REASONS)
 
 
 class SupportRequestRow(SupportRequestOut):
-    """For people of the project: what it cost and on which model."""
+    """For people of the project: what it cost and on which model, and the files that came with it (not named in ``question``)."""
 
     model: str = ""
-    cost_usd: float = 0.0
+    cost_usd: float = 0.0  # of the turn alone
+    files: list[SupportRequestFile] = []
+    confidence: float = 0.0  # of the refusal
+    check_model: str = ""
+    check_cost_usd: float = 0.0
+    check_error: str = ""  # why the check failed
+    check_note: str = ""  # what was not checked completely
+
+
+class SupportRefusedRow(BaseModel):
+    """A message the check kept out (#319), for people: was it a wrong refusal?"""
+
+    id: str
+    at: UTCDateTime
+    status: str  # refused | check_failed
+    category: str = ""
+    confidence: float = 0.0
+    error: str = ""
+    text: str
+    author: str = ""
+    conversation: str = ""
+    message_id: str = ""
+    asked: bool = True  # false: only read along, so nobody was told
+    files: list[SupportRequestFile] = []
+
+
+class SupportRefusedOut(BaseModel):
+    items: list[SupportRefusedRow]
+    total: int
+
+
+class SupportCheckStats(BaseModel):
+    """The check's numbers of the last ``days`` days, as far as ``keep_days`` reaches."""
+
+    days: int
+    checked: int  # requests that were checked
+    refused: int  # messages
+    failed: int  # messages the check could not decide on, refused therefore
+    let_through: int  # ... or answered anyway (check_fail_open)
+    categories: dict[str, int]  # of the refused, the most frequent first
+    cost_usd: float
+    keep_days: int
 
 
 class SupportMessagesOut(BaseModel):
@@ -3443,3 +3595,17 @@ class SupportMessagesOut(BaseModel):
     request: SupportRequestOut | None = None  # the turn that will consider them; none: only read along, or limited
     limited: str = ""  # why no turn was started (its limits); the messages are kept for the next one
     retry_after: int = 0
+
+
+class SupportAskOut(SupportRequestOut):
+    """The answer to a question sent as multipart."""
+
+    files: list[SupportFileOut] = []
+    files_refused: list[SupportFileRefused] = []
+
+
+class SupportMessagesFilesOut(SupportMessagesOut):
+    """The answer to messages sent as multipart."""
+
+    files: list[SupportFileOut] = []
+    files_refused: list[SupportFileRefused] = []

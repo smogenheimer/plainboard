@@ -17,6 +17,22 @@ from ..models import Issue, IssueSource
 from ..services.util import truncate
 from .registry import LINKS, MANAGER, ToolContext, ToolError, tool
 
+TEXT = 4000  # characters of one text shown at once, the rest by read_output
+COMMENTS = 8000  # ... of an issue's comments together, the newest first to get in
+
+
+def _comments(ctx: ToolContext, name: str, items: list[tuple[str, str]]) -> str:
+    """(who and when, text) of an issue's comments, oldest first: the newest that fit, the older ones counted."""
+    first, size = len(items), 0
+    while first and (size == 0 or size + min(len(items[first - 1][1]), TEXT) <= COMMENTS):
+        first -= 1
+        size += min(len(items[first][1]), TEXT)
+    outputs, redact = ctx.run.outputs, ctx.run.redact
+    lines = [f"[{who}] {outputs.clip(name, body, TEXT, redact)}" for who, body in items[first:]]
+    if first:
+        lines.insert(0, outputs.put(name, "\n".join(f"[{who}] {body.strip()}" for who, body in items[:first]), f"{first} older comments", redact))
+    return "\n".join(lines)
+
 
 class ListIssuesArgs(BaseModel):
     filter: Literal["attention", "new", "open", "linked", "closed", "all"] = "open"
@@ -63,9 +79,9 @@ async def get_issue(ctx: ToolContext, args: GetIssueArgs) -> str:
         if i.kind == "pull" and (pull := i.pull or {}):
             head += f"\nbranch {pull.get('head') or '?'} into {pull.get('base') or '?'}{', draft' if pull.get('draft') else ''}{', merged' if pull.get('merged') else ''}"
             head += f", checks {pull['checks']}" if pull.get("checks") else ""
-        lines = [f"[{'PlainBoard' if c.outgoing else c.author or '?'} {c.created_at:%Y-%m-%d}] {truncate(c.body.strip(), 1500)}" for c in (await issue_service.comments(ctx.session, i.id))[-15:]]
+        comments = _comments(ctx, "get_issue", [(f"{'PlainBoard' if c.outgoing else c.author or '?'} {c.created_at:%Y-%m-%d}", c.body) for c in await issue_service.comments(ctx.session, i.id)])
         files = "\n".join(f"- {a.filename} ({a.size} bytes): {board_service.runner_path(a)}" for a in await issue_service.files(ctx.session, i.id))
-        parts.append(head + f"\n\n{truncate(i.body.strip(), 6000) or '(no text)'}" + ("\n\nComments:\n" + "\n".join(lines) if lines else "") + (f"\n\nFiles:\n{files}" if files else ""))
+        parts.append(head + f"\n\n{ctx.run.outputs.clip('get_issue', i.body, TEXT, ctx.run.redact) or '(no text)'}" + (f"\n\nComments:\n{comments}" if comments else "") + (f"\n\nFiles:\n{files}" if files else ""))
     await issue_service.mark_seen(ctx.session, ctx.project.id, args.ids)
     return "\n\n---\n\n".join(parts)
 
@@ -232,9 +248,11 @@ async def list_reports(ctx: ToolContext, args: ListReportsArgs) -> str:
         extra = f", blocks #{tasks[r.task_id].number}" if r.task_id in tasks else ""
         extra += f", {len(items)} comments" if items else ""
         extra += "" if r.id in live else ", link or issue gone"
-        line = f"- {issue_links.number(r)} {r.target_name}: {truncate(r.title, 100)} ({issue_links.WORDS[r.state]}{extra})"
+        line = f"- {issue_links.number(r)} {r.target_name}: {r.title if args.ids else truncate(r.title, 100)} ({issue_links.WORDS[r.state]}{extra})"
         if args.ids:
-            line += f"\n{truncate(r.body, 3000)}" + "".join(f"\n[{'You' if c.own else c.author} {c.created_at:%Y-%m-%d}] {truncate(c.body, 3000)}" for c in items[-15:])
+            line += f"\n{ctx.run.outputs.clip('list_reports', r.body, TEXT, ctx.run.redact)}"
+            if items:
+                line += "\n" + _comments(ctx, "list_reports", [(f"{'You' if c.own else c.author} {c.created_at:%Y-%m-%d}", c.body) for c in items])
         out.append(line)
     end = args.offset + len(found)
     return ("\n\n" if args.ids else "\n").join(out) + (f"\n({end} of {total}; offset={end} for more)" if not args.ids and total > end else "")

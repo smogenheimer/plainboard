@@ -290,6 +290,9 @@ class Project(Timestamps, Base):
     issue_settings: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     # Building on build servers (#299, services/builds.settings_of). None: the defaults, off.
     build_settings: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    # Whether its manager has to hear that no build server is left (orchestration/build_watch.py): the last usable ones
+    # ``servers`` [{id, name}], ``told`` (since when the manager knows), ``losses`` (when it was told lately). Empty: it never had one.
+    build_watch: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     # What answers people's questions (orchestration/questions.py). Empty: the default (questions.DEFAULT_*).
     ask_provider: Mapped[str] = mapped_column(String(50), default="", server_default="")
     ask_model: Mapped[str] = mapped_column(String(100), default="", server_default="")
@@ -397,6 +400,20 @@ class SupportAgent(Timestamps, Base):
     idle_minutes: Mapped[int] = mapped_column(Integer, default=10)  # ... as after this long without a turn (the prompt cache is gone)
     batch_seconds: Mapped[int] = mapped_column(Integer, default=5)  # messages of a conversation this close together make one turn
     keep_days: Mapped[int] = mapped_column(Integer, default=30)  # its messages and requests are deleted after this
+    # Files people send with a question (services/support_files.py): none by default; set by people of the project only.
+    file_types: Mapped[list[str]] = mapped_column(JSON, default=list, server_default="[]")  # endings of text files it takes: ".log"
+    images: Mapped[bool] = mapped_column(Boolean, default=False)  # takes PNG, JPEG and WebP
+    max_file_mb: Mapped[int] = mapped_column(Integer, default=5)
+    max_files: Mapped[int] = mapped_column(Integer, default=5)  # per message
+    files_storage_mb: Mapped[int] = mapped_column(Integer, default=200)  # all its files together; past it the oldest go
+    # The check of messages before a turn (#319, services/support_check.py): "" off, "model", "jev"; set by people of the project only.
+    check_mode: Mapped[str] = mapped_column(String(20), default="", server_default="")
+    check_model: Mapped[str] = mapped_column(String(100), default="", server_default="")  # "": the small one; with jev for images
+    check_threshold: Mapped[float] = mapped_column(Float, default=0.7, server_default="0.7")
+    check_fail_open: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())  # answer when it fails
+    check_key_enc: Mapped[str | None] = mapped_column(Text)  # write-only: Jev AI through DefAPI
+    check_purpose: Mapped[str] = mapped_column(Text, default="", server_default="")  # what the agent is there for, for the check
+    check_refusal: Mapped[str] = mapped_column(Text, default="", server_default="")  # shown on refusal; "": a sentence in the asker's language
     webhook_url: Mapped[str] = mapped_column(String(500), default="")
     webhook_secret: Mapped[str] = mapped_column(String(64))
     key_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
@@ -428,6 +445,15 @@ class SupportRequest(Timestamps, Base):
     reply_to: Mapped[str] = mapped_column(String(100), default="")  # the message (its id outside) the answer refers to
     cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # Its check (#319): "" none, "complete", "partial" (files read in part), "failed".
+    checked: Mapped[str] = mapped_column(String(20), default="", server_default="")
+    category: Mapped[str] = mapped_column(String(40), default="", server_default="")  # why it was refused
+    confidence: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    check_error: Mapped[str] = mapped_column(String(300), default="", server_default="")
+    check_note: Mapped[str] = mapped_column(String(500), default="", server_default="")  # what was not checked completely
+    check_model: Mapped[str] = mapped_column(String(100), default="", server_default="")
+    check_cost_usd: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    also_refused: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, server_default="[]")  # schemas.SupportAlsoRefused
 
 
 class SupportMessage(Base):
@@ -444,6 +470,36 @@ class SupportMessage(Base):
     text: Mapped[str] = mapped_column(Text)
     at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)  # when it was written (the platform's time)
     request_id: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    asked: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())  # sent for an answer, not only read along
+    checked: Mapped[str] = mapped_column(String(20), default="", server_default="")  # services/support_check: "" not yet, passed, unchecked, refused, failed
+    category: Mapped[str] = mapped_column(String(40), default="", server_default="")
+    confidence: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    check_error: Mapped[str] = mapped_column(String(300), default="", server_default="")
+    files: Mapped[list[SupportFile]] = relationship(lazy="selectin", order_by="SupportFile.id", passive_deletes=True)
+
+
+class SupportFile(Base):
+    """A file or image sent with a message, or with a question outside any conversation (``request_id``); it goes with it.
+    Kept as ``storage_name`` in the agent's folder (services/support_files.py), text as UTF-8, images scaled down.
+    ``refused``: it was not taken, and why; only its name is kept, so that the agent knows."""
+
+    __tablename__ = "support_files"
+    __table_args__ = (Index("ix_support_files_conversation", "support_agent_id", "conversation"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    support_agent_id: Mapped[int] = mapped_column(ForeignKey("support_agents.id", ondelete="CASCADE"))
+    message_id: Mapped[int | None] = mapped_column(ForeignKey("support_messages.id", ondelete="CASCADE"), index=True)
+    request_id: Mapped[int | None] = mapped_column(ForeignKey("support_requests.id", ondelete="CASCADE"), index=True)
+    conversation: Mapped[str] = mapped_column(String(200), default="")
+    name: Mapped[str] = mapped_column(String(120))  # cleaned, to show only: never a path
+    kind: Mapped[str] = mapped_column(String(10), default="")  # text | image
+    size: Mapped[int] = mapped_column(Integer, default=0)  # as sent
+    stored: Mapped[int] = mapped_column(Integer, default=0)  # on the disk
+    lines: Mapped[int] = mapped_column(Integer, default=0)
+    width: Mapped[int] = mapped_column(Integer, default=0)
+    height: Mapped[int] = mapped_column(Integer, default=0)
+    storage_name: Mapped[str] = mapped_column(String(40), default="")
+    refused: Mapped[str] = mapped_column(String(30), default="")  # services/support_files.REASONS
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
@@ -1544,10 +1600,15 @@ class Decision(Timestamps, Base):
     details: Mapped[str] = mapped_column(Text, default="")
     options: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)  # label, description, attachment_ids
     attachment_ids: Mapped[list[int]] = mapped_column(JSON, default=list)  # not tied to a single option
+    # Optional: the team doesn't wait for it, and if the user doesn't choose, the manager decides.
+    optional: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    recommended_option: Mapped[int | None] = mapped_column(Integer)  # index into options; only optional ones
+    decide_by: Mapped[datetime | None] = mapped_column(DateTime)  # then the manager decides; the user still can until it has
+    reminded_at: Mapped[datetime | None] = mapped_column(DateTime)  # when the manager was told that the limit has passed
     status: Mapped[str] = mapped_column(String(20), default=DecisionStatus.OPEN)
     answer_option: Mapped[int | None] = mapped_column(Integer)  # index into options
     answer_text: Mapped[str] = mapped_column(Text, default="")
-    answered_by: Mapped[str | None] = mapped_column(String(10))  # user | agent
+    answered_by: Mapped[str | None] = mapped_column(String(10))  # user | agent (recorded the user's answer) | manager (decided itself)
     answered_at: Mapped[datetime | None] = mapped_column(DateTime)
     # A train's review (#31): one request per ticket on it, answered together (services/decisions.answer).
     train_id: Mapped[int | None] = mapped_column(Integer, index=True)

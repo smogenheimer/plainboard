@@ -1,14 +1,21 @@
+/** How far the scroller stands from the end of its content. The scroller is a normal one, not a reversed one
+ * (column-reverse), although that keeps the end in view by itself: when something comes in above while a scroll
+ * is still going on, Chrome and WebKit add its height to the scroll of a reversed scroller, and the text is
+ * suddenly thousands of pixels further up (#311). */
+export const toEndOf = (el: Element) => el.scrollHeight - el.clientHeight - el.scrollTop;
+
 /** What one reads in the chat, and where it stands: the lines in view and the rows below them, each with
- * its distance from the end of the content. When something changes, the first of them that is still there
+ * its distance from the start of the content. When something changes, the first of them that is still there
  * says how far the text moved. */
 export interface Place {
-  marks: { node: Node; fromEnd: number }[];
-  /** The scroller's height: its lower edge is what the reversed scroller keeps in place. */
-  height: number;
+  marks: { node: Node; at: number }[];
   /** The topmost line's row, to find the line again when another row takes that one's place (the live
    * answer becomes the stored message). */
   top: { row: Element; before: Element | null; rows: Set<Element>; path: number[]; text: string } | null;
 }
+
+/** Of a line at the upper edge, so much has to show for it to be the one that is read. */
+const SLIVER = 8;
 
 const MEDIA = new Set(["IMG", "VIDEO", "SVG", "CANVAS"]);
 
@@ -18,6 +25,8 @@ function rectOf(node: Node): DOMRect {
   range.selectNodeContents(node);
   return range.getBoundingClientRect();
 }
+
+const standsAt = (node: Node, content: Element) => rectOf(node).top - content.getBoundingClientRect().top;
 
 /** The lines of text between two heights. Pictures and diagrams are kept apart: they grow when they load,
  * so the text next to them says better where one is. A code block, or a box that scrolls by itself, counts as one. */
@@ -53,16 +62,15 @@ export function takePlace(scroller: Element, content: Element): Place | null {
   const media: Node[] = [];
   for (const row of rows) {
     if (row.getBoundingClientRect().top >= view.bottom) break;
-    collect(row, view.top, view.bottom, lines, media);
+    collect(row, view.top + SLIVER, view.bottom, lines, media);
   }
-  const end = content.getBoundingClientRect().bottom;
-  const marks = [...lines, ...media, ...rows.slice(1), rows[0]].map((node) => ({ node, fromEnd: end - rectOf(node).top }));
+  const marks = [...lines, ...media, ...rows.slice(1), rows[0]].map((node) => ({ node, at: standsAt(node, content) }));
   const line = lines[0];
   const row = line && rows.find((r) => r.contains(line));
-  if (!row) return { marks, height: scroller.clientHeight, top: null };
+  if (!row) return { marks, top: null };
   const path: number[] = [];
   for (let node: Node = line; node !== row; node = node.parentNode!) path.unshift(Array.prototype.indexOf.call(node.parentNode!.childNodes, node));
-  return { marks, height: scroller.clientHeight, top: { row, before: row.previousElementSibling, rows: new Set(rows), path, text: line.textContent ?? "" } };
+  return { marks, top: { row, before: row.previousElementSibling, rows: new Set(rows), path, text: line.textContent ?? "" } };
 }
 
 /** The topmost line in the row that took its row's place, if it stands there again. */
@@ -76,10 +84,8 @@ function again({ row, before, rows, path, text }: NonNullable<Place["top"]>, con
 }
 
 /** How far the text one reads has moved down from its place by what changed since, in pixels (up: negative). */
-export function movedFrom(place: Place, scroller: Element, content: Element): number {
+export function movedFrom(place: Place, content: Element): number {
   const line = place.top && again(place.top, content);
-  const mark = line ? { node: line, fromEnd: place.marks[0].fromEnd } : place.marks.find((m) => m.node.isConnected && rectOf(m.node).height > 0);
-  if (!mark) return 0;
-  const fromEnd = content.getBoundingClientRect().bottom - rectOf(mark.node).top;
-  return scroller.clientHeight - place.height - (fromEnd - mark.fromEnd);
+  const mark = line ? { node: line, at: place.marks[0].at } : place.marks.find((m) => m.node.isConnected && rectOf(m.node).height > 0);
+  return mark ? standsAt(mark.node, content) - mark.at : 0;
 }

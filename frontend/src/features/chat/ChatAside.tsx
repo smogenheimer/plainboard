@@ -8,6 +8,8 @@ import { timeAgo } from "../../lib/format";
 import { useSince } from "../../lib/time";
 import { limitWaitText, waitOf } from "../../lib/limitWait";
 import { RequestLine } from "../board/TaskCard";
+import { ticketsForUser } from "../board/forUser";
+import { OptionalNote } from "../board/ForYou";
 import { useShell } from "../layout/shell-context";
 import { LimitsList } from "./LimitsRing";
 
@@ -23,7 +25,7 @@ export function ChatAside({ agent }: { agent: Agent }) {
   const assignments = useAssignments(project.id).data ?? [];
   const since = useSince();
 
-  const waiting = tasks.filter((task) => task.open_decisions > 0 || task.user_action).sort((a, b) => a.number - b.number);
+  const { waiting, optional } = ticketsForUser(tasks);
   const relevant = assignments.filter((a) => (agent.is_manager ? a.created_by_agent_id === agent.id : a.agent_id === agent.id));
   const active = relevant.filter((a) => a.status === "running" || a.status === "queued").sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
   const finished = relevant
@@ -35,17 +37,17 @@ export function ChatAside({ agent }: { agent: Agent }) {
 
   return (
     <aside className="scroll-thin flex w-72 shrink-0 flex-col overflow-y-auto border-l border-line 2xl:w-80">
-      <Section title={t("board.userAction")} count={waiting.length}>
-        {waiting.length === 0 && <p className="px-2.5 py-2 text-fg-3">{t("chat.aside.nothingWaits")}</p>}
-        {waiting.map((task) => (
-          <button key={task.id} type="button" onClick={() => openTask(task.id)} className={clsx(row, "bg-you-bg hover:bg-sunk")}>
-            <span className="mk mk-you self-center" />
+      <Section title={t("board.userAction")} count={waiting.length + optional.length}>
+        {waiting.length + optional.length === 0 && <p className="px-2.5 py-2 text-fg-3">{t("chat.aside.nothingWaits")}</p>}
+        {[...waiting, ...optional].map((task, n) => (
+          <button key={task.id} type="button" onClick={() => openTask(task.id)} className={clsx(row, "hover:bg-sunk", n < waiting.length && "bg-you-bg")}>
+            <span className={clsx("mk self-center", n < waiting.length && "mk-you")} />
             <span className="min-w-0">
               <span className="block truncate font-medium">
                 <span className="mr-1.5 font-normal text-fg-3">#{task.number}</span>
                 {task.title}
               </span>
-              <RequestLine task={task} className="line-clamp-3 text-fg-2" />
+              {n < waiting.length ? <RequestLine task={task} className="line-clamp-3 text-fg-2" /> : <span className="line-clamp-3 text-fg-2"><OptionalNote task={task} /></span>}
             </span>
           </button>
         ))}

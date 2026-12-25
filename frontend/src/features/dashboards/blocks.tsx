@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next";
 import { useQuery } from "@tanstack/react-query";
 import clsx from "clsx";
 import { ChevronLeft, ChevronRight, Play, RefreshCw } from "lucide-react";
@@ -147,7 +148,7 @@ function sourceLabel(id: string, source?: DashSource): string {
   return id;
 }
 
-export function everyText(seconds: number | null | undefined, t: (k: string, o?: Opts) => string): string | null {
+export function everyText(seconds: number | null | undefined, t: TFunction): string | null {
   if (!seconds) return null;
   return seconds < 3600 ? t("dash.everyMin", { count: Math.round(seconds / 60) }) : t("dash.everyHour", { count: Math.round(seconds / 3600) });
 }

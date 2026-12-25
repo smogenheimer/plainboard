@@ -37,7 +37,7 @@ from starlette.types import Message, Receive, Scope, Send
 
 from ..config import get_config
 from ..db import sessionmaker
-from ..models import Attachment, Decision, DecisionStatus, Project, Run, RunStatus, Task
+from ..models import Attachment, Decision, DecisionStatus, Project, Run, RunStatus, Task, utcnow
 from ..schemas import CommitRepository, CommitSha, CustomerTextIn, HealthOut
 from ..services import access, mcp_oauth
 from ..services import agents as agent_service
@@ -51,6 +51,7 @@ from ..services import search as search_service
 from ..services import users as user_service
 from ..services.access import Principal
 from ..services.errors import ServiceError
+from ..services.timing import duration
 from ..services.util import truncate
 from ..tools import board as board_tools
 from ..tools import team as team_tools
@@ -408,7 +409,7 @@ async def user_action_done(project: ProjectRef, number: Number, note: Annotated[
 # --- decisions ------------------------------------------------------------------------------
 
 
-@tool("Open requests the team waits for (decisions, reviews, actions): id, ticket, question, numbered options.")
+@tool("Open requests (decisions, reviews, actions): id, ticket, question, numbered options. The team waits for them, except for optional ones: those its manager decides if you don't.")
 async def list_decisions(project: ProjectRef) -> str:
     async with sessionmaker()() as session:
         p = await project_of(session, project)
@@ -422,7 +423,13 @@ async def list_decisions(project: ProjectRef) -> str:
         options = "".join(f"\n  {i}. {o.label}" + (f": {truncate(o.description, 200)}" if o.description else "") for i, o in enumerate(d.options, 1))
         files = decision_service.evidence_ids(d)
         evidence = f"\n  Attachment version IDs: {', '.join(map(str, files))}" if files else ""
-        lines.append(f"{d.kind.capitalize()} {d.id} on #{number}: {d.question}" + (f"\n  {truncate(d.details, 600)}" if d.details else "") + options + evidence)
+        optional = ""
+        if d.optional:
+            left = (d.decide_by - utcnow()).total_seconds() if d.decide_by else None
+            notes = [f"recommended: {d.recommended_option + 1}"] if d.recommended_option is not None else []
+            notes += [f"the manager decides in {duration(left)}" if left > 0 else "limit passed, the manager decides soon"] if left is not None else []
+            optional = f"\n  Optional{': ' if notes else ''}{'; '.join(notes)}"
+        lines.append(f"{d.kind.capitalize()} {d.id} on #{number}: {d.question}" + optional + (f"\n  {truncate(d.details, 600)}" if d.details else "") + options + evidence)
     return "\n".join(lines) or "No open decisions."
 
 

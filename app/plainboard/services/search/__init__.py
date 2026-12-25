@@ -156,7 +156,7 @@ def _scores(hit: Hit) -> dict:
 async def related(s: AsyncSession, project: Project, text: str, ticket_number: int | None, who: dict | None = None) -> list[Hit]:
     """What is very close in meaning to a new piece of work, apart from its own ticket: above the model's
     own threshold (``ModelCard.hint_similarity``, calibrated on real tickets). Nothing while the model is not ready.
-    The nearest ones and their similarity go into a flow event ``search.hint``, written with the turn."""
+    The nearest ones and their similarity go into a flow event ``search.hint``, written with the caller's commit."""
     if not text.strip() or not await enabled(s, project):
         return []
     model = await embedder(s)
