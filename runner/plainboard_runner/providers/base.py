@@ -34,6 +34,7 @@ class Provider(ABC):
     name: str
     # The provider always reports all limit windows of an account at once (see LimitsEvent.complete).
     limits_complete: bool = False
+    sees_images: bool = False  # ``complete`` shows the model ``CompletionSpec.images``
 
     @abstractmethod
     def info(self) -> ProviderInfo: ...

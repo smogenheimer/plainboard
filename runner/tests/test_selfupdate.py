@@ -8,6 +8,8 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
+import sys
 import tarfile
 from pathlib import Path
 
@@ -96,3 +98,20 @@ def test_a_checked_update_is_staged_and_started_by_the_launcher_on_trial_and_put
     launcher.prepare()
     selfupdate.confirm(root)
     assert os.readlink(root / "current") == COMMIT and selfupdate.status(root) == {} and not (root / "trial").exists()
+
+
+def test_the_launcher_collects_orphans_and_keeps_the_exit_codes(tmp_path):
+    """As in the container, where it is the first process: here it adopts orphans as a subreaper."""
+    runner = """
+import os, subprocess, sys, time
+orphan = int(subprocess.run(["sh", "-c", "sleep 0.2 >/dev/null & echo $!"], capture_output=True, text=True).stdout)
+own = subprocess.Popen(["sh", "-c", "exit 7"])
+adopted = open(f"/proc/{orphan}/stat").read().rpartition(")")[2].split()[1] == str(os.getppid())
+deadline = time.monotonic() + 10
+while os.path.exists(f"/proc/{orphan}") and time.monotonic() < deadline:
+    time.sleep(0.05)
+sys.exit(3 if adopted and not os.path.exists(f"/proc/{orphan}") and own.wait() == 7 else 1)
+"""
+    start = "import ctypes, runpy, sys; ctypes.CDLL(None).prctl(36, 1, 0, 0, 0); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
+    env = dict(os.environ, PLAINBOARD_CODE_ROOT=str(tmp_path / "none"))
+    assert subprocess.run([sys.executable, "-c", start, str(LAUNCHER), sys.executable, "-c", runner], env=env, timeout=30).returncode == 3

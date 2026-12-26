@@ -16,6 +16,7 @@ Toolset = Literal["full", "board", "read", "none"]
 DEFAULT_ACCOUNT = "default"
 ACCOUNT_KEY_PATTERN = r"^[A-Za-z0-9_-]{1,40}$"
 SCRATCH = ".scratch"  # an agent's folder for work data, in its workspace (made by the runner, counted to its project)
+QUICK_CHECK_FOLDER = ".quick-check"  # in an agent's workspace: worktrees of pushed commits the quick check runs in, kept warm
 
 
 class ModelInfo(BaseModel):
@@ -168,6 +169,7 @@ class CompletionSpec(BaseModel):
     prompt: str
     credentials: Credentials
     effort: str | None = None
+    images: list[ToolImage] = Field(default_factory=list)  # shown before the prompt; runners with the "completion_images" feature, Claude only
 
 
 class CompletionResult(BaseModel):
@@ -280,6 +282,7 @@ class JobState(BaseModel):
     exit_code: int | None = None
     log_path: str = ""
     tail: str = ""  # end of the output, once the job has finished
+    preview: str = ""  # optional excerpt for agents, not for consumers of the literal tail
 
 
 class VolumeUsage(BaseModel):
@@ -347,6 +350,7 @@ class CleanupFolder(BaseModel):
     idle_since: float = 0  # unix time of its agent's last turn; oldest first
     orphan: bool = False  # no agent has it any more (deleted or renamed): may go entirely if nothing in it is unpushed
     busy: bool = False  # its agent works (turn, open assignment, running job): only listed, deleted only when asked to
+    locked: bool = False  # a turn or job of its agent runs now: nothing in it is deleted, not even with force
     clones: list[str] | None = None  # names of the project's repositories (its clones there); other folders in it are extra work folders. None: none are offered
 
 
@@ -357,6 +361,7 @@ class CleanupSpec(BaseModel):
     need: int  # bytes to free; cleaning stops once that much is gone
     folders: list[CleanupFolder] = Field(default_factory=list)
     tmp_days: float = 0  # > 0: also leftovers in the temp folder nothing changed in for that long (the regular cleanup)
+    urgent: bool = False  # nearly full: at once, also while another cleanup runs. Without folders logs and caches only, else only these folders; hard: what no process uses, however short its agent is idle
 
 
 class CleanedItem(BaseModel):
@@ -392,6 +397,8 @@ class CleanupCandidate(BaseModel):
     agents: list[int] = Field(default_factory=list)  # home: the agents (PLAINBOARD_AGENT) whose processes work in it now
     unused: bool = False  # build: no process works in it or in the folder it is in, runs a program from it or has a file in it open (False: not known)
     measured: float = 0  # unix time its size was measured (sizes are kept for a while)
+    looked: float = 0  # unix time its safety was looked at (0: an older runner); earlier than the listing when the machine is too busy to look again in time
+    locked: bool = False  # in use: a turn or job runs in its folder, or a process works in it or uses it; never deleted, not even with force
 
 
 class CandidatesSpec(BaseModel):
@@ -421,12 +428,13 @@ class TrimSpec(BaseModel):
     large: int  # caches below this stay as they are
     keep: int  # no cache is trimmed below this, nor below half its size
     folders: list[CleanupFolder] = Field(default_factory=list)  # whose clones are looked at: who uses a cache
+    urgent: bool = False  # nearly full: at once, also while another cleanup runs, and nothing is measured first
 
 
 class DeleteSpec(BaseModel):
     paths: list[str]
     folders: list[CleanupFolder] = Field(default_factory=list)
-    force: bool = False  # also busy and unsure candidates; never what holds unpushed work
+    force: bool = False  # also busy and unsure candidates; never what holds unpushed work or is locked (in use)
     unused: bool = False  # only build outputs no process uses right now, also of busy agents (the app's build sweep)
     min_age_seconds: dict[str, float] = Field(default_factory=dict)  # unused build output path -> required time since its newest change
 
@@ -541,6 +549,7 @@ class TidyResult(BaseModel):
     deleted: list[str] = Field(default_factory=list)
     removed: list[TidyBranch] = Field(default_factory=list)  # the deleted ones, with the commit they pointed to
     unmerged: list[TidyBranch] = Field(default_factory=list)  # work of their own, older than stale_days: they stay
+    complete: bool = True  # False: it ran out of time before every branch was looked at; the next one goes on from there
 
 
 class GitLogSpec(BaseModel):
@@ -569,6 +578,10 @@ class GitCommit(BaseModel):
     insertions: int = 0
     deletions: int = 0
     diff: str = ""  # with GitLogSpec.diffs: its changed lines (git show -U0, lock files left out), cut at diff_chars
+    parents: list[str] = Field(default_factory=list)  # git log: its parents' shas
+    # git log: on the branch's own line (first parents from the head): made on it, not brought by a merge
+    # with a branch. None: a runner from before it.
+    mainline: bool | None = None
 
 
 class GitLogResult(BaseModel):
@@ -622,6 +635,18 @@ class GitPresentResult(BaseModel):
     unmatched: list[str] | None = None  # of the patterns asked: those that match no file at the tip (None: a runner from before it)
 
 
+class FolderMove(BaseModel):
+    source: str
+    target: str
+
+
+class FolderMoves(BaseModel):
+    """Folders renamed on the runner when a project or repository gets a new name: all of them, or none.
+    A source that is not there is left out; a target that is there already refuses all."""
+
+    moves: list[FolderMove] = Field(default_factory=list)
+
+
 class ProjectFiles(BaseModel):
     """What a deleted project leaves on the runner."""
 
@@ -640,6 +665,7 @@ class TrainSpec(BaseModel):
     base: str | None = None  # None: the repository's default branch
     branch: str  # the train's own branch
     members: list[str]  # branches, in the order they are merged
+    checked_heads: list[str] | None = None  # passed the quick check at hand-over; None disables the combined check
     # Leave a branch out while its head is still this commit: it failed like this before.
     skip_unchanged: dict[str, str] = Field(default_factory=dict)
     # Lands only with this commit, the one its area review approved: with another head it is left out (TrainResult.moved).
@@ -679,6 +705,7 @@ SUMMARY_SUBJECTS = 20
 
 
 class TrainResult(BaseModel):
+    needs_quick_check: bool = False  # a new tree: leave it local until the quick check passes
     base: str = ""
     head_sha: str = ""
     number: int | None = None  # the train's pull request, if it has one
@@ -704,6 +731,7 @@ class TrainCheckSpec(BaseModel):
     key: str = Field(pattern=TRAIN_KEY)
     id: str = Field(pattern=r"^[0-9a-f]+$")  # the job this becomes
     command: str
+    clean_head: str = ""  # restore this commit after a quick check, before running CI
 
 
 class TrainLandSpec(BaseModel):
@@ -821,6 +849,7 @@ class ToolUseEvent(BaseModel):
 class ToolResultEvent(BaseModel):
     type: Literal["tool_result"] = "tool_result"
     tool_use_id: str
+    output_chars: int | None = None  # text available to the runner before cutting the preview
     content: str = ""
     is_error: bool = False
 

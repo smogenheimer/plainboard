@@ -1,14 +1,16 @@
 """Trains with real git: several branches merged into one, checked once, pushed to the base branch."""
 
 import asyncio
+import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
-from plainboard_protocol import Credentials, RepoSpec, TrainCheckSpec, TrainLandSpec, TrainSpec
+from plainboard_protocol import Credentials, RepoSpec, TidySpec, TrainCheckSpec, TrainLandSpec, TrainSpec
 
 from plainboard_runner import github, jobs, main, trains
-from plainboard_runner.workspace import WorkspaceError
+from plainboard_runner.workspace import WorkspaceError, run_cmd
 
 GIT = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "init.defaultBranch=main", "-c", "protocol.file.allow=always"]
 
@@ -121,6 +123,22 @@ async def test_a_branch_lands_only_with_the_commit_its_review_approved(remote, t
     assert (trains.folder("p1-r1") / "a.txt").read_text() == "one\n"  # nothing of feat-a is on the train
 
 
+async def test_only_a_new_combination_needs_a_quick_check_before_github(remote, monkeypatch):
+    checked = list(heads(remote).values())
+    stacked = await trains.assemble(spec(remote, ["feat-b", "feat-d"], checked_heads=checked))
+    assert not stacked.needs_quick_check  # same tree as feat-d despite the new merge commits
+    train = spec(remote, ["feat-a", "feat-b"], checked_heads=checked, github="acme/api")
+
+    async def open_pr(*args, **kwargs):
+        return 42, "url"
+
+    monkeypatch.setattr(github, "open_pull_request", open_pr)
+    result = await main.assemble_train(train)
+    assert result.needs_quick_check and result.number is None and train.branch not in heads(remote)
+    published = await main.publish_train(train, result)
+    assert published.number == 42 and heads(remote)[train.branch] == result.head_sha
+
+
 async def test_a_checked_train_is_pushed_to_the_base_branch_and_its_branches_are_removed(remote):
     result = await trains.assemble(spec(remote, ["feat-a", "feat-b"]))
     state = await trains.start_check(TrainCheckSpec(credentials=Credentials(), key="p1-r1", id="ab12", command="test -f b.txt && grep -q 'from a' a.txt && echo checked"))
@@ -170,6 +188,7 @@ class FakeGh:
         method = next(a for a in args if a in ("--merge", "--rebase", "--squash"))
         assert args[args.index("--match-head-commit") + 1]  # only the train's checked commit is merged
         self.calls.append(method)
+        self.subject = args[args.index("--subject") + 1] if "--subject" in args else None
         if method == "--rebase":
             raise WorkspaceError("gh pr failed: GraphQL: This branch can't be rebased (mergePullRequest)")
         git(self.work, "fetch", "-q", "origin")
@@ -216,6 +235,7 @@ async def test_a_train_on_a_base_that_moved_is_squashed_last_and_what_builds_on_
     landed = await main.github_merge(merge_request(remote, result, restack=["feat-d", "feat-c", "gone"]))
     # Not a fast-forward any more; no merge commits allowed; the rebase cannot replay it: squashed.
     assert landed.ok and fake.calls == ["--rebase", "--squash"] and landed.detail == "squash; moved onto it: feat-d"
+    assert fake.subject == "Merge 2 changes"  # its own subject, not GitHub's "… (#7)", and no branch names
     after = heads(remote)
     assert after["feat-c"] == before["feat-c"]  # does not build on the train
     # d was built on b: only its own commit is on top of the squash now, and it merges without a conflict.
@@ -303,3 +323,199 @@ async def test_tags_come_newest_first_and_a_new_one_with_its_changes_since_the_o
     assert "-0.1.0-beta.2" in new.diff and "+0.1.0-beta.3" in new.diff and "yarn.lock" not in new.diff and not later.tags[1].diff
     log = await trains.commit_log(GitLogSpec(credentials=Credentials(), key="p1-r1", remote=RepoSpec(name="api", url=str(remote)), diffs=2))
     assert "+0.1.0-beta.3" in log.commits[1].diff and log.commits[0].diff == "" and log.commits[2].diff == ""
+
+
+async def test_the_build_folder_of_a_trains_clone_stays_warm_between_trains_and_goes_after_a_week(remote):
+    """Seen in production: every check run built the whole workspace anew, because the clean before each train took cargo's target."""
+    import os
+    import time
+
+    await trains.assemble(spec(remote, ["feat-a"]))
+    clone = trains.folder("p1-r1")
+    (clone / "target").mkdir()
+    (clone / "target" / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+    (clone / "target" / "lib.rlib").write_text("built")
+    (clone / "scratch").mkdir()
+    (clone / "scratch" / "left.txt").write_text("x")
+    await trains.assemble(spec(remote, ["feat-b"]))
+    assert (clone / "target" / "lib.rlib").exists() and not (clone / "scratch").exists()  # only what its tool marked as its cache stays
+    week = time.time() - trains.WARM_DAYS * 86400 - 60
+    os.utime(clone / "target" / "CACHEDIR.TAG", (week, week))
+    await trains.assemble(spec(remote, ["feat-a"]))
+    assert not (clone / "target").exists()
+
+
+async def test_a_landed_branch_is_merged_with_its_head_commits_subject_and_the_log_tells_its_commits_from_the_base_branchs_own(remote, tmp_path):
+    from plainboard_protocol import GitLogSpec
+
+    result = await trains.assemble(spec(remote, ["feat-d"]))  # d builds on b: both commits come with it
+    landed = await trains.land(TrainLandSpec(credentials=Credentials(), key="p1-r1", remote=RepoSpec(name="api", url=str(remote)), base="main", head_sha=result.head_sha))
+    assert landed.ok
+    assert git(remote, "log", "-1", "--format=%s", "main") == "Merge: work on feat-d"  # what it changes, never the branch's name
+    log = await trains.commit_log(GitLogSpec(credentials=Credentials(), key="p1-r1", remote=RepoSpec(name="api", url=str(remote))))
+    by_message = {c.message: c for c in log.commits}  # merges are left out
+    assert set(by_message) == {"work on feat-d", "work on feat-b", "start"}
+    assert by_message["work on feat-d"].parents == [by_message["work on feat-b"].sha]
+    assert [by_message[m].mainline for m in ("work on feat-d", "work on feat-b", "start")] == [False, False, True]
+
+
+def tidy_spec(remote: Path) -> TidySpec:
+    return TidySpec(credentials=Credentials(), key="p1-r1", remote=RepoSpec(name="api", url=str(remote)), base="main", min_age_hours=0)
+
+
+def merges(monkeypatch, meanwhile=None) -> list[str]:
+    """The base branch's commits the tidy tries a merge with, as they come; each first waits for ``meanwhile``."""
+    real, tried = trains.run_cmd, []
+
+    async def run(args, cwd, env, timeout=600):
+        if "merge-tree" in args:
+            tried.append(args[-2])
+            if meanwhile:
+                await meanwhile()
+        return await real(args, cwd, env, timeout)
+
+    monkeypatch.setattr(trains, "run_cmd", run)
+    return tried
+
+
+async def test_a_train_does_not_wait_for_a_tidy_and_the_tidy_ends_by_itself(remote, tmp_path, monkeypatch):
+    commit(tmp_path / "work", "e.txt", "e\n", "main goes on")
+    git(tmp_path / "work", "push", "-q", "origin", "main", "main~1:refs/heads/a-landed")
+    searching, never = asyncio.Event(), asyncio.Event()
+
+    async def hang() -> None:
+        searching.set()
+        await never.wait()
+
+    merges(monkeypatch, hang)
+    monkeypatch.setattr(trains, "TIDY_SECONDS", 3)
+    tidy = asyncio.create_task(trains.tidy(tidy_spec(remote)))
+    await searching.wait()
+    result = await trains.assemble(spec(remote, ["feat-a", "feat-b"]))
+    assert set(result.merged) == {"feat-a", "feat-b"} and not tidy.done()
+    ended = await tidy  # out of time: what it had found until then goes, and it says that it did not see everything
+    assert ended.deleted == ["a-landed"] and not ended.complete and "a-landed" not in heads(remote)
+    assert not trains._lock("p1-r1").locked() and not trains._lock("p1-r1:tidy").locked()
+
+
+async def test_the_tidy_compares_a_branch_only_with_what_is_new_and_leaves_no_objects(remote, tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    for n in range(3):
+        commit(work, "a.txt", f"main {n}\n", f"main {n}")  # feat-a and feat-c conflict with it, feat-b and feat-d merge
+    git(work, "push", "-q", "origin", "main")
+    tried = merges(monkeypatch)
+    first = await trains.tidy(tidy_spec(remote))
+    assert first.deleted == [] and first.complete and len(tried) == 4 * 3
+    clone = trains.folder("p1-r1")
+    assert git(clone, "fsck", "--unreachable", "--no-reflogs") == "" and not (clone / ".git" / "plainboard-tidy" / "objects").exists()
+    tried.clear()
+    assert (await trains.tidy(tidy_spec(remote))).deleted == [] and tried == []
+    # feat-b is squashed onto main: each branch is compared with that one commit, and feat-b goes.
+    commit(work, "b.txt", "b\n", "squashed")
+    git(work, "push", "-q", "origin", "main")
+    tip = heads(remote)["main"]
+    done = await trains.tidy(tidy_spec(remote))
+    assert [(b.name, b.how) for b in done.removed] == [("feat-b", "merged")] and tried == [tip] * 4
+    # What is kept about a branch goes with it.
+    await trains.tidy(tidy_spec(remote))
+    assert {f.name for f in (clone / ".git" / "plainboard-tidy" / "seen").iterdir()} == {sha for name, sha in heads(remote).items() if name != "main"}
+    assert "refs/tidy/feat-b" not in git(clone, "for-each-ref", "--format=%(refname)")
+
+
+async def test_loose_objects_nothing_refers_to_are_cleared_and_what_a_train_needs_stays(remote, monkeypatch):
+    result = await trains.assemble(spec(remote, ["feat-a", "feat-b"]))
+    clone = trains.folder("p1-r1")
+
+    def loose(content: str) -> str:
+        return subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=clone, input=content, check=True, capture_output=True, text=True).stdout.strip()
+
+    piled = loose("piled up")
+    for file in (clone / ".git" / "objects").glob("??/*"):  # everything here is two days old, the train as well
+        file.chmod(0o644)
+        os.utime(file, (time.time() - 2 * 86400,) * 2)
+    young = loose("just written")
+    (clone / ".git" / "gc.log").write_text("There are too many unreachable loose objects")
+    monkeypatch.setattr(trains, "_cleared", {})
+    assert not trains.piled_up("p1-r1")
+    monkeypatch.setattr(trains, "LOOSE_OBJECTS", 1000)
+    for n in range(4):
+        folder = clone / ".git" / "objects" / "17"
+        folder.mkdir(exist_ok=True)
+        (folder / f"{n:038x}").touch()
+    assert trains.piled_up("p1-r1")
+    for n in range(4):
+        (folder / f"{n:038x}").unlink()
+
+    # Somebody wants the clone: it gives way at once, and goes on another time.
+    real = trains.run_cmd
+    pruning = asyncio.Event()
+
+    async def slow(args, cwd, env, timeout=600):
+        if args[1] == "prune":
+            pruning.set()
+            await asyncio.Event().wait()
+        return await real(args, cwd, env, timeout)
+
+    monkeypatch.setattr(trains, "run_cmd", slow)
+    clearing = asyncio.create_task(trains.clear_loose("p1-r1"))
+    await pruning.wait()
+    async with asyncio.timeout(10), trains._lock("p1-r1"):
+        pass
+    await clearing
+    there = lambda sha: subprocess.run(["git", "cat-file", "-e", sha], cwd=clone, capture_output=True).returncode == 0  # noqa: E731
+    assert there(piled) and not trains._cleared
+
+    monkeypatch.setattr(trains, "run_cmd", real)
+    await trains.clear_loose("p1-r1")
+    assert not there(piled) and there(young) and not (clone / ".git" / "gc.log").exists()
+    assert git(clone, "rev-parse", "HEAD") == result.head_sha and "missing" not in git(clone, "fsck", "--connectivity-only")
+    assert not trains.piled_up("p1-r1")
+
+
+async def test_a_command_can_be_stopped_at_any_moment():
+    """Cancelled while its process starts, asyncio waited forever; when it had just ended, the cancellation became an error."""
+    for steps in [*range(8)] * 5:
+        task = asyncio.create_task(run_cmd(["git", "--version"], cwd=None, env={}))
+        for _ in range(steps):
+            await asyncio.sleep(0)
+        await asyncio.sleep(steps / 2000)
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=5)
+        assert done and (task.cancelled() or task.result())
+
+
+# --- builds on a build server: the job that mirrors one -------------------------------------------------
+
+
+async def test_a_mirror_looks_like_a_job_and_can_become_one(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from plainboard_protocol import JobSpec
+
+    monkeypatch.setattr(jobs, "JOBS_ROOT", tmp_path / "jobs")
+    monkeypatch.setattr(jobs, "_jobs", {})
+    client = TestClient(main.app)  # without the lifespan: only the routes
+    made = client.post("/jobs/mirror", json={"id": "abcdef01"}).json()
+    assert made["running"] and client.post("/jobs/mirror", json={"id": "abcdef01"}).json() == made
+    put = lambda offset, data: client.put(f"/jobs/abcdef01/mirror?offset={offset}", content=data).json()  # noqa: E731
+    assert put(0, b"old server\n") == {"length": 11}
+    assert put(50, b"too far") == {"length": 11}
+    assert put(0, b"one\n") == {"length": 4}  # it began anew elsewhere
+    assert put(4, b"token hunter22 failed\n") == {"length": 26}
+    assert client.post("/jobs/abcdef01/output").json() == {"text": "one\ntoken hunter22 failed\n"}
+    assert client.post("/jobs/abcdef01/stop").json() == {"stopped": False} and jobs.sessions(["abcdef01"]) == {}
+    ended = client.post("/jobs/abcdef01/mirror/end", json={"exit_code": 2, "hide": ["hunter22"]}).json()
+    assert (ended["running"], ended["exit_code"], ended["preview"]) == (False, 2, "one\ntoken [hidden] failed")
+    assert Path(ended["log_path"]).read_text().endswith("hunter22 failed\n")
+    assert client.put("/jobs/abcdef01/mirror?offset=0", content=b"").status_code == 409
+    assert client.put("/jobs/00000000/mirror?offset=0", content=b"").status_code == 404
+
+    jobs.mirror("abcdef02")
+    jobs.mirror_output("abcdef02", 0, b"waits for a server\n")
+    monkeypatch.setattr(jobs, "resolve_workspace", lambda _spec: tmp_path)
+    started = await jobs.start(JobSpec(id="abcdef02", command="echo here", workspace=str(tmp_path), credentials=Credentials()))
+    while jobs.is_running("abcdef02"):
+        await asyncio.sleep(0.02)
+    state = jobs.status(["abcdef02"])["abcdef02"]
+    assert state.exit_code == 0 and state.log_path == started.log_path and Path(state.log_path).read_text() == "here\n"
+    with pytest.raises(ValueError):
+        jobs.mirror("abcdef02")

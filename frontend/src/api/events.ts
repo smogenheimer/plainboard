@@ -5,7 +5,10 @@ import type { Agent, Conversation, Idea, IdeaChange, IdeasData, IdeaTopic, Messa
 
 // --- streaming text store (live deltas per agent, not persisted) -----------------------------
 
-type StreamState = Record<number, string>;
+// `stored`: up to where the text is a stored message by now. It stays until the chat shows that message, so
+// the answer one reads never leaves the view for a moment.
+type Stream = { text: string; stored?: { id: number; length: number } };
+type StreamState = Record<number, Stream>;
 let streams: StreamState = {};
 // Whose conversation a stream belongs to: a stored message names only its conversation, and the
 // conversation of an agent whose chat is not open is not in the cache.
@@ -15,7 +18,29 @@ const emit = () => listeners.forEach((l) => l());
 
 const streamStore = {
   append(agentId: number, text: string) {
-    streams = { ...streams, [agentId]: (streams[agentId] ?? "") + text };
+    const stream = streams[agentId];
+    streams = { ...streams, [agentId]: { ...stream, text: (stream?.text ?? "") + text } };
+    emit();
+  },
+  store(agentId: number, id: number) {
+    const stream = streams[agentId];
+    if (!stream) return;
+    const text = stream.text.slice(stream.stored?.length ?? 0);
+    const stored = { id, length: text.length };
+    streams = { ...streams, [agentId]: { text, stored } };
+    emit();
+    window.setTimeout(() => {
+      const now = streams[agentId];
+      if (now?.stored !== stored) return;
+      streams = { ...streams, [agentId]: { text: now.text.slice(stored.length) } };
+      emit();
+    }, 1000);
+  },
+  /** The turn is over: what is not stored by now will not be. */
+  end(agentId: number) {
+    const stream = streams[agentId];
+    if (!stream?.stored) return streamStore.clear(agentId);
+    streams = { ...streams, [agentId]: { ...stream, text: stream.text.slice(0, stream.stored.length) } };
     emit();
   },
   clear(agentId: number) {
@@ -34,8 +59,12 @@ const streamStore = {
   },
 };
 
-export function useStreamingText(agentId: number | null): string {
-  return useSyncExternalStore(streamStore.subscribe, () => (agentId === null ? "" : (streams[agentId] ?? "")));
+/** What the agent writes right now, less what `messages` already show. */
+export function useStreamingText(agentId: number, messages: Message[]): string {
+  const stream = useSyncExternalStore(streamStore.subscribe, () => streams[agentId]);
+  if (!stream) return "";
+  const { text, stored } = stream;
+  return stored && messages.some((m) => m.id === stored.id) ? text.slice(stored.length) : text;
 }
 
 // --- attachments being copied to the project's external runner (live, not persisted) --------
@@ -185,7 +214,7 @@ function upsertMessage(qc: QueryClient, agentId: number | undefined, conversatio
     qc.setQueryData<Conversation>(key, { ...conv, messages });
     agentId = agentId ?? conv.agent_id;
   }
-  if (agentId !== undefined && msg.role === "assistant" && msg.kind === "text") streamStore.clear(agentId);
+  if (agentId !== undefined && msg.role === "assistant" && msg.kind === "text") streamStore.store(agentId, msg.id);
 }
 
 // A run produces bursts of events (ticket, comment, assignment, run, ...). Each refetches whole lists,
@@ -212,6 +241,13 @@ function handle(qc: QueryClient, pid: number, event: ServerEvent) {
       invalidateSoon(qc, qk.flow(pid));
       invalidateSoon(qc, ["taskflow"]);
       break;
+    case "build":
+      invalidateSoon(qc, qk.builds(pid));
+      break;
+    case "build_servers":
+      invalidateSoon(qc, qk.buildServers);
+      invalidateSoon(qc, qk.buildSettings(pid));
+      break;
     case "task":
     case "comment":
     case "attachment":
@@ -226,6 +262,12 @@ function handle(qc: QueryClient, pid: number, event: ServerEvent) {
       break;
     case "epics":
       invalidateSoon(qc, qk.epics(pid));
+      break;
+    case "signals":
+      invalidateSoon(qc, qk.signals(pid));
+      break;
+    case "issues":
+      invalidateSoon(qc, qk.issues(pid));
       break;
     case "todo":
       invalidateSoon(qc, ["todos"]);
@@ -253,12 +295,17 @@ function handle(qc: QueryClient, pid: number, event: ServerEvent) {
     case "run":
       invalidateSoon(qc, qk.runs(pid));
       invalidateSoon(qc, qk.flow(pid));
-      if (type === "run.upserted" && data.status !== "running" && data.status !== "queued") streamStore.clear(data.agent_id);
+      if (type === "run.upserted" && data.status !== "running" && data.status !== "queued") streamStore.end(data.agent_id);
       break;
     case "message":
       if (type === "message.delta") {
         streamAgent[data.conversation_id] = data.agent_id;
         streamStore.append(data.agent_id, data.text);
+      }
+      else if (type === "message.deleted") {
+        for (const [key, conv] of qc.getQueriesData<Conversation>({ queryKey: ["conversation"] })) {
+          if (conv && conv.id === data.conversation_id) qc.setQueryData<Conversation>(key, { ...conv, messages: conv.messages.filter((m) => m.id !== data.id) });
+        }
       }
       else upsertMessage(qc, undefined, data.conversation_id, data as Message);
       break;
@@ -273,6 +320,17 @@ function handle(qc: QueryClient, pid: number, event: ServerEvent) {
       break;
     case "schedule":
       invalidateSoon(qc, qk.schedules(pid));
+      break;
+    case "actions":
+      invalidateSoon(qc, qk.actions(pid));
+      break;
+    case "dashboard":
+      invalidateSoon(qc, qk.dashboards(pid));
+      if (data?.id) invalidateSoon(qc, qk.dashboard(pid, data.id));
+      if (data?.id) invalidateSoon(qc, qk.dashVersions(pid, data.id));
+      break;
+    case "dashboard_values":
+      if (data?.dashboard_id) invalidateSoon(qc, qk.dashValues(pid, data.dashboard_id));
       break;
     case "mcp":
       invalidateSoon(qc, qk.mcp(pid));

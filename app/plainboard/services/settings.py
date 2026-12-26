@@ -64,6 +64,10 @@ SETTINGS: dict[str, SettingDef] = {
     # working unless the admin also switches them off (``own_accounts_off``, permissions.switched_off), reversibly.
     "own_accounts": SettingDef(True),
     "own_accounts_off": SettingDef(False),
+    # Dashboards (#217) may fetch HTTP sources from private addresses (the local network, this machine).
+    "dashboards_private_http": SettingDef(False),
+    # Gitea installations (base URLs) whose repositories projects may connect as issue sources (#283); none: no Gitea at all.
+    "gitea_instances": SettingDef([]),
     "update_check": SettingDef(True),  # ask now and then whether a newer PlainBoard exists
     # The admin has gone through the basic settings once (the set-up in the browser). Until then the UI asks for them.
     "setup_done": SettingDef(False),
@@ -77,6 +81,7 @@ SETTINGS: dict[str, SettingDef] = {
     "attachment_retention_min_mb": SettingDef(0),  # only files from this size; 0: all
     # An external runner updating itself waits this long at most for running turns, jobs and check runs, then restarts (services/runner_update.py).
     "runner_update_drain_seconds": SettingDef(300),
+    "builds_on_runner": SettingDef(2),  # builds each runner takes at once when no build server is usable (services/builds.py)
     "tool_details_floor": SettingDef(0, managed=True),  # message id up to which tool messages were looked at
     "checks_growth_percent": SettingDef(30),  # check runs this much slower than their baseline: the manager has them made faster
     "checks_cooldown_days": SettingDef(7),  # not again within this after it was told or its ticket was done, unless clearly slower
@@ -98,6 +103,7 @@ SETTINGS: dict[str, SettingDef] = {
     "telegram_state": SettingDef(None, managed=True, private=True),
     "telegram_web_url": SettingDef(""),  # where people open PlainBoard: the links in messages lead there
     "telegram_public_url": SettingDef(""),  # public HTTPS address of the Mini App (#26); "": no app button
+    "public_origin": SettingDef("", managed=True),  # where people open PlainBoard (seen in the inbox): the address scripts send signals to
 }
 
 

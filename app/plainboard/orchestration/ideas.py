@@ -142,6 +142,8 @@ class Ideas:
 
     def sort_soon(self, project_id: int, *, reorder: bool = False) -> None:
         """Sort what waits, after a short pause; ``reorder``: then rearrange all topics (the button)."""
+        if self.runs.runnerless:
+            return
         if reorder:
             self._reorder[project_id] = "button"
         if self.sorting(project_id):
@@ -320,6 +322,8 @@ class Ideas:
     async def _ask(self, s: AsyncSession, project: Project, system: str, prompt: str, *, waits: bool = False) -> tuple[dict | None, str]:
         """The model's JSON answer, or None and why not. ``s`` is committed before the call; the cost is stored.
         ``waits``: a person waits for it (their answer), so the Plain Budget does not hold it, only the real limits."""
+        if self.runs.runnerless:
+            return None, "Runnerless mode"
         provider, model, effort = await self.choice(s, project)
         manager = await agent_service.get_manager(s, project.id)
         where = self.runs.runners.where(project.id)
@@ -359,10 +363,10 @@ class Ideas:
             except ValueError:
                 error = "The answer held no JSON"
                 log.warning("Ideas of project %s: no JSON in %r", project.id, truncate(result.text, 300))
-        await self._record(s, project.id, manager, account_key, result, error)
+        await self._record(s, project.id, manager, account_key, result, error, provider, model)
         return data, error
 
-    async def _record(self, s: AsyncSession, project_id: int, manager: Agent, account_key: str | None, result: CompletionResult | None, error: str) -> None:
+    async def _record(self, s: AsyncSession, project_id: int, manager: Agent, account_key: str | None, result: CompletionResult | None, error: str, provider: str, model: str) -> None:
         """What it cost, for the statistics: a run of the manager's that holds no text."""
         now = utcnow()
         s.add(
@@ -376,6 +380,7 @@ class Ideas:
                 input_tokens=result.input_tokens if result else 0,
                 output_tokens=result.output_tokens if result else 0,
                 cost_usd=result.cost_usd if result else 0.0,
+                usage_details={"provider": provider, "model": model},
                 num_turns=1 if result else 0,
                 account_key=account_key,
                 created_at=now,

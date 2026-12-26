@@ -7,7 +7,7 @@ from typing import Literal
 from sqlalchemy import func, select
 from pydantic import BaseModel, Field
 
-from ..models import Assignment, Task
+from ..models import Assignment, Task, TaskStatus
 from ..schemas import CUSTOMER_DESCRIPTION_MAX, CUSTOMER_TITLE_MAX, TEST_STEPS_MAX, USER_ACTION_MAX, CustomerTextIn, DecisionOption, LanguageCode, LabelColor, Priority, Status, TaskCreate, TaskUpdate
 from ..services import agents as agent_service
 from ..services import board as board_service
@@ -15,6 +15,7 @@ from ..services import columns as column_service
 from ..services import decisions as decision_service
 from ..services import epics as epic_service
 from ..services import projects as project_service
+from ..services.timing import duration
 from .registry import ALL, MANAGER, ToolContext, ToolError, local_tool, tool
 
 
@@ -32,8 +33,10 @@ class ListTasksArgs(BaseModel):
     offset: int = Field(default=0, ge=0)
 
 
-class TicketRef(BaseModel):
-    number: int = Field(description="Ticket number (#)")
+class GetTaskArgs(BaseModel):
+    number: int | None = None
+    numbers: list[int] = Field(default_factory=list, max_length=10)
+    include: list[Literal["get_board_summary", "list_assignments", "list_agents", "list_jobs", "list_notes"]] = Field(default_factory=list)
 
 
 PROOF = "The member attaches a before and an after picture"
@@ -65,18 +68,9 @@ class TicketNumbers(BaseModel):
     numbers: list[int] = Field(min_length=1, max_length=200, description="Ticket numbers")
 
 
-class UpdateTasksArgs(TicketNumbers):
-    status: Status | None = None
-    priority: Priority | None = None
-    add_labels: list[str] = Field(default_factory=list)
-    remove_labels: list[str] = Field(default_factory=list)
-    archived: bool | None = Field(default=None, description="true = take off the board, false = restore")
-    epic: str | None = Field(default=None, description=EPIC + "; empty = none")
-
-
-class UpdateTaskArgs(BaseModel):
+class UpdateTaskArgs(BaseModel, extra="forbid"):
     number: int
-    title: str | None = None
+    title: str | None = Field(default=None, min_length=1, max_length=300)
     description: str | None = None
     customer_title: str | None = Field(default=None, max_length=CUSTOMER_TITLE_MAX, description="Public, for end users: says clearly what this is, simple words; empty = hidden")
     customer_description: str | None = Field(default=None, max_length=CUSTOMER_DESCRIPTION_MAX, description="Public, for end users: 1-2 short sentences on what they get")
@@ -89,6 +83,18 @@ class UpdateTaskArgs(BaseModel):
     needs_visual_proof: bool | None = Field(default=None, description=PROOF)
     test_steps: str | None = Field(default=None, max_length=TEST_STEPS_MAX, description=TEST_STEPS)
     preferred_agent: str | None = Field(default=None, description="Member it should go to when it starts (a wish); empty = none")
+    epic: str | None = Field(default=None, description=EPIC + "; empty = none")
+    archived: bool | None = None
+
+
+class UpdateTasksArgs(BaseModel, extra="forbid"):
+    numbers: list[int] = Field(default_factory=list, max_length=200)
+    changes: list[UpdateTaskArgs] = Field(default_factory=list, max_length=50)
+    status: Status | None = None
+    priority: Priority | None = None
+    add_labels: list[str] = Field(default_factory=list)
+    remove_labels: list[str] = Field(default_factory=list)
+    archived: bool | None = Field(default=None, description="true = take off the board, false = restore")
     epic: str | None = Field(default=None, description=EPIC + "; empty = none")
 
 
@@ -136,12 +142,16 @@ class RequestDecisionArgs(BaseModel):
     no_evidence_reason: str = Field(default="", max_length=300, description="Only if no screenshot, file or link can show it: why (the user sees this)")
     announce: bool = Field(default=False, description="Only announce what you will need later; not the user's turn yet")
     announced_id: int | None = Field(default=None, description="Ask this announced request now")
+    optional: bool = Field(default=False, description="The team goes on without waiting; if the user doesn't choose, you decide")
+    recommended: int | None = Field(default=None, ge=1, description="Optional ones: number of the option you would choose")
+    decide_in_minutes: int | None = Field(default=None, ge=5, le=7 * 24 * 60, description="Optional ones: you are woken then to decide; empty = when the team rests")
 
 
 class ResolveDecisionArgs(BaseModel):
     decision_id: int
     option: int | None = Field(default=None, ge=1, description="Number of the chosen option")
-    note: str = Field(default="", description="The user's answer in their words")
+    note: str = Field(default="", description="The user's answer in their words, or your reason")
+    decided_myself: bool = Field(default=False, description="You decided, not the user: only optional ones, reason in note")
     withdraw: bool = Field(default=False, description="The question is no longer needed")
     attachment_ids: list[int] = Field(default_factory=list, description="Attachment version IDs the user was shown")
 
@@ -164,6 +174,22 @@ async def preferred_id(ctx: ToolContext, ref: str) -> int | None:
     if not ctx.agent.is_manager:
         raise ToolError("Only the manager names a ticket's preferred member.")
     return (await agent_service.resolve(ctx.session, ctx.project.id, ref)).id
+
+
+def skip_asked(tasks: list[Task], asked: dict[int, int]) -> str:
+    """What an agent learns when its user_action was left out: the open question is on the user's list already."""
+    skipped = [f"#{t.number} (decision {asked[t.id]})" for t in tasks if t.id in asked]
+    return f" user_action not set for {', '.join(skipped)}: the open decision is on the user's list already." if skipped else ""
+
+
+async def keep_worked_on(ctx: ToolContext, tasks: list[Task], changes: dict[int, dict]) -> str:
+    """Drops a move back to backlog or todo for a ticket an assignment is working on: PlainBoard moved it to
+    in progress at the start, and a manager who saw it queued would undo that (#268)."""
+    back = [t for t in tasks if changes[t.number].get("status") in (TaskStatus.BACKLOG, TaskStatus.TODO)]
+    kept = [t for t in back if t.id in await board_service.worked_on(ctx.session, [t.id for t in back])]
+    for task in kept:
+        changes[task.number].pop("status")
+    return "".join(f" #{t.number} stays {t.status.replace('_', ' ')}: an assignment is working on it." for t in kept)
 
 
 REVIEW_HINT = " Review is only for what the user has to look at: set user_action with what to check, or move it to done."
@@ -220,10 +246,31 @@ async def get_board_summary(ctx: ToolContext, _args) -> str:
     )
 
 
-@tool("get_task", "Full ticket: description, attachments (paths), last 10 comments, latest assignments with their reports.", TicketRef)
-async def get_task(ctx: ToolContext, args: TicketRef) -> str:
-    task = await board_service.get_task_by_number(ctx.session, ctx.project.id, args.number)
-    return await board_service.ticket_text(ctx.session, task, comment_limit=10)
+@tool("get_task", "Full ticket(s) by number or numbers, including files, last 10 comments and recent reports. Bundle other reads with include.", GetTaskArgs)
+async def get_task(ctx: ToolContext, args: GetTaskArgs) -> str:
+    if args.number is not None and args.numbers:
+        raise ToolError("Use number or numbers, not both.")
+    numbers = list(dict.fromkeys(args.numbers)) if args.number is None else [args.number]
+    if not numbers and not args.include:
+        raise ToolError("Give number, numbers or include.")
+    parts = []
+    succeeded = False
+    for name in dict.fromkeys(args.include):
+        result = await ctx.runs.execute_tool(ctx.run, name, {})
+        succeeded |= not result.is_error
+        parts.append(f"{name}: {'Error: ' if result.is_error else ''}{result.text}")
+    if numbers:
+        tasks = await board_service.tasks_by_number(ctx.session, ctx.project.id, numbers)
+        names = await board_service.agent_names(ctx.session, ctx.project.id) if tasks else {}
+        for number in numbers:
+            if number in tasks:
+                parts.append(await board_service.ticket_text(ctx.session, tasks[number], comment_limit=10, names=names))
+            else:
+                parts.append(f"Ticket #{number} not found")
+        succeeded |= bool(tasks)
+    if not succeeded:
+        raise ToolError("\n".join(parts))
+    return "\n\n".join(parts)
 
 
 @tool("get_comments", "Older ticket comments, page by page (newest first by offset).", GetCommentsArgs)
@@ -259,22 +306,37 @@ async def create_tasks(ctx: ToolContext, args: CreateTasksArgs) -> str:
     return f"Created {numbers_text(tasks)}."
 
 
-@tool("update_task", "Update ticket fields or move it to another status.", UpdateTaskArgs, roles=(MANAGER,))
-async def update_task(ctx: ToolContext, args: UpdateTaskArgs) -> str:
-    task = await board_service.get_task_by_number(ctx.session, ctx.project.id, args.number)
-    fields = args.model_dump(exclude_unset=True, exclude={"number", "column", "preferred_agent", "epic"})
+async def _edit_fields(ctx: ToolContext, args: UpdateTaskArgs, task: Task | None = None) -> dict:
+    """TaskUpdate fields of one edit; member, epic and custom column (fork) resolved by name."""
+    fields = args.model_dump(exclude_none=True, exclude={"number", "column", "preferred_agent", "epic"})
     if args.preferred_agent is not None:
         fields["preferred_agent_id"] = await preferred_id(ctx, args.preferred_agent)
     if args.epic is not None:
         fields["epic_id"] = await epic_service.resolve(ctx.session, ctx.project.id, args.epic)
     if args.column is not None:
-        fields["column_id"] = await column_service.resolve(ctx.session, ctx.project.id, args.status or task.status, args.column)
+        if task is None and not args.status:
+            task = await board_service.get_task_by_number(ctx.session, ctx.project.id, args.number)
+        fields["column_id"] = await column_service.resolve(ctx.session, ctx.project.id, args.status or task.status, args.column)  # type: ignore[union-attr]
+    return fields
+
+
+@tool("update_task", "Edit one ticket. For several use update_tasks.", UpdateTaskArgs, roles=(MANAGER,))
+async def update_task(ctx: ToolContext, args: UpdateTaskArgs) -> str:
+    task = await board_service.get_task_by_number(ctx.session, ctx.project.id, args.number)
+    fields = await _edit_fields(ctx, args, task)
+    # Asking twice: a user_action while a decision is open would wait for a second click (#249).
+    asked = await board_service.asked(ctx.session, [task.id]) if fields.get("user_action") else {}
+    if asked:
+        fields.pop("user_action")
+    skipped = skip_asked([task], asked) + await keep_worked_on(ctx, [task], {task.number: fields})
+    if not fields:
+        return skipped.strip()
     task, _ = await board_service.update_task(ctx.session, task, TaskUpdate(**fields), agent_id=ctx.agent.id)
     unmarked = args.status == "review" and task in await board_service.unmarked_in_review(ctx.session, ctx.project.id)
     action = (await board_service.open_actions(ctx.session, [task.id])).get(task.id, "")
     columns = await column_service.names(ctx.session, ctx.project.id)
     names, epics = await board_service.agent_names(ctx.session, ctx.project.id), await epic_service.refs(ctx.session, ctx.project.id)
-    return f"Updated: {ticket_line(task, action, columns, names, epics)}" + (REVIEW_HINT if unmarked else "")
+    return f"Updated: {ticket_line(task, action, columns, names, epics)}" + (REVIEW_HINT if unmarked else "") + skipped
 
 
 @tool("set_test_steps", "Write a ticket's test steps (the Tester follows them).", SetTestStepsArgs)
@@ -284,19 +346,58 @@ async def set_test_steps(ctx: ToolContext, args: SetTestStepsArgs) -> str:
     return f"Test steps of #{task.number} saved."
 
 
-@tool("update_tasks", "Apply the same change to many tickets at once: move, set priority, add/remove labels, archive.", UpdateTasksArgs, roles=(MANAGER,))
+@tool("update_tasks", "Use numbers for one shared change, or changes for different edits (one per ticket).", UpdateTasksArgs, roles=(MANAGER,))
 async def update_tasks(ctx: ToolContext, args: UpdateTasksArgs) -> str:
-    fields = args.model_dump(exclude_unset=True, exclude={"numbers", "add_labels", "remove_labels", "epic"})
+    fields = args.model_dump(exclude_none=True, exclude={"numbers", "changes", "add_labels", "remove_labels", "epic"})
     if args.epic is not None:
         fields["epic_id"] = await epic_service.resolve(ctx.session, ctx.project.id, args.epic)
-    if not fields and not args.add_labels and not args.remove_labels:
-        raise ToolError("Nothing to change.")
+    changes: dict[int, TaskUpdate] = {}
+    if args.changes:
+        if args.numbers or fields or args.add_labels or args.remove_labels:
+            raise ToolError("Use changes alone, without numbers or shared fields.")
+        for edit in args.changes:
+            if edit.number in changes:
+                raise ToolError(f"Combine changes for #{edit.number} in one entry.")
+            data = await _edit_fields(ctx, edit)
+            if not data:
+                raise ToolError(f"Nothing to change for #{edit.number}.")
+            changes[edit.number] = TaskUpdate(**data)
+    else:
+        if not args.numbers or not (fields or args.add_labels or args.remove_labels):
+            raise ToolError("Nothing to change.")
+        changes = dict.fromkeys(args.numbers, TaskUpdate(**fields))
+    found = await board_service.tasks_by_number(ctx.session, ctx.project.id, [n for n, change in changes.items() if change.user_action])
+    asked = await board_service.asked(ctx.session, [t.id for t in found.values()])
+    skipped = skip_asked(list(found.values()), asked)
+    for task in found.values():
+        if task.id in asked:
+            rest = {k: v for k, v in changes[task.number].model_dump(exclude_unset=True).items() if k != "user_action"}
+            if rest or args.add_labels or args.remove_labels:
+                changes[task.number] = TaskUpdate(**rest)
+            else:
+                del changes[task.number]
+    moving_back = [n for n, change in changes.items() if change.status in (TaskStatus.BACKLOG, TaskStatus.TODO)]
+    if moving_back:
+        back = list((await board_service.tasks_by_number(ctx.session, ctx.project.id, moving_back)).values())
+        data = {t.number: changes[t.number].model_dump(exclude_unset=True) for t in back}
+        skipped += await keep_worked_on(ctx, back, data)
+        for number, rest in data.items():
+            if rest or args.add_labels or args.remove_labels:
+                changes[number] = TaskUpdate(**rest)
+            else:
+                del changes[number]
     tasks, missing = await board_service.update_tasks(
-        ctx.session, ctx.project.id, args.numbers, TaskUpdate(**fields), add_labels=args.add_labels, remove_labels=args.remove_labels, agent_id=ctx.agent.id
+        ctx.session, ctx.project.id, changes, add_labels=args.add_labels, remove_labels=args.remove_labels, agent_id=ctx.agent.id
     )
     text = f"Updated {numbers_text(tasks)}." if tasks else "Nothing updated."
-    if args.status == "review" and any(t in tasks for t in await board_service.unmarked_in_review(ctx.session, ctx.project.id)):
-        text += REVIEW_HINT.replace("move it", "move them")
+    if args.changes and tasks:
+        text = "\n".join(f"Updated: {ticket_line(t)}" for t in tasks)
+    text += skipped
+    review = [t for t in tasks if changes[t.number].status == "review"]
+    if review:
+        unmarked = await board_service.unmarked_in_review(ctx.session, ctx.project.id)
+        if needs_action := [t for t in review if t in unmarked]:
+            text += f"\n{numbers_text(needs_action)}:" + REVIEW_HINT
     return text + (f" Not found: {', '.join(f'#{n}' for n in missing)}." if missing else "")
 
 
@@ -361,22 +462,34 @@ async def request_decision(ctx: ToolContext, args: RequestDecisionArgs) -> str:
     decision = await decision_service.create(
         ctx.session, task, args.question, kind=args.kind, details=args.details, options=args.options, attachment_ids=args.attachment_ids, agent_id=ctx.agent.id,
         evidence=True, no_evidence_reason=args.no_evidence_reason, announce=args.announce, announced_id=args.announced_id,
-    )
+        optional=args.optional, recommended=args.recommended - 1 if args.recommended else None, decide_in_minutes=args.decide_in_minutes,
+    )  # fmt: skip
     if args.announce:
         return f"Announced {args.kind} {decision.id} on ticket #{task.number}; ask it with announced_id={decision.id} when it is due."
-    return f"{args.kind.capitalize()} {decision.id} is waiting for the user on ticket #{task.number}."
+    if decision.optional:
+        when = f"in {duration(args.decide_in_minutes * 60)}" if args.decide_in_minutes else "when the team rests"
+        return f"Optional decision {decision.id} is on the user's list for ticket #{task.number}. Go on with all that doesn't depend on it. Still open {when}, you are asked to decide."
+    text = f"{args.kind.capitalize()} {decision.id} is waiting for the user on ticket #{task.number}."
+    if args.kind == "action":
+        return text
+    text = text[:-1] + "; it is on their list, no user_action needed."
+    if action := (await board_service.open_actions(ctx.session, [task.id])).get(task.id):
+        text += f" #{task.number} also has user to do: {action!r}. If that only asks for this decision, clear it (update_task user_action \"\")."
+    return text
 
 
-@tool("resolve_decision", "Record the answer the user gave you directly, or withdraw the question.", ResolveDecisionArgs, roles=(MANAGER,))
+@tool("resolve_decision", "Record the answer the user gave you directly, decide an optional one yourself, or withdraw the question.", ResolveDecisionArgs, roles=(MANAGER,))
 async def resolve_decision(ctx: ToolContext, args: ResolveDecisionArgs) -> str:
     decision = await decision_service.get_in_project(ctx.session, ctx.project.id, args.decision_id)
+    if args.withdraw and args.decided_myself:
+        raise ToolError("Either withdraw it or decide it.")
     if args.withdraw:
         await decision_service.withdraw(ctx.session, decision)
         return f"Withdrew decision {decision.id}."
     option_index = args.option - 1 if args.option else None
     if decision.column_changes:
         raise ToolError("Only the user can apply or decline a board column proposal, on the board. You can withdraw it.")
-    await decision_service.answer(ctx.session, decision, option_index=option_index, text=args.note, by="agent", agent_id=ctx.agent.id, attachment_ids=args.attachment_ids)
+    await decision_service.answer(ctx.session, decision, option_index=option_index, text=args.note, by="manager" if args.decided_myself else "agent", agent_id=ctx.agent.id, attachment_ids=args.attachment_ids)
     if decision.requested_by_agent_id not in (None, ctx.agent.id):  # e.g. a doc agent's proposal (#156)
         await ctx.runs.decision_answered(ctx.session, decision)
     return f"Recorded decision {decision.id}."

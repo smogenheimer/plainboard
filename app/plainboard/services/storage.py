@@ -45,6 +45,7 @@ from .util import format_bytes
 WINDOW = timedelta(hours=3)  # samples the growth rate is taken from
 MIN_SPAN = timedelta(minutes=10)
 FAST_SECONDS = 300  # how often it looks when high or growing fast
+ALERT_SECONDS = 60  # and at the target or near the emergency level: a busy machine writes tens of GB in minutes
 WATCH_BELOW = 10.0  # points below the target from which it looks that often ...
 WATCH_HOURS = 6.0  # ... or when the target is forecast within this
 SOON_HOURS = 2.0  # full this soon: a notice again at once
@@ -53,9 +54,14 @@ WORSE_POINTS = 5.0  # clearly worse: again at once
 REMIND_GROWING = timedelta(hours=1)  # above the target and still growing: a reminder
 REMIND_STILL = timedelta(hours=6)  # above the target, not growing
 CLOSE_BELOW = 3.0  # points below the target at which it is over, and the next time is a new notice
-EMERGENCY_AGAIN = timedelta(hours=1)
+EMERGENCY_AGAIN = timedelta(minutes=5)  # near full and nothing could go: tried again after this, else at the next look
+EMERGENCY_TOLD = timedelta(hours=1)  # a notice with a cleanup run at most this often, in between only what went
+EMERGENCY_IDLE = timedelta(days=1)  # members idle this long lose build outputs first (as the runner's soft level)
+EMERGENCY_AT_ONCE = 4  # folders cleaned at once: one that hangs holds up no other
+EMERGENCY_ROUND = 600  # seconds after which a round no longer waits for a step that hangs
 KEPT = 10
 LIST_WAIT = 40  # seconds the runner waits for new sizes for a tool call, which must answer in time; earlier sizes count meanwhile
+OLD_LOOK = LIST_WAIT + 30  # a listing whose look is older than this says so
 SMALL = 100 * 2**20  # candidates below this are left out of lists
 TINY = 2**20  # extra work folders below this are not worth deleting after an assignment (an empty scratch folder)
 SHOWN = 8
@@ -153,6 +159,8 @@ def next_check(f: Forecast | None, settings: dict[str, Any], slow: float) -> flo
         return slow
     target = limit(settings, "storage_notify_percent")
     soon = f.hours_to(target)
+    if f.percent >= min(target, limit(settings, "storage_emergency_percent") - WATCH_BELOW):
+        return min(ALERT_SECONDS, slow)
     if f.percent >= target - WATCH_BELOW or (soon is not None and soon <= WATCH_HOURS):
         return min(FAST_SECONDS, slow)
     return slow
@@ -220,6 +228,7 @@ class Item:
     agent: Agent | None = None  # whose folder it is in
     reason: str = ""  # home and cache: why it is the project's, or why it is shared
     users: set[int] = field(default_factory=set)  # home: the agents that work with it (their commands name it, their processes are in it)
+    locked: bool = False  # in use: a turn or job runs in its folder (or of an agent that works with it), a process uses it; never deleted
 
 
 @dataclass
@@ -230,6 +239,7 @@ class Listing:
     busy: set[int]
     machine: MachineUsage
     folders: list  # the CleanupFolders sent to the runner
+    locked: set[int] = field(default_factory=set)  # agents a turn or job runs for: nothing in their folders goes
 
     def visible(self, project_id: int) -> list[Item]:
         """What one project's manager may delete: only his project's (its agents' folders, home folders surely its own)."""
@@ -352,10 +362,13 @@ def owner(c: CleanupCandidate, o: Owners) -> tuple[int | None, str]:
     return None, ""
 
 
-async def listing(session: AsyncSession, runner, machine: MachineUsage | None = None, runner_id: int | None = None, wait: float | None = None) -> Listing:
+async def listing(
+    session: AsyncSession, runner, machine: MachineUsage | None = None, runner_id: int | None = None, wait: float | None = None, turn_of: int | None = None
+) -> Listing:
     """Every candidate, with its project and agent. The runner measures sizes (kept for some minutes); ``wait``: seconds
     it waits for sizes measured again, else earlier ones count (None: until all are measured).
-    Only the projects on that runner (``runner_id``; None: the built-in one) count: the others' files are elsewhere."""
+    Only the projects on that runner (``runner_id``; None: the built-in one) count: the others' files are elsewhere.
+    ``turn_of``: the manager that looks, in its turn (``cleanup.working_agents``)."""
     root = get_config().workspaces_root.rstrip("/")
     on_runner = Project.runner_id.is_(None) if runner_id is None else Project.runner_id == runner_id
     projects = list(await session.scalars(select(Project).where(on_runner).order_by(Project.id)))
@@ -369,13 +382,14 @@ async def listing(session: AsyncSession, runner, machine: MachineUsage | None = 
     refs = await home_refs.scan(session)
     owners = Owners(projects, all_repos, repos, root, agents, refs)
     busy = await cleanup_service.busy_agents(session)
+    locked = await cleanup_service.working_agents(session, turn_of=turn_of)
     turns = await cleanup_service.last_turns(session)
     await session.commit()  # no transaction stays open while the runner works
     machine = machine or await runner.usage()
     clones: dict[int, list[str]] = {p.id: [] for p in projects}
     for r in all_repos:
         clones[r.project_id].append(r.name)
-    folders = cleanup_service.folders(projects, agents, busy, turns, machine.folders, root, clones)
+    folders = cleanup_service.folders(projects, agents, busy, turns, machine.folders, root, clones, locked)
     found = await runner.cleanup_candidates(CandidatesSpec(folders=folders, wait=wait))
     by_folder = {f"{root}/{p.slug}/{a.slug}": a for a in agents for p in projects if p.id == a.project_id and not p.workspace_path}
     items = []
@@ -392,8 +406,10 @@ async def listing(session: AsyncSession, runner, machine: MachineUsage | None = 
         elif c.path in homes:
             pid, reason, used = homes[c.path]
             items.append(Item(c, pid, reason=reason, users=used))
+    for i in items:
+        i.locked = i.candidate.locked or (i.agent is not None and i.agent.id in locked) or bool(i.users & locked)
     items.sort(key=lambda i: -i.candidate.bytes)
-    return Listing(items, projects, agents, busy, machine, folders)
+    return Listing(items, projects, agents, busy, machine, folders, locked)
 
 
 def home_owners(found: list[CleanupCandidate], o: Owners) -> dict[str, tuple[int | None, str, set[int]]]:
@@ -435,7 +451,7 @@ def routine_items(listing: Listing, project_id: int, now: float) -> list[Item]:
     out = []
     for i in listing.visible(project_id):
         c = i.candidate
-        if c.safety != "safe" or c.bytes < SMALL or c.tool or i.users & listing.busy:
+        if c.safety != "safe" or c.bytes < SMALL or c.tool or i.users & listing.busy or i.locked:
             continue
         if c.what in ("workdir", "folder"):
             out.append(i)
@@ -457,14 +473,14 @@ def sweep_min_age(candidate: CleanupCandidate, now: float) -> float:
 
 
 def sweep_items(listing: Listing, now: float, need: int) -> list[Item]:
-    """The build outputs the sweep deletes, of every project and also of members at work: only those no process uses
-    right now (the runner looked: none works in it or in the folder it is in, runs a program from it or has a file in it
-    open). Compile results untouched for ``BUILD_IDLE``; with ``need`` (above the target) also younger ones and installed
+    """The build outputs the sweep deletes, of every project and also of members with an open assignment: never while a
+    turn or job runs in their folder (#246), and only those no process uses right now (the runner looked: none works in it
+    or in the folder it is in, runs a program from it or has a file in it open). Compile results untouched for ``BUILD_IDLE``; with ``need`` (above the target) also younger ones and installed
     dependencies untouched for ``BUILD_HOT``, the biggest first, until that much is free. The biggest first."""
     old, young = [], []
     for i in listing.items:
         c = i.candidate
-        if c.what != "build" or not c.unused or c.safety not in ("safe", "busy") or c.bytes < SMALL or not c.modified:
+        if c.what != "build" or not c.unused or i.locked or c.safety not in ("safe", "busy") or c.bytes < SMALL or not c.modified:
             continue
         age = now - c.modified
         min_age = sweep_min_age(c, now)
@@ -512,6 +528,15 @@ def routine_text(went: list[CleanedItem], trimmed: list[CleanedItem], unsure: li
     return "\n".join(lines)
 
 
+def gap_text(agent: str, went: list[CleanedItem], percent: float, settings: dict[str, Any]) -> str:
+    return (
+        f"The disk was {percent:.0f} % used (emergency level: {limit(settings, 'storage_emergency_percent'):g} %): PlainBoard deleted build outputs of {agent} "
+        f"in the gap before its next turn or job, {format_bytes(sum(i.bytes for i in went))}: "
+        + ", ".join(f"{i.path} {format_bytes(i.bytes)}" for i in went[:10])
+        + ". No work stopped; its next build takes longer. Nothing to do."
+    )
+
+
 def after_text(agent: str, went: list[CleanedItem]) -> str:
     return (
         f"{agent}'s assignment ended: PlainBoard deleted its extra work folders without own work, {format_bytes(sum(i.bytes for i in went))}: "
@@ -534,7 +559,9 @@ def item_line(item: Item, project_id: int, busy: set[int]) -> str:
         if c.entries:
             details.append("holds " + ", ".join(f"{n} {format_bytes(b)}" for n, b in c.entries.items()))
     safety = c.safety
-    if safety == "busy" and item.agent is not None and item.agent.id in busy:
+    if item.locked:
+        safety = f"in use: {c.why or 'a turn, job or process uses it'}; not deleted while it is"
+    elif safety == "busy" and item.agent is not None and item.agent.id in busy:
         safety = f"busy: {item.agent.name} works now"
     elif c.why:
         safety += f": {c.why}"
@@ -547,7 +574,7 @@ def busy_names(listing: Listing, project_id: int) -> list[str]:
 
 GROUPS = {
     "safe": "Safe (made again when needed):",
-    "busy": "Busy (a member works there: deleting with force=true makes its next build slower; or ask the member to clean up):",
+    "busy": "Busy (a member works there: deleting with force=true makes its next build slower, never while a turn or job runs there; or ask the member to clean up):",
     "unsure": "Unsure (may hold someone's work: judge by what it holds and when it last changed; if it is only made again, delete with force=true):",
     "keep": "Kept (work that is nowhere else, or tools; delete_cleanup won't, not even with force; ask the member to push or drop it):",
 }
@@ -573,6 +600,9 @@ def tool_listing(listing: Listing, project: Project, f: Forecast | None, setting
         lines.append(f"Sizes measured {duration(max(0.0, time.time() - min(measured)))} ago.")
     if unmeasured := sum(1 for i in listing.items if not i.candidate.measured):
         lines.append(f"{unmeasured} not measured yet (measuring goes on): list again in some minutes.")
+    looked = min((i.candidate.looked for i in listing.items if i.candidate.looked), default=0.0)
+    if looked and time.time() - looked >= OLD_LOOK:
+        lines.append(f"The machine is busy: this is an earlier look, {duration(time.time() - looked)} ago; a new one goes on. Deleting looks at each again first.")
     if names := busy_names(listing, project.id):
         lines.append("Busy now: " + ", ".join(names) + ".")
     items = listing.visible(project.id)
@@ -660,7 +690,7 @@ def ask_lines(items: list[Item], project_id: int, busy: set[int]) -> list[str]:
 
 
 def freeable(listing: Listing, project_id: int) -> int:
-    return sum(i.candidate.bytes for i in listing.items if i.project_id == project_id and i.candidate.safety in ("safe", "busy"))
+    return sum(i.candidate.bytes for i in listing.items if i.project_id == project_id and i.candidate.safety in ("safe", "busy") and not i.locked)
 
 
 # --- what was told and cleaned, for the storage view ----------------------------------------------
@@ -727,11 +757,14 @@ async def delete(
     by: str = "",
     machine: MachineUsage | None = None,
     found: Listing | None = None,
+    gate: cleanup_service.Gate | None = None,
+    turn_of: int | None = None,
 ) -> tuple[CleanupResult, list[str]]:
     """Delete what one project's manager (or its cleanup run, ``by``, with the watcher's ``found`` listing: no second look
     at a busy machine, which can take longer than a listing for a tool call may) chose, through the runner, which looks
-    at each again; logged as a flow event. The second value: paths that are no candidate of this project."""
-    found = found or await listing(session, runner, machine, runner_id=project.runner_id, wait=LIST_WAIT)
+    at each again; never what a turn or job uses now, also not with force (``checked``); logged as a flow event. The second
+    value: paths that are no candidate of this project."""
+    found = found or await listing(session, runner, machine, runner_id=project.runner_id, wait=LIST_WAIT, turn_of=turn_of)
     allowed = {i.candidate.path for i in found.visible(project.id)}
     wanted = list(dict.fromkeys(os.path.normpath(p) for p in paths))
     root = get_config().workspaces_root.rstrip("/")
@@ -739,14 +772,15 @@ async def delete(
     own = [p for p in wanted if p not in allowed and cleanup_service.project_of(p, root, [project]) is not None]
     refused = [p for p in wanted if p not in allowed and p not in own]
     chosen = [p for p in wanted if p in allowed or p in own]
+    users = {i.candidate.path: i.users for i in found.items if i.users}
     result = CleanupResult()
     if chosen:
+        # Fork: mark folders of agents with open work busy again right before (the listing may be older).
         busy = await cleanup_service.busy_agents(session)
         project_slugs = {p.id: p.slug for p in found.projects if not p.workspace_path}
         owners = {f"{root}/{project_slugs[a.project_id]}/{a.slug}": a.id for a in found.agents if a.project_id in project_slugs}
         folders = [f.model_copy(update={"busy": owners[f.path] in busy}) if f.path in owners else f for f in found.folders]
-        await session.commit()  # do not hold the transaction while the runner deletes
-        result = await runner.cleanup_delete(DeleteSpec(paths=chosen, folders=folders, force=force))
+        result = await checked(session, runner, gate, DeleteSpec(paths=chosen, folders=folders, force=force), users, turn_of)
     volume = cleanup_service.workspace_volume(found.machine, get_config().workspaces_root)
     if result.items:
         await flow_log.record(
@@ -763,6 +797,52 @@ async def delete(
         )
         await remember(session, "storage_cleanups", cleanup_service.record("manager", utcnow(), volume.total if volume else 0, volume.free if volume else 0, result, by=by or agent.name, project=project.name))
     return result, refused
+
+
+async def checked(
+    session: AsyncSession, runner, gate: cleanup_service.Gate | None, spec: DeleteSpec, users: dict[str, set[int]] | None = None, turn_of: int | None = None
+) -> CleanupResult:
+    """Delete through the runner after a last look right before (#246): no turn or job starts in those agent folders
+    meanwhile (``gate``: they wait seconds), and what a turn or job uses now stays, whatever ``force`` says."""
+    from ..orchestration.runner_client import RunnerError
+
+    if gate is None:
+        return await checked_now(session, runner, spec, users, turn_of=turn_of)
+    root = get_config().workspaces_root
+    by_folder: dict[str | None, list[str]] = defaultdict(list)
+    for path in spec.paths:
+        by_folder[cleanup_service.folder_of(path, root)].append(path)
+    result = CleanupResult()
+    for folder, paths in by_folder.items():  # one at a time: a slow one keeps no other closed
+        try:
+            async with gate.closed([folder] if folder else []):
+                part = await checked_now(session, runner, spec.model_copy(update={"paths": paths}), users, turn_of=turn_of)
+        except RunnerError as exc:
+            if not result.items:
+                raise
+            result.skipped.append(f"the rest: {exc}")  # what went before is told all the same
+            break
+        result.freed += part.freed
+        result.items += part.items
+        result.skipped += part.skipped
+    return result
+
+
+async def checked_now(
+    session: AsyncSession, runner, spec: DeleteSpec, users: dict[str, set[int]] | None = None, servers: bool = True, turn_of: int | None = None
+) -> CleanupResult:
+    """``checked`` with the gate closed already. ``servers`` False: a server running there does not hold its folder (a drain
+    in the gap: the runner keeps what a process uses)."""
+    root = get_config().workspaces_root
+    working = await cleanup_service.working_agents(session, servers=servers, turn_of=turn_of)
+    folders = await cleanup_service.agent_folders(session, working, root)
+    await session.commit()  # no transaction stays open while the runner works
+    held = [p for p in spec.paths if cleanup_service.folder_of(p, root) in folders or (users or {}).get(p, set()) & working]
+    paths = [p for p in spec.paths if p not in held]
+    marked = [f.model_copy(update={"locked": f.path in folders, "busy": f.busy or f.path in folders}) for f in spec.folders]
+    result = await runner.cleanup_delete(spec.model_copy(update={"paths": paths, "folders": marked})) if paths else CleanupResult()
+    result.skipped += [f"{p}: in use (a turn or job runs there); never deleted while it does" for p in held]
+    return result
 
 
 def delete_text(result: CleanupResult, refused: list[str]) -> str:
@@ -790,5 +870,5 @@ def emergency_text(result: CleanupResult, percent: float, settings: dict[str, An
     return (
         f"PlainBoard deleted by itself, because the disk was {percent:.0f} % used (emergency level: {limit(settings, 'storage_emergency_percent'):g} %): "
         f"{items or 'nothing could go'}; {format_bytes(result.freed)} together. Now about {after:.0f} % used. Only what is made again "
-        "when needed went: old job logs, cache files unused for a month, folders of removed agents without unpushed work, build outputs of members idle for a day."
+        "when needed went: old job logs, cache files unused for a month, folders of removed agents without unpushed work, build outputs no process uses, never where a turn or job runs."
     )

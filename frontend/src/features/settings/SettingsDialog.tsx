@@ -12,6 +12,7 @@ import { Button, ErrorText, Field, FieldRow, IconButton, Input, PageHead, Select
 import { useStored } from "../../lib/hooks";
 import { equivalentModel } from "../../lib/models";
 import { updateHow } from "../../lib/version";
+import { BuildServersEditor } from "../builds/BuildServersEditor";
 import { DatabaseEditor } from "./DatabaseEditor";
 import { DefaultModels } from "./DefaultModels";
 import { GithubTokenField } from "./GithubTokenField";
@@ -74,7 +75,8 @@ export function SettingsDialog({ open, onClose, section }: { open: boolean; onCl
   }, [open, settings.data]);
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    // A window opened from a section closes first, by itself.
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && document.querySelectorAll('[role="dialog"]').length < 2 && onClose();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [open, onClose]);
@@ -104,7 +106,7 @@ export function SettingsDialog({ open, onClose, section }: { open: boolean; onCl
   };
   const MODELS = ["default_provider", "default_manager_model", "default_worker_model", "default_summary_model", "default_manager_effort", "default_worker_effort", "default_summary_effort", "default_context_limit", "default_keep_recent"];
   const PACE = ["max_parallel_runs", "manager_parallel_limit", "limit_retries", "wake_gather_seconds"];
-  const GENERAL = ["timezone", "member_chat", "update_check"];
+  const GENERAL = ["timezone", "member_chat", "update_check", "dashboards_private_http", "gitea_instances"];
   const RETENTION = ["attachment_retention_days", "attachment_retention_min_mb"];
   // The default's preview covers every project that follows it; saved only after that.
   const saveRetention = async () => {
@@ -210,6 +212,12 @@ export function SettingsDialog({ open, onClose, section }: { open: boolean; onCl
       )}
     </>
   );
+  const buildServers: SettingsSection = {
+    id: "buildServers",
+    label: t("buildServers.title"),
+    description: t(me.is_admin ? "buildServers.description" : "buildServers.descriptionOwn"),
+    content: <BuildServersEditor />,
+  };
   const own: SettingsSection[] = me.is_admin
     ? []
     : [
@@ -226,6 +234,7 @@ export function SettingsDialog({ open, onClose, section }: { open: boolean; onCl
             </div>
           ),
         },
+        buildServers,
         { id: "tokens", label: t("tokens.title"), description: t("tokens.description"), content: <TokenUsage /> },
       ];
   const admin: SettingsSection[] = !me.is_admin || !settings.data
@@ -405,6 +414,19 @@ export function SettingsDialog({ open, onClose, section }: { open: boolean; onCl
                 <p className="text-fg-3">{t("settings.memberChatHint")}</p>
               </div>
               <div className="space-y-1">
+                <Toggle checked={values.dashboards_private_http ?? false} onChange={(v) => set({ dashboards_private_http: v })} label={t("settings.dashboardsPrivateHttp")} />
+                <p className="text-fg-3">{t("settings.dashboardsPrivateHttpHint")}</p>
+              </div>
+              <Field label={t("settings.giteaInstances")} hint={t("settings.giteaInstancesHint")}>
+                <Textarea
+                  rows={3}
+                  className="font-mono"
+                  placeholder="https://gitea.example.com"
+                  value={(values.gitea_instances ?? []).join("\n")}
+                  onChange={(e) => set({ gitea_instances: e.target.value.split("\n") })}
+                />
+              </Field>
+              <div className="space-y-1">
                 <Toggle checked={values.update_check ?? true} onChange={(v) => set({ update_check: v })} label={t("settings.updateCheck")} />
                 <p className="text-fg-3">
                   {t("settings.updateCheckHint")}
@@ -425,6 +447,7 @@ export function SettingsDialog({ open, onClose, section }: { open: boolean; onCl
         { id: "pause", label: t("pause.title"), description: t("pause.description"), content: <PauseEditor /> },
         { id: "search", label: t("search.title"), description: t("search.description"), content: <SearchEditor enabled={stored.semantic_search ?? true} /> },
         { id: "runners", label: t("runners.title"), description: t("runners.description"), content: <RunnersEditor /> },
+        buildServers,
         { id: "telegram", label: t("telegram.title"), description: t("telegram.description"), content: <TelegramEditor /> },
         { id: "supervisor", label: t("supervisor.title"), description: t("supervisor.description"), content: <SupervisorChat /> },
         {

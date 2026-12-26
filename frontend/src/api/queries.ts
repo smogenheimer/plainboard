@@ -1,7 +1,11 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { api } from "./client";
+import { mergeNewest } from "./conversation";
 import type {
   Account,
+  Build,
+  BuildServer,
+  ProjectBuildSettings,
   Limits,
   Agent,
   Member,
@@ -16,11 +20,17 @@ import type {
   McpServer,
   Meta,
   Note,
+  SignalPage,
   OwnNote,
   Project,
   Repository,
   Run,
   Schedule,
+  ActionsData,
+  Dashboard,
+  DashboardSummary,
+  DashValues,
+  DashVersion,
   Secret,
   SettingsResponse,
   FlowFinding,
@@ -30,11 +40,15 @@ import type {
   Promotion,
   PromotionPreview,
   Idea,
+  IssueLinks,
+  IssueSource,
   IdeasData,
   IdeaVersion,
   Stats,
   BoardColumn,
   Epic,
+  SupportAgent,
+  SupportRequest,
   Task,
   TaskDetail,
   TodoPage,
@@ -66,9 +80,19 @@ export const qk = {
   conversation: (agentId: number) => ["conversation", agentId] as const,
   runs: (pid: number) => ["runs", pid] as const,
   flow: (pid: number) => ["flow", pid] as const,
+  buildServers: ["buildServers"] as const,
+  builds: (pid: number) => ["builds", pid] as const,
+  buildSettings: (pid: number) => ["buildSettings", pid] as const,
   assignments: (pid: number) => ["assignments", pid] as const,
   notes: (pid: number) => ["notes", pid] as const,
+  signals: (pid: number) => ["signals", pid] as const,
+  issues: (pid: number) => ["issues", pid] as const,
   schedules: (pid: number) => ["schedules", pid] as const,
+  actions: (pid: number) => ["actions", pid] as const,
+  dashboards: (pid: number) => ["dashboards", pid] as const,
+  dashboard: (pid: number, id: number) => ["dashboard", pid, id] as const,
+  dashValues: (pid: number, id: number) => ["dashValues", pid, id] as const,
+  dashVersions: (pid: number, id: number) => ["dashVersions", pid, id] as const,
   mcp: (pid: number) => ["mcp", pid] as const,
   repos: (pid: number) => ["repos", pid] as const,
   previews: (pid: number) => ["previews", pid] as const,
@@ -80,12 +104,18 @@ export const qk = {
   ideasAll: (pid: number) => ["ideas", pid, "all"] as const,
   ideaQuestions: (pid: number) => ["ideaQuestions", pid] as const,
   ideaVersions: (id: number) => ["ideaVersions", id] as const,
+  supportAgents: (pid: number) => ["supportAgents", pid] as const,
+  supportRequests: (pid: number, id: number) => ["supportAgents", pid, id, "requests"] as const,
 };
 
 export interface AuthStatus {
   /** No user yet: the first admin is created in the browser. */
   setup_required: boolean;
   setup_password_required: boolean;
+  oidc_mode?: "linked" | "native";
+  oidc_auto_redirect?: boolean;
+  oidc_signed_in?: boolean;
+  local_admin_fallback?: boolean;
   user: User | null;
 }
 
@@ -127,6 +157,15 @@ export async function putSettings(qc: QueryClient, values: Record<string, unknow
 export const useProjects = () => useQuery({ queryKey: qk.projects, queryFn: () => api.get<Project[]>("/projects") });
 export const useAgents = (pid: number) =>
   useQuery({ queryKey: qk.agents(pid), queryFn: () => api.get<Agent[]>(`/projects/${pid}/agents`) });
+export const useSupportAgents = (pid: number) =>
+  useQuery({ queryKey: qk.supportAgents(pid), queryFn: () => api.get<SupportAgent[]>(`/projects/${pid}/support-agents`) });
+/** A support agent's last questions, newest first; looked at again while one is open. */
+export const useSupportRequests = (pid: number, id: number) =>
+  useQuery({
+    queryKey: qk.supportRequests(pid, id),
+    queryFn: () => api.get<SupportRequest[]>(`/projects/${pid}/support-agents/${id}/requests?limit=50`),
+    refetchInterval: (q) => (q.state.data?.some((r) => !r.finished_at) ? 5000 : false),
+  });
 /** Whether everything is paused. On the way to rest it is asked often: that is what tells when the server can be restarted. */
 export const usePause = () =>
   useQuery({
@@ -165,18 +204,29 @@ export const useTodos = (agentId: number, state: TodoState) =>
   });
 export const useOwnNotes = (agentId: number) =>
   useQuery({ queryKey: qk.ownNotes(agentId), queryFn: () => api.get<OwnNote[]>(`/agents/${agentId}/notes`) });
+/** The chats whose reader is further up, among older messages. */
+export const readingUp = new Set<number>();
+
+/** The next frame, when the page knows where its readers have scrolled to; a hidden page has none. */
+const nextFrame = () =>
+  new Promise<void>((resolve) => {
+    requestAnimationFrame(() => resolve());
+    setTimeout(resolve, 100);
+  });
+
 export function useConversation(agentId: number | null) {
   const qc = useQueryClient();
   return useQuery({
     queryKey: qk.conversation(agentId ?? 0),
     queryFn: async () => {
-      const fresh = await api.get<Conversation>(`/agents/${agentId}/conversation`);
-      // A refetch (reconnect, back to the chat) brings the newest page only: the older pages one has
-      // scrolled up to stay, or the message one reads would vanish from under one's eyes.
-      const cur = qc.getQueryData<Conversation>(qk.conversation(agentId ?? 0));
-      const first = fresh.messages[0]?.id;
-      if (!cur || cur.id !== fresh.id || first === undefined || !cur.messages.some((m) => m.id === first)) return fresh;
-      return { ...fresh, messages: [...cur.messages.filter((m) => m.id < first), ...fresh.messages], has_more: cur.has_more };
+      const id = agentId ?? 0;
+      const current = () => qc.getQueryData<Conversation>(qk.conversation(id));
+      const before = current()?.messages ?? [];
+      const fresh = await api.get<Conversation>(`/agents/${id}/conversation`);
+      await nextFrame();
+      return mergeNewest(fresh, before, current, () => readingUp.has(id), (beforeId) =>
+        api.get<Conversation>(`/agents/${id}/conversation?before_id=${beforeId}&limit=200`),
+      );
     },
     enabled: agentId !== null,
   });
@@ -187,8 +237,41 @@ export const useAssignments = (pid: number) =>
   useQuery({ queryKey: qk.assignments(pid), queryFn: () => api.get<Assignment[]>(`/projects/${pid}/assignments?limit=100`) });
 export const useNotes = (pid: number) =>
   useQuery({ queryKey: qk.notes(pid), queryFn: () => api.get<Note[]>(`/projects/${pid}/notes`) });
+/** The project's issue sources (#252). */
+export const useIssueSources = (pid: number) =>
+  useQuery({ queryKey: [...qk.issues(pid), "sources"], queryFn: () => api.get<IssueSource[]>(`/projects/${pid}/issue-sources`) });
+
+/** The project's linked projects (#293). */
+export const useIssueLinks = (pid: number) =>
+  useQuery({ queryKey: [...qk.issues(pid), "links"], queryFn: () => api.get<IssueLinks>(`/projects/${pid}/issue-links`) });
+
+/** New and open issues, for the menu's counter; `links`, `reports` and `questions`: linked projects, what was reported to them, and what was asked in either direction. */
+export const useIssueCount = (pid: number) =>
+  useQuery({ queryKey: [...qk.issues(pid), "count"], queryFn: () => api.get<{ attention: number; pull_attention: number; new: number; open: number; total: number; links: number; reports: number; questions: number }>(`/projects/${pid}/issues/count`) });
+
+/** How many signals are in the inbox, per severity: for the menu's counter. */
+export const useSignalCounts = (pid: number) =>
+  useQuery({ queryKey: [...qk.signals(pid), "count"], queryFn: () => api.get<SignalPage["counts"]>(`/projects/${pid}/signals/count`) });
 export const useSchedules = (pid: number) =>
   useQuery({ queryKey: qk.schedules(pid), queryFn: () => api.get<Schedule[]>(`/projects/${pid}/schedules`) });
+export const useActions = (pid: number) =>
+  useQuery({ queryKey: qk.actions(pid), queryFn: () => api.get<ActionsData>(`/projects/${pid}/actions`) });
+export const useDashboards = (pid: number) =>
+  useQuery({ queryKey: qk.dashboards(pid), queryFn: () => api.get<DashboardSummary[]>(`/projects/${pid}/dashboards`) });
+export const useDashboard = (pid: number, id: number | null) =>
+  useQuery({ queryKey: qk.dashboard(pid, id ?? 0), queryFn: () => api.get<Dashboard>(`/projects/${pid}/dashboards/${id}`), enabled: !!id });
+/** The values of a dashboard's sources for these filter values. Asking also tells the server someone looks, which
+ *  keeps the sources fresh: so it asks again every minute, and at once when a source has new values. */
+export const useDashValues = (pid: number, id: number | null, filters: string, draft: boolean) =>
+  useQuery({
+    queryKey: [...qk.dashValues(pid, id ?? 0), filters, draft],
+    queryFn: () => api.get<DashValues>(`/projects/${pid}/dashboards/${id}/values?filters=${encodeURIComponent(filters)}&draft=${draft}`),
+    enabled: !!id,
+    refetchInterval: 60_000,
+    placeholderData: (previous) => previous,
+  });
+export const useDashVersions = (pid: number, id: number, enabled: boolean) =>
+  useQuery({ queryKey: qk.dashVersions(pid, id), queryFn: () => api.get<DashVersion[]>(`/projects/${pid}/dashboards/${id}/versions`), enabled });
 export const useMcpServers = (pid: number) =>
   useQuery({ queryKey: qk.mcp(pid), queryFn: () => api.get<McpServer[]>(`/projects/${pid}/mcp-servers`) });
 
@@ -261,6 +344,25 @@ export const useFlowHistory = (pid: number, repositoryId: number | null) =>
       return api.get<FlowHistory>(`/projects/${pid}/flow/history?${q}`);
     },
     getNextPageParam: (last) => last.next_before,
+  });
+/** The build servers; `quick` while the page waits for a new one to connect. */
+export const useBuildServers = (quick: (servers: BuildServer[]) => boolean) =>
+  useQuery({
+    queryKey: qk.buildServers,
+    queryFn: () => api.get<BuildServer[]>("/build-servers"),
+    refetchInterval: (query) => (quick(query.state.data ?? []) ? 2_000 : 15_000),
+  });
+export const useBuildSettings = (pid: number) =>
+  useQuery({ queryKey: qk.buildSettings(pid), queryFn: () => api.get<ProjectBuildSettings>(`/projects/${pid}/builds/settings`), refetchInterval: 30_000 });
+/** The project's builds, unfinished ones first, a page at a time. Pushed as `build.updated`; the poll only covers a missed event. */
+export const useBuilds = (pid: number, enabled: boolean) =>
+  useInfiniteQuery({
+    enabled,
+    queryKey: qk.builds(pid),
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => api.get<Build[]>(`/projects/${pid}/builds?offset=${pageParam}&limit=${FLOW_PAGE}`),
+    getNextPageParam: (last, _pages, offset) => (last.length < FLOW_PAGE ? undefined : offset + FLOW_PAGE),
+    refetchInterval: 60_000,
   });
 /** What promoting a repository's base branch to its release branch would bring now (#129): read from git when the dialog opens. */
 export const usePromotionPreview = (repoId: number, enabled: boolean) =>

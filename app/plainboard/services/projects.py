@@ -6,19 +6,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import get_config
 from ..events import bus
-from ..models import Attachment, InboxItem, Project, ProjectMember, ProjectRole, User, utcnow
+from ..models import Attachment, Idea, InboxItem, Project, ProjectMember, ProjectRole, SupportAgent, Task, User, utcnow
 from ..schemas import AgentCreate, ProjectCreate, ProjectOut, ProjectUpdate, TaskCreate
 from ..security import decrypt, encrypt
 from . import accounts as account_service
 from . import agents as agent_service
 from . import board as board_service
+from . import builds as build_service
 from . import customer_texts
+from . import ideas as idea_service
+from . import issue_links
 from . import repositories as repo_service
 from . import schedules as schedule_service
 from . import permissions
 from . import settings as settings_service
 from .errors import NotFound, ServiceError
 from .util import slugify
+
+# The description is in every prompt in full; above this size the manager hears it once (when it is crossed).
+DESCRIPTION_LARGE_CHARS = 1500
 
 # What a project made in the UI starts with, in To do: a manager knows how to run a project, not what
 # this one is, and a team is easy to get wrong (too many members, the strongest model for everyone).
@@ -59,10 +65,11 @@ Create nothing before their yes.
   - You, the manager, plan and decide: a strong model, one of the two top classes.
   - The members who write most of the code do the bulk of the work, and that is where the quota
     goes: a mid-range model, a class or two below yours.
-  - A reviewer on a strong model, as strong as yours. It only reads: it looks once more over
-    important core logic that a cheaper model planned or wrote, and the cheaper model makes the
-    fixes. Not over everything: a review is a handover and a wait, so only where a mistake is
-    expensive.
+  - A reviewer only if it helps: when the members who build use a weaker model than the reviewer
+    would. It only reads: it looks once more over important core logic that a cheaper model wrote,
+    and the cheaper model makes the fixes; not over everything, since a review is a handover and a
+    wait. If the members already use a strong model of the same class, propose no reviewer (a model
+    checking its own class finds little), unless the user wants one.
   - The most important core work (the architecture, what everything else builds on, security,
     money, data that must not be lost) is built by a strong model in the first place: propose a
     member for it, or which member takes it.
@@ -77,10 +84,36 @@ Create nothing before their yes.
 When the user has decided, set it up as they decided: create_agent for the members, the limit, the
 repositories, and your own model with update_agent if it should change. Then move this ticket to done.""",
     ),
+    TaskCreate(
+        title="Agree on code conventions and a modular structure with the user, write them down",
+        status="todo",
+        priority="high",
+        description="""\
+After the team is set up. So that the project is built cleanly and stays easy to change and extend as it
+grows, every agent should follow the same rules from the first line of code.
+
+- Research briefly what suits this project: its language(s), framework(s), size, and the conventions
+  that are common for them (official style guides, the linter and formatter the ecosystem uses). For an
+  existing repository, read what it already does (config files, the code itself) and build on that.
+- Write the rules concrete and checkable, not general advice. For example: the maximum number of lines
+  per file and per function, naming (files, types, functions, variables), formatting and the linter with
+  its configuration, error handling and logging, tests (what must be tested, where tests live, how they
+  are named), comments and docs, dependencies (when a new one is allowed, pinning), and what is never
+  done (secrets in code, dead code, copied blocks).
+- Propose a modular structure: the modules or folders, what each one is responsible for, the boundaries
+  between them and the direction of the dependencies (what may import what), and where new features go.
+  A structure that keeps parts replaceable and lets the project grow without rewrites.
+- Show both to the user in the chat, say why, and agree with them before anything is written down.
+- Then write it where every agent gets it: a pinned note (create_note pinned) and, if there is a
+  repository, a file in it (e.g. CONVENTIONS.md or CONTRIBUTING.md) that a member adds as an
+  assignment. Point to it in every member's instructions (update_agent instructions) and in those of
+  members created later. Then move this ticket to done.""",
+    ),
 )
 FIRST_STEPS_NOTE = (
-    "This project is new. Two tickets are in To do to set it up: find out with the user what it is about, then propose a team "
-    "and how many agents work at once. Start with the first one: read it (get_task) and ask the user."
+    "This project is new. Three tickets are in To do to set it up: find out with the user what it is about, propose a team "
+    "and how many agents work at once, then agree on code conventions and a modular structure. Start with the first one: "
+    "read it (get_task) and ask the user."
 )
 
 MANAGER_DESCRIPTION = (
@@ -165,13 +198,48 @@ async def update(session: AsyncSession, project: Project, data: ProjectUpdate) -
             changed = await customer_texts.switch_default(session, project, fields["customer_languages"][0])
     else:
         fields.pop("customer_languages", None)
+    renamed = fields.get("name") is not None and fields["name"] != project.name
+    lowered = fields.get("agent_limit") is not None and fields["agent_limit"] != project.agent_limit
+    grown = len(project.description) <= DESCRIPTION_LARGE_CHARS < len(fields.get("description") or "")
     for key, value in fields.items():
         setattr(project, key, value)
+    if renamed:
+        await issue_links.renamed(session, project)
+    if lowered:
+        await _tell_over_limit(session, project)
+    if grown:
+        await _tell_description_large(session, project)
     await session.commit()
     bus.publish(project.id, "project.updated", to_out(project))
+    if renamed:
+        for link in await issue_links.links(session, project.id):
+            issue_links.publish(link.project.id)
     for task in changed:
-        await board_service.publish_task(session, task)
+        if isinstance(task, Task):
+            await board_service.publish_task(session, task)
+    if ideas := [i for i in changed if isinstance(i, Idea)]:
+        await idea_service.publish(session, project.id, ideas)
     return project
+
+
+async def _tell_description_large(session: AsyncSession, project: Project) -> None:
+    """Once, when the description grows past DESCRIPTION_LARGE_CHARS: it stays in every prompt in full, the manager decides."""
+    manager = await agent_service.get_manager(session, project.id)
+    session.add(InboxItem(agent_id=manager.id, text=(
+        f"The project description now has {len(project.description)} characters; every agent reads it in full on every turn. "
+        "If not everyone needs all of it, shorten it (update_project) and keep details in notes."
+    )))
+
+
+async def _tell_over_limit(session: AsyncSession, project: Project) -> None:
+    """Once per change of the limit, not every turn: the manager reads it with its next turn, none is spent on it."""
+    count = await agent_service.members(session, project.id)
+    if count > project.agent_limit:
+        manager = await agent_service.get_manager(session, project.id)
+        session.add(InboxItem(agent_id=manager.id, text=(
+            f"The agent limit of this project is now {project.agent_limit} team members, it has {count}. Clean up the team "
+            "(delete_agent) down to the limit, and consider whether the remaining members' areas and open tasks should change to cover the work."
+        )))
 
 
 async def parallel_limit(session: AsyncSession, project: Project) -> int:
@@ -226,7 +294,7 @@ async def delete(session: AsyncSession, project: Project, runner=None, *, files:
 
 async def _delete(session: AsyncSession, project: Project, runner, files: bool) -> None:
     from . import landings as landing_service
-    from . import thumbnails
+    from . import support_files, thumbnails
     from .board import storage_path
 
     if runner is not None:
@@ -252,11 +320,17 @@ async def _delete(session: AsyncSession, project: Project, runner, files: bool) 
             raise ServiceError(f"The project's folders could not be deleted, so the project is still there: {result.detail}. Try again, or delete it without them.")
     attachments = (await session.scalars(select(Attachment).where(Attachment.project_id == project.id))).all()
     files = [storage_path(a) for a in attachments]
+    supporters = list(await session.scalars(select(SupportAgent.id).where(SupportAgent.project_id == project.id)))
+    peers = await issue_links.project_goes(session, project.id)
+    await build_service.project_goes(session, project.id)
     await session.delete(project)
     await session.commit()
+    for peer in peers:
+        issue_links.publish(peer)
     for path in files:
         path.unlink(missing_ok=True)
         thumbnails.discard(path.name)
+    await support_files.discard(supporters)
 
 
 async def get(session: AsyncSession, project_id: int) -> Project:

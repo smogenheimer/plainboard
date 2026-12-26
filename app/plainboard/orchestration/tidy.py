@@ -123,5 +123,6 @@ class BranchTidy:
                 f"Branches in {repo.name} with work that is not on {base}, untouched for over {STALE_DAYS} days: {listing}. "
                 "PlainBoard does not delete them. Decide whether one is still wanted (land it, ask the user) or can go.",
             )
-        repo.tidy_listed = sorted(b.name for b in result.unmerged)  # named once; again only after it changed and got old again
+        # Named once; again only after it changed and got old again. A tidy that ran out of time did not see all of them.
+        repo.tidy_listed = sorted({b.name for b in result.unmerged} | (set() if result.complete else listed))
         await s.commit()

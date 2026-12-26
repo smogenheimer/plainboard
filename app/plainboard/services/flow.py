@@ -65,10 +65,10 @@ def _branch(landing: Landing, numbers: dict[int, int]) -> FlowBranch:
     )  # fmt: skip
 
 
-def _train(train: Train, branches: list[str]) -> FlowTrain:
+def _train(train: Train, branches: list[str], starts_at: datetime | None = None) -> FlowTrain:
     return FlowTrain(
-        id=train.id, repository_id=train.repository_id, status=train.status, direct=train.direct, size=train.size,  # type: ignore[arg-type]
-        started_at=train.created_at, finished_at=train.finished_at, check_seconds=train.check_seconds,
+        id=train.id, repository_id=train.repository_id, status=TrainStatus.FAILED if train.status == TrainStatus.QUICK_FAILED else train.status, direct=train.direct, size=train.size,  # type: ignore[arg-type]
+        started_at=train.created_at, starts_at=starts_at, finished_at=train.finished_at, check_seconds=train.check_seconds,
         failed_checks=[c for c in (train.failed_checks or "").split("\n") if c], repaired_group=train.group_no is not None,
         escalated=train.escalated, branches=branches, url=train.url or "",
         approval_waits=list(train.approval_waits or []) if train.status == TrainStatus.CHECKING else [],
@@ -108,7 +108,9 @@ async def live(session: AsyncSession, project_id: int) -> FlowLive:
         if shown.get(landing.repository_id, 0) < RECENTLY_LANDED:
             shown[landing.repository_id] = shown.get(landing.repository_id, 0) + 1
             landings.append(landing)
-    trains = list((await session.scalars(select(Train).where(Train.project_id == project_id, Train.status.in_((TrainStatus.CHECKING, TrainStatus.BLOCKED))).order_by(Train.id))).all())
+    trains = list((await session.scalars(select(Train).where(Train.project_id == project_id, Train.status.in_((TrainStatus.WAITING, *landing_service.RUNNING_TRAINS))).order_by(Train.id))).all())
+    by_repo = {r.id: r for r in repos}
+    due = {t.id: await landing_service.waiting_due(session, by_repo[t.repository_id], t) for t in trains if t.status == TrainStatus.WAITING}
     members: dict[int, list[str]] = {}
     for landing in landings:
         if landing.train_id and landing.status != LandingStatus.MERGED:
@@ -147,13 +149,13 @@ async def live(session: AsyncSession, project_id: int) -> FlowLive:
     return FlowLive(
         now=utcnow(),
         repositories=[
-            FlowRepo(id=r.id, name=r.name, base=r.default_branch or "", land_first=r.land_first, typical_check_seconds=typical.get(r.id),
+            FlowRepo(id=r.id, name=r.name, base=r.default_branch or "", land_first=r.land_first, check_interval_minutes=r.check_interval_minutes, typical_check_seconds=typical.get(r.id),
                      check_target_seconds=r.check_target_seconds, red=r.id in red, release=r.release_branch or "")
             for r in repos
         ],  # fmt: skip
         work=list(work.values()),
         branches=[_branch(landing, numbers) for landing in landings],
-        trains=[_train(t, members.get(t.id, [])) for t in trains],
+        trains=[_train(t, members.get(t.id, []), due.get(t.id)) for t in trains],
         promotions=[promotion_service.out(p) for p in await promotion_service.latest(session, project_id)] if any(r.release_branch for r in repos) else [],
     )
 
@@ -163,7 +165,7 @@ async def history(session: AsyncSession, project_id: int, *, repository_id: int 
     repos = {r.id: r.name for r in await session.scalars(select(Repository).where(Repository.project_id == project_id))}
     names = {name: rid for rid, name in repos.items()}
     when = func.coalesce(Train.finished_at, Train.created_at)
-    q = select(Train).where(Train.project_id == project_id, Train.status != TrainStatus.CHECKING)
+    q = select(Train).where(Train.project_id == project_id, Train.status.not_in((TrainStatus.WAITING, TrainStatus.CHECKING)))
     if repository_id is not None:
         q = q.where(Train.repository_id == repository_id)
     if before is not None:
@@ -181,14 +183,17 @@ async def history(session: AsyncSession, project_id: int, *, repository_id: int 
     ids = [t.id for t in trains]
     branches: dict[int, list[str]] = {}
     repairs: dict[int, list[FlowRepair]] = {}
+    # One check run can cover several landings (a minimum interval), each with an event of its own: the rows have all of them.
+    direct, of_rows = {t.id for t in trains if t.direct}, {}
     if ids:
         for e in await session.scalars(select(FlowEvent).where(FlowEvent.project_id == project_id, FlowEvent.train_id.in_(ids), FlowEvent.kind.in_(MEMBER_EVENTS + REPAIR_EVENTS)).order_by(FlowEvent.id)):
             if e.kind in REPAIR_EVENTS:
                 repairs.setdefault(e.train_id or 0, []).append(FlowRepair(agent_id=e.agent_id, assignment_id=e.assignment_id, at=e.at))
             elif e.train_id not in branches and e.data.get("branches"):
                 branches[e.train_id or 0] = [str(b) for b in e.data["branches"]]
-        for train_id, branch in (await session.execute(select(Landing.train_id, Landing.branch).where(Landing.train_id.in_([i for i in ids if i not in branches])).order_by(Landing.id))).all():
-            branches.setdefault(train_id, []).append(branch)
+        for train_id, branch in (await session.execute(select(Landing.train_id, Landing.branch).where(Landing.train_id.in_([i for i in ids if i not in branches or i in direct])).order_by(Landing.id))).all():
+            of_rows.setdefault(train_id, []).append(branch)
+        branches.update(of_rows)
 
     items = [
         FlowHistoryItem(id=f"train-{t.id}", kind="train", at=t.finished_at or t.created_at, repository_id=t.repository_id, train=_train(t, branches.get(t.id, [])), repairs=repairs.get(t.id, []))
@@ -221,7 +226,9 @@ async def of_ticket(session: AsyncSession, task_id: int) -> list[FlowTicketBranc
     # A branch a repair branch carries (landings.carry) goes that one's way: its checks and landing are the carrier's.
     carriers = {c.id: c for c in await session.scalars(select(Landing).where(Landing.id.in_([x.carried_by for x in landings if x.carried_by and x.status == LandingStatus.CLOSED])))}
     trains = {t.id: t for t in await session.scalars(select(Train).where(Train.id.in_([x.train_id for x in (*landings, *carriers.values()) if x.train_id])))}
-    repos = {r.id: r.name for r in await session.scalars(select(Repository).where(Repository.id.in_({x.repository_id for x in landings})))}
+    rows = {r.id: r for r in await session.scalars(select(Repository).where(Repository.id.in_({x.repository_id for x in landings})))}
+    repos = {r.id: r.name for r in rows.values()}
+    due = {t.id: await landing_service.waiting_due(session, rows[t.repository_id], t) for t in trains.values() if t.status == TrainStatus.WAITING}
     events: dict[int, list[FlowEvent]] = {}
     for e in await session.scalars(select(FlowEvent).where(FlowEvent.landing_id.in_([x.id for x in landings]), FlowEvent.kind.in_(("landing.back", "landing.stuck"))).order_by(FlowEvent.id)):
         events.setdefault(e.landing_id or 0, []).append(e)
@@ -241,7 +248,7 @@ async def of_ticket(session: AsyncSession, task_id: int) -> list[FlowTicketBranc
             steps.append(FlowStep(key="stuck", state="now", at=next((e.at for e in reversed(events.get(landing.id, [])) if e.kind == "landing.stuck"), None)))
         elif train is not None and train.direct and status == LandingStatus.MERGED:
             steps.append(FlowStep(key="landed", state="done", at=way.merged_at))
-            steps.append(FlowStep(key="checking", state="done" if train.status != TrainStatus.CHECKING else "now", at=train.created_at))
+            steps.append(FlowStep(key="checking", state="todo" if train.status == TrainStatus.WAITING else "now" if train.status == TrainStatus.CHECKING else "done", at=None if train.status == TrainStatus.WAITING else train.created_at))
         elif status == LandingStatus.MERGED:
             steps.append(FlowStep(key="checking", state="done", at=train.finished_at if train else None))
             steps.append(FlowStep(key="landed", state="done", at=way.merged_at))
@@ -255,7 +262,7 @@ async def of_ticket(session: AsyncSession, task_id: int) -> list[FlowTicketBranc
         if carrier is not None:
             shown = _branch(carrier, numbers)
             branch = branch.model_copy(update={"title": carrier.title, "status": shown.status, "train_id": carrier.train_id, "merged_at": carrier.merged_at, "held": shown.held, "held_reason": shown.held_reason})
-        out.append(FlowTicketBranch(branch=branch, repository=repos.get(landing.repository_id, ""), train=_train(train, [way.branch]) if train else None, steps=steps))
+        out.append(FlowTicketBranch(branch=branch, repository=repos.get(landing.repository_id, ""), train=_train(train, [way.branch], due.get(train.id)) if train else None, steps=steps))
     return out
 
 

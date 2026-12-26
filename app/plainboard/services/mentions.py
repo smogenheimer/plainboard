@@ -49,9 +49,10 @@ async def record(
     author_user_id: int | None = None,
     task_id: int | None = None,
     agent_id: int | None = None,
+    only: set[str] | None = None,
 ) -> list[Mention]:
-    """A mention for each person with access named in ``text`` (not the one who wrote it)."""
-    names = usernames(text)
+    """A mention for each person with access named in ``text`` (not the one who wrote it). ``only``: just these names."""
+    names = usernames(text) if only is None else usernames(text) & only
     if not names:
         return []
     found = [u for u in await people(session, project_id) if u.username in names and u.id != author_user_id]

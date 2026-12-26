@@ -1,0 +1,8 @@
+# On top of deploy/build-server-compose.yml: the builder connects to the test's stand-in for PlainBoard.
+services:
+  builder:
+    environment:
+      PLAINBOARD_URL: http://host.docker.internal:8765
+      PLAINBOARD_BUILDER_TOKEN: pbb_e2e
+    extra_hosts:
+      - host.docker.internal:host-gateway

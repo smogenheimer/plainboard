@@ -9,12 +9,13 @@ from plainboard_protocol import ProviderInfo
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from ..models import ACTIVE_RUN_STATUSES, Agent, Assignment, Run, Task
+from ..models import ACTIVE_RUN_STATUSES, Agent, Assignment, Run, Task, TaskStatus
 from ..schemas import AgentCreate, AgentUpdate, ReviewGlobs, ToolsetName
 from ..services import accounts as account_service
 from ..services import agents as agent_service
 from ..services import board as board_service
 from ..services import landings as landing_service
+from ..services import limits
 from ..services import projects as project_service
 from ..services import repositories as repo_service
 from ..services.errors import NotFound
@@ -71,6 +72,7 @@ class DelegateArgs(BaseModel):
         default=None, description="Reasoning effort for this assignment only; omit to use the agent's setting"
     )
     parallel: bool = Field(default=False, description="Only if the ticket already has open work and this is another, independent part of it")
+    finish_on_landing: bool = Field(default=False, description="Set true for a whole ticket finished by one branch, with no follow-up, review or message owed. PlainBoard can then close it on landing if the member confirms.")
     base_repair: bool = Field(default=False, description="This repairs a base branch that fails its checks: its branch lands while the others wait")
     risky: bool = Field(default=False, description="Risky change (security, data, migrations): its branch waits for the review of its area's reviewer")
 
@@ -145,6 +147,23 @@ async def list_models(ctx: ToolContext, _args) -> str:
     return "\n".join(lines) or "No provider."
 
 
+@tool("subscription_limits", "Last reported percentage remaining per project subscription for 5 hours and the week.", roles=(MANAGER,))
+async def subscription_limits(ctx: ToolContext, _args) -> str:
+    def percent(value: float | None) -> str:
+        return "unknown" if value is None else f"{value:g}%"
+
+    accounts = await account_service.for_project(ctx.session, ctx.project, ctx.runs.runners.where(ctx.project.id))
+    windows = await limits.windows(ctx.session)
+    lines = []
+    for account in accounts:
+        if account.enabled and account_service.has_plan(account):
+            found = windows.get(account.key, [])
+            five = limits.remaining_percent(found, "five_hour")
+            week = limits.remaining_percent(found, "seven_day")
+            lines.append(f"{account.label} remaining: 5h {percent(five)}, week {percent(week)}")
+    return "\n".join(lines) or "No subscriptions available."
+
+
 @tool("list_agents", "List the team: slug, role, model, status and area.")
 async def list_agents(ctx: ToolContext, _args) -> str:
     agents = await agent_service.list_for_project(ctx.session, ctx.project.id, doc_agents=False)
@@ -200,7 +219,7 @@ async def delete_agent(ctx: ToolContext, args: AgentRef) -> str:
 
 @tool(
     "delegate",
-    "Give a member a complete work order (runs asynchronously). One report comes back as an update when it is finished.",
+    "Assign work asynchronously. Final report arrives as an update.",
     DelegateArgs,
     roles=(MANAGER,),
 )
@@ -227,7 +246,10 @@ async def delegate(ctx: ToolContext, args: DelegateArgs) -> str:
     # A repair of a red base branch belongs to the batch that failed: PlainBoard then orders none of its own for
     # it, and lets its branch land while the other finished branches wait.
     red = await landing_service.latest_red(ctx.session, ctx.project.id) if args.base_repair else None
-    assignment = await ctx.runs.delegate(ctx.session, ctx.agent, target, args.title, args.instructions, task, effort=args.effort, train_id=red.id if red else None)
+    assignment = await ctx.runs.delegate(
+        ctx.session, ctx.agent, target, args.title, args.instructions, task, effort=args.effort, train_id=red.id if red else None,
+        finish_on_landing=args.finish_on_landing and not args.parallel and not args.base_repair,
+    )
     if args.risky:
         assignment.risky = True
         await ctx.session.commit()
@@ -247,6 +269,9 @@ async def delegate(ctx: ToolContext, args: DelegateArgs) -> str:
         state = f"{target.slug} has to wait for a free slot: {use}. Don't start further agents until one finishes."
     else:
         state = f"{use[0].upper()}{use[1:]}." + ("" if capacity.free else " That is the limit: don't start further agents until one finishes.")
+    if task and task.status in (TaskStatus.BACKLOG, TaskStatus.TODO):
+        # "queued" while the turn starts right away: a manager who moves the ticket itself undoes the move to in progress.
+        state += f" PlainBoard moves #{task.number} to in progress itself when the work starts."
     split = await board_service.split_hint(ctx.session, task) if task else ""
     repair = ""
     if args.base_repair:
@@ -291,7 +316,7 @@ async def cancel_assignment(ctx: ToolContext, args: AssignmentRef) -> str:
     return f"Assignment #{assignment.id} is not active ({assignment.status})."
 
 
-@tool("ask_agent", "Ask a teammate a question and wait for the answer (they answer from their own context).", AskArgs, roles=ALL)
+@tool("ask_agent", "Ask a teammate and wait for an answer.", AskArgs, roles=ALL)
 async def ask_agent(ctx: ToolContext, args: AskArgs) -> str:
     target = await agent_service.resolve(ctx.session, ctx.project.id, args.agent)
     await ctx.session.commit()  # don't hold a DB transaction while waiting
@@ -302,7 +327,7 @@ async def ask_agent(ctx: ToolContext, args: AskArgs) -> str:
     return target.name + (f" (after {round(waited / 60)} min)" if waited >= 90 else "") + f": {answer}"
 
 
-@tool("message_agent", "Tell a teammate something without waiting. It reaches them after their current step, or with their next turn. No answer comes back unless they send one; for a question use ask_agent.", MessageArgs, roles=ALL)
+@tool("message_agent", "Notify a teammate without waiting. For questions use ask_agent.", MessageArgs, roles=ALL)
 async def message_agent(ctx: ToolContext, args: MessageArgs) -> str:
     target = await agent_service.resolve(ctx.session, ctx.project.id, args.agent)
     await ctx.runs.message(ctx.session, ctx.agent, target, args.message)

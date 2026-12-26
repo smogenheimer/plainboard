@@ -1,7 +1,8 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { api, errorMessage } from "../../api/client";
+import { api, errorMessage, oidcError } from "../../api/client";
+import { allowAutomaticSignIn, pauseAutomaticSignIn } from "../../lib/automaticSignIn";
 import type { AuthStatus } from "../../api/queries";
 import { Button, Field, Input } from "../../components/ui";
 
@@ -23,7 +24,21 @@ export function AuthPage({ title, intro, children }: { title: string; intro?: Re
   );
 }
 
-export function Login() {
+export function BrowserLinkError({ code }: { code: string }) {
+  const { t } = useTranslation();
+  return (
+    <AuthPage title={t("auth.browserLinkTitle")}>
+      <p className="text-fg-2">{t(`auth.browserLinkErrors.${code}`, { defaultValue: t("auth.browserLinkErrors.unavailable") })}</p>
+      <a className="underline underline-offset-4" href="/">{t("auth.backToPlainBoard")}</a>
+    </AuthPage>
+  );
+}
+
+export function Login({ oidcMode, localAdminFallback, autoRedirect }: {
+  oidcMode?: AuthStatus["oidc_mode"];
+  localAdminFallback?: boolean;
+  autoRedirect?: boolean;
+}) {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const [username, setUsername] = useState("");
@@ -45,8 +60,17 @@ export function Login() {
     }
   };
 
-  return (
-    <AuthPage title={t("auth.signIn")}>
+  const redirecting = !!oidcMode && !!autoRedirect && !oidcError && allowAutomaticSignIn();
+  const started = useRef(false);
+  const providerStart = "/api/auth/oidc/start";
+  useEffect(() => {
+    if (!redirecting || started.current) return;
+    started.current = true;
+    pauseAutomaticSignIn();
+    window.location.replace(providerStart);
+  }, [redirecting]);
+
+  const passwordForm = (
       <form onSubmit={submit} className="space-y-4">
         <Field label={t("auth.username")}>
           <Input autoFocus autoComplete="username" autoCapitalize="none" spellCheck={false} value={username} onChange={(e) => setUsername(e.target.value)} />
@@ -59,6 +83,23 @@ export function Login() {
           {t("auth.signIn")}
         </Button>
       </form>
+  );
+
+  return (
+    <AuthPage title={t("auth.signIn")} intro={redirecting ? t("auth.redirectingOidc") : undefined}>
+      <OidcErrorText />
+      {oidcMode !== "native" && passwordForm}
+      {oidcMode && (
+        <Button className="w-full" onClick={() => window.location.assign(providerStart)}>
+          {t("auth.signInOidc")}
+        </Button>
+      )}
+      {oidcMode === "native" && localAdminFallback && (
+        <details className="space-y-3">
+          <summary className="cursor-pointer">{t("auth.localAdminSignIn")}</summary>
+          {passwordForm}
+        </details>
+      )}
     </AuthPage>
   );
 }
@@ -135,4 +176,11 @@ export function Logo({ className = "size-4" }: { className?: string }) {
       <rect x="11.1" y="2" width="3.4" height="5.2" />
     </svg>
   );
+}
+
+/** Why the last sign-in with the identity provider failed (the callback says so in the address), once. */
+export function OidcErrorText() {
+  const { t } = useTranslation();
+  if (!oidcError) return null;
+  return <p role="alert" className="text-you-fg">{t(`auth.oidcError.${oidcError}`, { defaultValue: t("auth.oidcError.failed") })}</p>;
 }

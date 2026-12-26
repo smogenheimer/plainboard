@@ -6,7 +6,10 @@ what goes on a train and what happens after its checks; nothing here needs an ag
 from __future__ import annotations
 
 import asyncio
+import copy
 import fnmatch
+import logging
+import shutil
 import time
 from pathlib import Path
 
@@ -15,7 +18,23 @@ from plainboard_protocol import SUMMARY_FILES, SUMMARY_SUBJECTS, BranchSummary, 
 from . import jobs
 from .workspace import WorkspaceError, config_args, git_env, run_cmd
 
-_locks: dict[str, asyncio.Lock] = {}
+log = logging.getLogger(__name__)
+
+
+class CloneLock(asyncio.Lock):
+    """Who works in a clone. ``wanted``: how many wait for it, so that what can wait gives way."""
+
+    wanted = 0
+
+    async def acquire(self) -> bool:
+        self.wanted += 1
+        try:
+            return await super().acquire()
+        finally:
+            self.wanted -= 1
+
+
+_locks: dict[str, CloneLock] = {}
 
 
 def trains_root() -> Path:
@@ -26,8 +45,8 @@ def folder(key: str) -> Path:
     return trains_root() / key
 
 
-def _lock(key: str) -> asyncio.Lock:
-    return _locks.setdefault(key, asyncio.Lock())
+def _lock(key: str) -> CloneLock:
+    return _locks.setdefault(key, CloneLock())
 
 
 class Git:
@@ -41,9 +60,17 @@ class Git:
     async def __call__(self, *args: str, timeout: float = 600) -> str:
         return await run_cmd(["git", *self.config, *args], cwd=self.cwd, env=self.env, timeout=timeout)
 
-    async def ok(self, *args: str) -> bool:
+    def writing_to(self, objects: Path) -> Git:
+        """The same clone, but new objects go to that folder instead of the clone."""
+        assert self.cwd is not None
+        objects.mkdir(parents=True, exist_ok=True)
+        other = copy.copy(self)
+        other.env = {**self.env, "GIT_OBJECT_DIRECTORY": str(objects), "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(self.cwd / ".git" / "objects")}
+        return other
+
+    async def ok(self, *args: str, timeout: float = 600) -> bool:
         try:
-            await self(*args)
+            await self(*args, timeout=timeout)
             return True
         except WorkspaceError:
             return False
@@ -71,6 +98,26 @@ async def branch_head(credentials: Credentials, remote: RepoSpec, branch: str) -
 
 
 CONFLICT_FILES_NAMED = 20
+WARM_DAYS = 7  # a build folder of a train's clone is kept this long, then built anew (it only grows)
+
+
+def warm_builds(where: Path, now: float | None = None) -> list[str]:
+    """The build folders at the top of a train's clone that stay between trains: those their tool marked as its cache
+    (``CACHEDIR.TAG``: cargo's target), so the check run builds incrementally instead of everything anew. The tool keeps
+    them right itself. One older than ``WARM_DAYS`` goes with the clean, so it does not grow without end."""
+    now = time.time() if now is None else now
+    keep = []
+    try:
+        children = [p for p in where.iterdir() if p.is_dir() and not p.is_symlink()]
+    except OSError:
+        return []
+    for child in children:
+        try:
+            if now - (child / "CACHEDIR.TAG").stat().st_mtime < WARM_DAYS * 86400:
+                keep.append(child.name)
+        except OSError:
+            continue
+    return sorted(keep)
 
 
 def _files(listing: str) -> list[str]:
@@ -110,7 +157,7 @@ async def assemble(spec: TrainSpec) -> TrainResult:
                 result.moved[branch] = tip  # its review approved another commit
         await git.ok("merge", "--abort")  # a half-finished merge of an earlier attempt
         await git("checkout", "-q", "-f", "-B", spec.branch, f"refs/remotes/origin/{base}")
-        await git("clean", "-q", "-fdx")
+        await _clean(where)
         base_sha = await git("rev-parse", "HEAD")
         busy = set(spec.busy_files)
         for branch in members:
@@ -118,7 +165,7 @@ async def assemble(spec: TrainSpec) -> TrainResult:
             ref = f"refs/remotes/origin/{branch}"
             if busy and busy & set(_files(await git("diff", "--name-only", "-z", f"{base_sha}...{ref}"))):
                 result.held.append(branch)
-            elif not await git.ok("merge", "-q", "--no-ff", "--no-edit", "-m", f"Land {branch}", ref):
+            elif not await git.ok("merge", "-q", "--no-ff", "--no-edit", "-m", merge_message(await _subjects(git, [ref])), ref):
                 unmerged = _files(await git("diff", "--name-only", "-z", "--diff-filter=U"))
                 if not await git.ok("merge", "--abort"):
                     await git("reset", "-q", "--hard", before)
@@ -136,8 +183,12 @@ async def assemble(spec: TrainSpec) -> TrainResult:
         if result.head_sha == base_sha:  # nothing new: nothing to check
             result.landed += list(result.merged)
             result.merged = {}
-        elif spec.github:
-            await git("push", "-q", "--force", "origin", f"HEAD:refs/heads/{spec.branch}")
+        elif spec.checked_heads is not None:
+            checked = set(spec.checked_heads).intersection(result.merged.values())
+            trees = (await git("rev-parse", "HEAD^{tree}", *(f"{sha}^{{tree}}" for sha in checked))).splitlines()
+            result.needs_quick_check = trees[0] not in trees[1:]
+        if spec.github and result.merged and not result.needs_quick_check:
+            await git("push", "-q", "--force", "origin", f"{result.head_sha}:refs/heads/{spec.branch}")
         return result
 
 
@@ -158,6 +209,9 @@ async def _summary(git: Git, before: str, after: str) -> BranchSummary:
     out = await git("log", "--no-merges", f"-n{SUMMARY_SUBJECTS}", "--format=%s", f"{before}..{after}")
     summary.subjects = [s.strip() for s in out.splitlines() if s.strip()]
     return summary
+async def _clean(where: Path) -> None:
+    keep = [f"--exclude=/{name}" for name in warm_builds(where)]
+    await run_cmd(["git", "clean", "-q", "-fdx", *keep], cwd=where, env={})
 
 
 async def start_check(spec: TrainCheckSpec) -> JobState:
@@ -166,7 +220,11 @@ async def start_check(spec: TrainCheckSpec) -> JobState:
     where = folder(spec.key)
     if not (where / ".git").exists():
         raise WorkspaceError("The train has not been assembled on this runner")
-    return await jobs.start(JobSpec(id=spec.id, command=spec.command, workspace=str(where), credentials=spec.credentials), cwd=where)
+    if spec.clean_head:
+        async with _lock(spec.key):
+            await run_cmd(["git", "checkout", "-q", "-f", "--detach", spec.clean_head], cwd=where, env={})
+            await _clean(where)
+    return await jobs.start(JobSpec(id=spec.id, command=spec.command, workspace=str(where), credentials=spec.credentials, env={"PLAINBOARD_BUILD": spec.id}), cwd=where)
 
 
 async def land(spec: TrainLandSpec) -> CheckResult:
@@ -227,11 +285,11 @@ async def restack(credentials: Credentials, remote: RepoSpec, key: str, base: st
     return moved
 
 
-async def _remove(git: Git, branches: dict[str, str]) -> None:
+async def _remove(git: Git, branches: dict[str, str], timeout: float = 600) -> None:
     """Remove landed branches from the remote. Only while a branch still points to the commit that
     landed: commits pushed to it since are not lost."""
     for branch, sha in branches.items():
-        await git.ok("push", "-q", f"--force-with-lease=refs/heads/{branch}:{sha}", "origin", f":refs/heads/{branch}")
+        await git.ok("push", "-q", f"--force-with-lease=refs/heads/{branch}:{sha}", "origin", f":refs/heads/{branch}", timeout=timeout)
 
 
 # Branches that stay whatever points at them: a repository keeps these on purpose.
@@ -243,12 +301,21 @@ KEPT_PREFIXES = ("release", "hotfix", "dependabot/")
 LANDED_SEARCH = 1000
 
 
+def _tidy_folder(where: Path) -> Path:
+    """What the tidy keeps in a clone: per head of a branch the commits of the base branch it was compared with."""
+    return where / ".git" / "plainboard-tidy"
+
+
 async def merged_how(git: Git, sha: str, tip: str) -> str:
     """How the content of a commit is on the base branch already, by content and not only by history:
     "ancestor" (its commits are there), "merged" (merging it into the base branch changes nothing) or
     "landed at <commit>" (at that commit of the base branch merging it changed nothing: it got there
     squashed, rebased or together with other branches, and the base branch went on since). Empty: it
-    has something of its own, or that is unclear."""
+    has something of its own, or that is unclear.
+
+    What merging a commit into a commit gives never changes, so a pair that was compared is not compared
+    again (``_tidy_folder``), also when the search was cut short. The merges' objects go to a folder that
+    is removed: in the clone nothing would refer to them, and enough of those stop git's own clean-up."""
     if await git.ok("merge-base", "--is-ancestor", sha, tip):
         return "ancestor"
     try:
@@ -256,14 +323,29 @@ async def merged_how(git: Git, sha: str, tip: str) -> str:
     except WorkspaceError:
         return ""  # no common history
     listed = await git("log", "--first-parent", f"--max-count={LANDED_SEARCH}", "--format=%H %T", f"{shared}..{tip}")
-    for index, line in enumerate(listed.splitlines()):
-        commit, _, tree = line.partition(" ")
-        try:
-            merged = (await git("merge-tree", "--write-tree", "--no-messages", commit, sha)).split()[0]
-        except (WorkspaceError, IndexError):
-            continue  # it conflicts with that state
-        if merged == tree.strip():
-            return "merged" if index == 0 else f"landed at {commit[:12]}"
+    assert git.cwd is not None
+    folder_ = _tidy_folder(git.cwd)
+    seen_file, objects = folder_ / "seen" / sha, folder_ / "objects"
+    seen_file.parent.mkdir(parents=True, exist_ok=True)
+    seen = set(seen_file.read_text().split()) if seen_file.exists() else set()
+    apart = git.writing_to(objects)
+    try:
+        with seen_file.open("a", buffering=1) as compared:
+            for index, line in enumerate(listed.splitlines()):
+                commit, _, tree = line.partition(" ")
+                if commit in seen:
+                    continue
+                try:
+                    merged = (await apart("merge-tree", "--write-tree", "--no-messages", commit, sha)).split()[0]
+                except (WorkspaceError, IndexError) as exc:
+                    if getattr(exc, "code", None) == 1:  # it conflicts with that state; anything else is no answer
+                        compared.write(commit + "\n")
+                    continue
+                if merged == tree.strip():
+                    return "merged" if index == 0 else f"landed at {commit[:12]}"
+                compared.write(commit + "\n")
+    finally:
+        shutil.rmtree(objects, ignore_errors=True)
     return ""
 
 
@@ -303,10 +385,12 @@ async def commit_log(spec: GitLogSpec) -> GitLogResult:
         span = head
         if spec.since and await git.ok("merge-base", "--is-ancestor", spec.since, head):
             span = f"{spec.since}..{head}"
-        out = await git("log", "--no-merges", f"-n{spec.limit}", f"--skip={skip}", "--format=%x1e%H%x1f%an%x1f%cI%x1f%B%x1f", "--numstat", "-M", span, timeout=300)
+        out = await git("log", "--no-merges", f"-n{spec.limit}", f"--skip={skip}", "--format=%x1e%H%x1f%P%x1f%an%x1f%cI%x1f%B%x1f", "--numstat", "-M", span, timeout=300)
+        mainline = set((await git("rev-list", "--first-parent", head, timeout=120)).split())  # made on the branch, not merged into it
         for record in (r for r in out.split("\x1e") if r.strip()):  # the output comes stripped, and \x1e counts as a space
-            sha, author, date, message, stats = (record.split("\x1f", 4) + [""] * 5)[:5]
-            commit = GitCommit(sha=sha.strip(), author=author, date=date, message=message.strip())
+            sha, parents, author, date, message, stats = (record.split("\x1f", 5) + [""] * 6)[:6]
+            sha = sha.strip()
+            commit = GitCommit(sha=sha, author=author, date=date, message=message.strip(), parents=parents.split(), mainline=sha in mainline)
             for line in stats.strip().splitlines():
                 added, _, rest = line.partition("\t")
                 deleted, _, path = rest.partition("\t")
@@ -425,6 +509,13 @@ async def present(spec: GitPresentSpec) -> GitPresentResult:
     return result
 
 
+# A tidy ends by itself before the app gives up on it (600 s): this long it looks for branches, then so long it
+# removes what it found (plus one push and one look at the remote). What is left is for the next one.
+TIDY_SECONDS = 240
+TIDY_REMOVE_SECONDS = 120
+TIDY_REFS = "refs/tidy/"  # its own copies of the remote's branches: a train fetches into refs/remotes/origin meanwhile
+
+
 async def tidy(spec: TidySpec) -> TidyResult:
     """Remove the branches whose content is all on the base branch already: what merging left behind,
     also squashed, rebased or inside another branch (``merged_how``). Only a name goes, never work: a
@@ -432,58 +523,171 @@ async def tidy(spec: TidySpec) -> TidyResult:
     (a branch just started or pushed), if it is the base or the default branch, has a name repositories
     keep on purpose, is named in ``spec.keep``, or, on GitHub, is protected or part of an open pull
     request. Branches with work of their own whose last commit is older than ``spec.stale_days`` are
-    named in the result, and stay."""
+    named in the result, and stay.
+
+    Trains go first: the clone's lock is held only to set the clone up and for each single removal."""
+    started = asyncio.get_running_loop().time()
+    alone = _lock(f"{spec.key}:tidy")  # one tidy of a clone at a time; no key of a clone has a colon
+    try:
+        async with asyncio.timeout_at(started + TIDY_SECONDS):
+            await alone.acquire()
+    except TimeoutError:
+        raise WorkspaceError("An earlier tidy of this repository is still running") from None
+    try:
+        return await _tidy(spec, started + TIDY_SECONDS)
+    finally:
+        alone.release()
+        if piled_up(spec.key):
+            task = asyncio.create_task(clear_loose(spec.key))
+            _background.add(task)
+            task.add_done_callback(_background.discard)
+
+
+async def _tidy(spec: TidySpec, until: float) -> TidyResult:
     where = folder(spec.key)
     url = spec.remote.url
-    async with _lock(spec.key):
-        where.mkdir(parents=True, exist_ok=True)
-        git = Git(spec.credentials, spec.remote, where)
-        if not (where / ".git").exists():
-            await git("init", "-q")
-            await git("remote", "add", "origin", url)
-        else:
-            await git("remote", "set-url", "origin", url)
-        heads = await remote_heads(git, url)
+    lock = _lock(spec.key)
+    gone: dict[str, TidyBranch] = {}
+    result = TidyResult()
+    searching = False
+    try:
+        async with asyncio.timeout_at(until):
+            async with lock:
+                git = await _clone(spec.credentials, spec.remote, where)
+            heads = await remote_heads(git, url)
+            try:
+                default = await default_branch(git, url)
+            except WorkspaceError:
+                default = ""  # a remote whose HEAD names no branch
+            base = spec.base or default
+            if base not in heads:
+                raise WorkspaceError(f"Base branch {base or '?'} not found on the remote")
+            keep = {base, default, *spec.keep, *KEPT_NAMES}  # whatever git says about them
+            if spec.github:
+                # A branch an open pull request comes from or is based on: the host would close it with the
+                # branch. And a protected one. If this cannot be read, nothing is removed.
+                listed = await run_cmd(
+                    ["gh", "api", "--paginate", f"repos/{spec.github}/pulls?state=open&per_page=100", "--jq", ".[] | .base.ref, .head.ref"], cwd=None, env=git.env, timeout=120
+                )
+                protected = await run_cmd(
+                    ["gh", "api", "--paginate", f"repos/{spec.github}/branches?protected=true&per_page=100", "--jq", ".[].name"], cwd=None, env=git.env, timeout=120
+                )
+                keep |= {line.strip() for line in (listed + "\n" + protected).splitlines() if line.strip()}
+            candidates = {name: sha for name, sha in sorted(heads.items()) if name not in keep and not name.startswith(KEPT_PREFIXES)}
+            await _forget_gone(git, {base, *candidates}, set(heads.values()))
+            await git("fetch", "-q", "--no-tags", "--no-write-fetch-head", url, *(f"+refs/heads/{name}:{TIDY_REFS}{name}" for name in (base, *candidates)))
+            tip = await git("rev-parse", f"{TIDY_REFS}{base}")
+            now = time.time()
+            young = now - spec.min_age_hours * 3600
+            stale = now - spec.stale_days * 86400
+            searching = True
+            for name, sha in candidates.items():
+                when = int(await git("show", "-s", "--format=%ct", sha))
+                if when > young or len(gone) >= spec.limit:
+                    continue
+                if how := await merged_how(git, sha, tip):
+                    gone[name] = TidyBranch(name=name, sha=sha, how=how)
+                elif when < stale:
+                    result.unmerged.append(TidyBranch(name=name, sha=sha, days=int((now - when) // 86400)))
+    except TimeoutError:
+        if not searching:
+            raise WorkspaceError(f"The branches could not be read within {TIDY_SECONDS} s") from None
+        result.complete = False
+    for name, branch in gone.items():
         try:
-            default = await default_branch(git, url)
+            async with asyncio.timeout_at(until + TIDY_REMOVE_SECONDS):
+                await lock.acquire()
+        except TimeoutError:
+            break
+        try:
+            await _remove(git, {name: branch.sha}, timeout=60)
+        finally:
+            lock.release()
+    left = await remote_heads(git, url) if gone else {}
+    result.removed = [b for name, b in gone.items() if name not in left]
+    result.deleted = [b.name for b in result.removed]
+    return result
+
+
+async def _forget_gone(git: Git, names: set[str], heads: set[str]) -> None:
+    """Drop what the tidy keeps in the clone for branches that are gone from the remote or have moved."""
+    assert git.cwd is not None
+    for ref in (await git("for-each-ref", "--format=%(refname)", TIDY_REFS)).splitlines():
+        if ref.removeprefix(TIDY_REFS) not in names:
+            await git("update-ref", "-d", ref)
+    shutil.rmtree(_tidy_folder(git.cwd) / "objects", ignore_errors=True)  # of one that was killed
+    for file in (_tidy_folder(git.cwd) / "seen").glob("*"):
+        if file.name not in heads:
+            file.unlink(missing_ok=True)
+
+
+LOOSE_OBJECTS = 6700  # git's own limit (gc.auto): with more that nothing refers to, its clean-up gives up
+CLEAR_EVERY = 6 * 3600
+_background: set[asyncio.Task[None]] = set()
+_cleared: dict[str, float] = {}  # clone -> when its loose objects were last cleared
+
+
+def piled_up(key: str) -> bool:
+    """Whether a clone has too many loose objects, estimated as git does it: from one of their 256 folders."""
+    if time.time() - _cleared.get(key, 0) < CLEAR_EVERY:
+        return False
+    try:
+        return sum(1 for _ in (folder(key) / ".git" / "objects" / "17").iterdir()) * 256 > LOOSE_OBJECTS
+    except OSError:
+        return False
+
+
+async def clear_loose(key: str) -> None:
+    """Remove the objects nothing refers to from a clone that has piled up too many, so that git's own clean-up
+    (``gc --auto``) works again. Only those older than a day: what a running train or check has made stays, and what
+    HEAD, a branch or the index leads to anyway. It gives way as soon as anybody wants the clone, and goes on
+    another time."""
+    where, lock = folder(key), _lock(key)
+    if lock.locked():
+        return
+    try:
+        async with lock:
+            work = asyncio.create_task(run_cmd(["git", "prune", "--expire=1.day.ago"], cwd=where, env={}, timeout=1800))
+            try:
+                while not work.done():
+                    if lock.wanted:
+                        return
+                    await asyncio.wait({work}, timeout=0.2)
+                await work
+            finally:
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+            (where / ".git" / "gc.log").unlink(missing_ok=True)  # git waits a day after it gave up
+            _cleared[key] = time.time()
+    except (WorkspaceError, OSError) as exc:
+        log.warning("The loose objects of %s were not cleared: %s", key, exc)
+
+
+def merge_message(subjects: list[str]) -> str:
+    """What PlainBoard's merge commits (and the pull requests whose merge may write one) are called: what the
+    branches change, by their head commits' subjects. Never the branch names: they can name tickets and agents."""
+    subjects = [s for s in subjects if s]
+    if len(subjects) == 1:
+        return f"Merge: {subjects[0]}"[:250]
+    return f"Merge {len(subjects)} changes" if subjects else "Merge changes"
+
+
+async def _subjects(git: Git, refs: list[str]) -> list[str]:
+    out = []
+    for ref in refs:
+        try:
+            out.append((await git("log", "-1", "--format=%s", ref)).strip())
         except WorkspaceError:
-            default = ""  # a remote whose HEAD names no branch
-        base = spec.base or default
-        if base not in heads:
-            raise WorkspaceError(f"Base branch {base or '?'} not found on the remote")
-        keep = {base, default, *spec.keep, *KEPT_NAMES}  # whatever git says about them
-        if spec.github:
-            # A branch an open pull request comes from or is based on: the host would close it with the
-            # branch. And a protected one. If this cannot be read, nothing is removed.
-            listed = await run_cmd(
-                ["gh", "api", "--paginate", f"repos/{spec.github}/pulls?state=open&per_page=100", "--jq", ".[] | .base.ref, .head.ref"], cwd=None, env=git.env, timeout=120
-            )
-            protected = await run_cmd(
-                ["gh", "api", "--paginate", f"repos/{spec.github}/branches?protected=true&per_page=100", "--jq", ".[].name"], cwd=None, env=git.env, timeout=120
-            )
-            keep |= {line.strip() for line in (listed + "\n" + protected).splitlines() if line.strip()}
-        candidates = {name: sha for name, sha in sorted(heads.items()) if name not in keep and not name.startswith(KEPT_PREFIXES)}
-        refs = [f"+refs/heads/{name}:refs/remotes/origin/{name}" for name in (base, *candidates)]
-        await git("fetch", "-q", "--no-tags", "origin", *refs)
-        tip = f"refs/remotes/origin/{base}"
-        now = time.time()
-        young = now - spec.min_age_hours * 3600
-        stale = now - spec.stale_days * 86400
-        gone: dict[str, TidyBranch] = {}
-        result = TidyResult()
-        for name, sha in candidates.items():
-            when = int(await git("show", "-s", "--format=%ct", sha))
-            if when > young or len(gone) >= spec.limit:
-                continue
-            if how := await merged_how(git, sha, tip):
-                gone[name] = TidyBranch(name=name, sha=sha, how=how)
-            elif when < stale:
-                result.unmerged.append(TidyBranch(name=name, sha=sha, days=int((now - when) // 86400)))
-        await _remove(git, {name: b.sha for name, b in gone.items()})
-        left = await remote_heads(git, url) if gone else {}
-        result.removed = [b for name, b in gone.items() if name not in left]
-        result.deleted = [b.name for b in result.removed]
-        return result
+            out.append("")
+    return out
+
+
+async def subjects(credentials: Credentials, remote: RepoSpec, key: str, shas: list[str]) -> list[str]:
+    """The subjects of these commits in the clone ("" for one it does not have)."""
+    where = folder(key)
+    if not (where / ".git").exists():
+        return ["" for _ in shas]
+    return await _subjects(Git(credentials, remote, where), shas)
 
 
 async def delete_branches(credentials: Credentials, remote: RepoSpec, key: str, branches: dict[str, str]) -> None:

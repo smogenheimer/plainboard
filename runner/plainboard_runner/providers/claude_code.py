@@ -21,7 +21,7 @@ import tempfile
 import time
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
 from claude_agent_sdk import (
@@ -63,7 +63,7 @@ from plainboard_protocol import (
     UsageEvent,
 )
 
-from .. import notices, signins
+from .. import claude_cli, notices, signins
 from ..config import TOOL_RESULT_PREVIEW_CHARS
 from ..signins import SIGN_INS
 from ..read_only import allowed as read_only_command
@@ -100,44 +100,6 @@ SYNTHETIC_MODEL = "<synthetic>"
 SESSION_TAIL_BYTES = 256 * 1024
 # One CLI message holds a whole tool result; a screenshot the agent reads easily exceeds the SDK's 1 MB default.
 MAX_MESSAGE_BYTES = 64 * 1024 * 1024
-# Linux caps one command-line argument at 128 KiB (MAX_ARG_STRLEN): a system prompt passed inline as
-# --system-prompt above that fails the start with "[Errno 7] Argument list too long". Longer ones go
-# to Claude Code as a file.
-INLINE_PROMPT_BYTES = 100 * 1024
-PROMPT_FILE_KEEP_SECONDS = 24 * 3600  # Claude Code reads the file when it starts: older ones are left over
-
-
-def prompt_file(text: str) -> Path:
-    """The system prompt in a file, named by its content: the same prompt is written once."""
-    folder = Path(tempfile.gettempdir()) / "plainboard-prompts"
-    folder.mkdir(parents=True, exist_ok=True)
-    path = folder / f"{hashlib.sha256(text.encode()).hexdigest()[:32]}.md"
-    # Every change of a long prompt (a note, a member) writes a new file: the old ones go after a day.
-    old = time.time() - PROMPT_FILE_KEEP_SECONDS
-    for left in folder.iterdir():
-        with contextlib.suppress(OSError):
-            if left != path and left.stat().st_mtime < old:
-                left.unlink()
-    if not path.exists():
-        part = path.with_suffix(f".{os.getpid()}.part")
-        part.write_text(text, encoding="utf-8")
-        part.replace(path)
-    else:
-        os.utime(path)  # in use again: no other turn's clean-up may take it now
-    return path
-
-
-def system_prompt_option(text: str, preset: bool) -> tuple[Any, dict[str, str | None]]:
-    """``system_prompt`` for ClaudeAgentOptions and the extra CLI arguments it needs: inline while it
-    fits in one argument, else from a file (--system-prompt-file, --append-system-prompt-file)."""
-    if len(text.encode()) <= INLINE_PROMPT_BYTES:
-        return ({"type": "preset", "preset": "claude_code", "append": text} if preset else text), {}
-    path = str(prompt_file(text))
-    if preset:
-        return {"type": "preset", "preset": "claude_code"}, {"append-system-prompt-file": path}
-    return {"type": "file", "path": path}, {}
-
-
 NOTICE_GRACE_SECONDS = 60
 NOTICE_CHECK_SECONDS = 5
 # Background work of Claude Code that reports back when it is done. A shell or a monitor may never end.
@@ -154,14 +116,27 @@ SLOW_TOOL_SECONDS = 120
 TIMED_TOOLS = ("start_job", "wait_job", "ask_agent")
 
 MODELS = [
+    ModelInfo(id="claude-opus-5-6", label="Claude Opus 5.6", tier="large"),
+    ModelInfo(id="claude-sonnet-5-6", label="Claude Sonnet 5.6", tier="medium"),
     ModelInfo(id="claude-opus-5-5", label="Claude Opus 5.5", tier="large"),
     ModelInfo(id="claude-sonnet-5-5", label="Claude Sonnet 5.5", tier="medium"),
     ModelInfo(id="claude-haiku-5-5", label="Claude Haiku 5.5", tier="small"),
     ModelInfo(id="claude-fable-5-2", label="Claude Fable 5.2", tier="xlarge"),
     ModelInfo(id="claude-fable-5-1", label="Claude Fable 5.1", tier="xlarge"),
+    # Claude Code's further models, newest first, after the ones above: the first of a size class is its
+    # default. Mythos needs an account cleared for it; one that is not gets the API's error, no other model.
+    ModelInfo(id="claude-mythos-5-2", label="Claude Mythos 5.2", tier="xlarge"),
+    ModelInfo(id="claude-mythos-5-1", label="Claude Mythos 5.1", tier="xlarge"),
+    ModelInfo(id="claude-fable-5", label="Claude Fable 5", tier="xlarge"),
+    ModelInfo(id="claude-opus-5", label="Claude Opus 5", tier="large"),
+    ModelInfo(id="claude-sonnet-5", label="Claude Sonnet 5", tier="medium"),
+    ModelInfo(id="claude-opus-4-8", label="Claude Opus 4.8", tier="large"),
+    ModelInfo(id="claude-opus-4-7", label="Claude Opus 4.7", tier="large"),
+    ModelInfo(id="claude-opus-4-6", label="Claude Opus 4.6", tier="large"),
+    ModelInfo(id="claude-haiku-4-5", label="Claude Haiku 4.5", tier="small"),
 ]
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
-TIER_HINTS = {"fable": "xlarge", "opus": "large", "sonnet": "medium", "haiku": "small"}
+TIER_HINTS = {"mythos": "xlarge", "fable": "xlarge", "opus": "large", "sonnet": "medium", "haiku": "small"}
 CLI_MODELS_TTL_SECONDS = 3600  # how long Claude Code's own list of models (cli_models) is kept
 # What Claude Code says when a turn is turned away because a plan limit is used up, e.g. "You've hit
 # your 5-hour limit · resets 7:10pm (UTC)", or in older versions "Claude AI usage limit reached|<unix time>".
@@ -790,10 +765,12 @@ class EventMapper:
                 return events
             for block in message.content:
                 if isinstance(block, ToolResultBlock):
+                    text = _tool_result_text(block.content)
                     events.append(
                         ToolResultEvent(
                             tool_use_id=block.tool_use_id,
-                            content=_tool_result_text(block.content)[:TOOL_RESULT_PREVIEW_CHARS],
+                            content=text[:TOOL_RESULT_PREVIEW_CHARS],
+                            output_chars=len(text),
                             is_error=bool(block.is_error),
                         )
                     )
@@ -861,39 +838,67 @@ async def _started(options: Callable[[], ClaudeAgentOptions], run_id: str) -> As
     raise ProviderError(f"Claude Code did not start within {seconds} s, twice; the host is probably overloaded. The turn can simply be tried again.")
 
 
+@contextlib.contextmanager
+def prompt_file(text: str) -> Iterator[str]:
+    """The system prompt as a file for the CLI: one argv argument may hold at most 128 KiB (Linux MAX_ARG_STRLEN)."""
+    with tempfile.TemporaryDirectory(prefix="plainboard-prompt-") as folder:
+        path = Path(folder) / "system-prompt.md"
+        path.write_text(text, encoding="utf-8")
+        yield str(path)
+
+
+async def server_models(cli_path: str | None = None) -> list[Any]:
+    """The ``models`` of Claude Code's initialize answer, from a start without a sign-in in an empty home: no
+    account is touched, no token used. ``cli_path``: a Claude Code other than the one claude-agent-sdk brings."""
+    with tempfile.TemporaryDirectory(prefix="plainboard-claude-models-") as home:
+        env = {"HOME": home, "CLAUDE_CONFIG_DIR": str(Path(home) / ".claude"), "ANTHROPIC_API_KEY": "", "CLAUDE_CODE_OAUTH_TOKEN": "", "ANTHROPIC_AUTH_TOKEN": ""}
+        async with ClaudeSDKClient(ClaudeAgentOptions(tools=[], setting_sources=[], cwd=home, env=env, cli_path=cli_path)) as client:
+            info = await client.get_server_info() or {}
+    return [m for m in info.get("models") or [] if isinstance(m, dict)]
+
+
+async def _with_images(spec: CompletionSpec) -> AsyncIterator[dict[str, Any]]:
+    images = [{"type": "image", "source": {"type": "base64", "media_type": i.media_type, "data": i.data}} for i in spec.images]
+    yield {"type": "user", "message": {"role": "user", "content": [*images, {"type": "text", "text": spec.prompt}]}, "parent_tool_use_id": None}
+
+
 class ClaudeCodeProvider(Provider):
     name = "claude_code"
+    sees_images = True
 
     def __init__(self) -> None:
         self._plans: dict[str, tuple[float, str | None, str | None]] = {}  # sign-in -> (when, subscription, tier)
         self._logins: dict[str, ClaudeLogin] = {}  # people's own sign-ins, by account key
         self._listed: tuple[float, list[ModelInfo], list[str]] = (float("-inf"), [], [])  # Claude Code's own list (cli_models); never read yet
         self._listing: asyncio.Task[None] | None = None
+        self._listed_from: str | None = None  # the Claude Code it came from (claude_cli.binary)
 
     def info(self) -> ProviderInfo:
         _when, models, efforts = self._listed
         return ProviderInfo(name=self.name, label="Claude Agent", models=[*MODELS, *models], efforts=merge_efforts(EFFORTS, efforts))
 
     async def catalog(self) -> ProviderInfo:
-        """With the models of Claude Code's own list, asked again in the background once it is an hour old."""
-        if time.monotonic() - self._listed[0] > CLI_MODELS_TTL_SECONDS and not (self._listing and not self._listing.done()):
+        """With the models of Claude Code's own list, asked again in the background once it is an hour old
+        or a newer Claude Code came (claude_cli)."""
+        stale = time.monotonic() - self._listed[0] > CLI_MODELS_TTL_SECONDS or self._listed_from != claude_cli.binary()
+        if stale and not (self._listing and not self._listing.done()):
             self._listing = asyncio.create_task(self._list())
         return self.info()
 
     async def _list(self) -> None:
+        self._listed_from = claude_cli.binary()
         try:
-            self._listed = (time.monotonic(), *await self._cli_models())
+            models, efforts = await self._cli_models()
+            # A model Claude Code no longer lists stays offered: agents may be set to it.
+            kept = [m for m in self._listed[1] if m.id not in {n.id for n in models}]
+            self._listed = (time.monotonic(), [*models, *kept], merge_efforts(efforts, self._listed[2]))
         except Exception as exc:
             log.info("Claude Code's list of models could not be read: %s", str(exc)[:200])
             self._listed = (time.monotonic() - CLI_MODELS_TTL_SECONDS + 300, self._listed[1], self._listed[2])  # again in 5 minutes
 
     async def _cli_models(self) -> tuple[list[ModelInfo], list[str]]:
-        """Claude Code's list, from a start without a sign-in in an empty home: no account is touched, no token used."""
-        with tempfile.TemporaryDirectory(prefix="plainboard-claude-models-") as home:
-            env = {"HOME": home, "CLAUDE_CONFIG_DIR": str(Path(home) / ".claude"), "ANTHROPIC_API_KEY": "", "CLAUDE_CODE_OAUTH_TOKEN": "", "ANTHROPIC_AUTH_TOKEN": ""}
-            async with ClaudeSDKClient(ClaudeAgentOptions(tools=[], setting_sources=[], cwd=home, env=env)) as client:
-                info = await client.get_server_info() or {}
-        return cli_models(info.get("models"))
+        """Claude Code's list (that of the Claude Code new runs use, claude_cli)."""
+        return cli_models(await server_models(claude_cli.binary()))
 
     def auth_env(self, creds: Credentials, model: str = "", home: Path | None = None) -> dict[str, str]:
         """What tells Claude Code where the model is and how to sign in. ``model``: what the request
@@ -922,9 +927,18 @@ class ClaudeCodeProvider(Provider):
         return workspace / ".claude" / "skills" if spec.toolset == "full" else None
 
     def _options(
-        self, spec: RunSpec, bridge: ToolBridge, stderr_tail: collections.deque[str], background: BackgroundWork | None = None, home: Path | None = None
+        self,
+        spec: RunSpec,
+        bridge: ToolBridge,
+        stderr_tail: collections.deque[str],
+        background: BackgroundWork | None = None,
+        home: Path | None = None,
+        *,
+        system_prompt_file: str,
     ) -> ClaudeAgentOptions:
         env = {**tool_env(spec.credentials), **self.auth_env(spec.credentials, spec.model, home), **spec.env}
+        # Read can page by offset/limit. A smaller Bash window would also cut failed commands.
+        env.setdefault("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS", os.environ.get("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS", "8000"))
         mcp_servers: dict[str, Any] = {s.name: external_mcp_config(s) for s in spec.mcp_servers if s.name != MCP_SERVER_NAME}
         mcp_servers[MCP_SERVER_NAME] = build_mcp_server(bridge)
         timer = ToolTimer()
@@ -935,6 +949,7 @@ class ClaudeCodeProvider(Provider):
             hooks["Stop"] = [HookMatcher(hooks=[background.stop_hook])]
         allowed = [f"mcp__{MCP_SERVER_NAME}__{t.name}" for t in bridge.tools] + [f"mcp__{name}" for name in mcp_servers if name != MCP_SERVER_NAME]
         common: dict[str, Any] = dict(
+            cli_path=claude_cli.binary(),
             model=spec.model,
             cwd=str(bridge.workspace),
             env=env,
@@ -952,37 +967,35 @@ class ClaudeCodeProvider(Provider):
         )
         if spec.effort:
             common["effort"] = spec.effort
-        full = spec.toolset == "full"
-        system_prompt, extra_args = system_prompt_option(spec.system_prompt, preset=full)
-        if extra_args:
-            common["extra_args"] = extra_args
-        if full:
+        if spec.toolset == "full":
             return ClaudeAgentOptions(
                 tools={"type": "preset", "preset": "claude_code"},
-                system_prompt=system_prompt,
+                system_prompt={"type": "preset", "preset": "claude_code"},
+                extra_args={"append-system-prompt-file": system_prompt_file},
                 setting_sources=["project"],
                 **common,
             )
         return ClaudeAgentOptions(
             tools=[] if spec.toolset == "none" else READ_TOOLSET_BUILTINS if spec.toolset == "read" else BOARD_TOOLSET_BUILTINS,
-            system_prompt=system_prompt,
+            system_prompt={"type": "file", "path": system_prompt_file},
             setting_sources=[],
             **common,
         )
 
     async def run(self, spec: RunSpec, bridge: ToolBridge) -> AsyncIterator[RunEvent]:
-        async with self._home(spec.credentials) as home:
-            async for event in self._run(spec, bridge, home):
-                yield event
+        with prompt_file(spec.system_prompt) as system_prompt_file:
+            async with self._home(spec.credentials) as home:
+                async for event in self._run(spec, bridge, home, system_prompt_file):
+                    yield event
 
-    async def _run(self, spec: RunSpec, bridge: ToolBridge, home: Path | None) -> AsyncIterator[RunEvent]:
+    async def _run(self, spec: RunSpec, bridge: ToolBridge, home: Path | None, system_prompt_file: str) -> AsyncIterator[RunEvent]:
         stderr_tail: collections.deque[str] = collections.deque(maxlen=30)
         mapper = EventMapper()
         background = BackgroundWork(spec.run_id)
         got_result = False
         paused: ResultEvent | None = None  # an end that only paused the turn; the result if nothing follows
         try:
-            async with _started(lambda: self._options(spec, bridge, stderr_tail, background, home), spec.run_id) as client:
+            async with _started(lambda: self._options(spec, bridge, stderr_tail, background, home, system_prompt_file=system_prompt_file), spec.run_id) as client:
                 watch = UrgentNoticeWatch(client, spec.run_id)
                 watchers = [asyncio.create_task(watch.watch()), asyncio.create_task(background.watch(client))]
                 try:
@@ -1036,7 +1049,7 @@ class ClaudeCodeProvider(Provider):
             return await self._limits_of_a_turn(credentials, home)
 
     async def _usage(self, credentials: Credentials, home: Path | None = None) -> list[LimitWindow]:
-        options = ClaudeAgentOptions(tools=[], setting_sources=[], cwd="/tmp", env=self.auth_env(credentials, home=home))
+        options = ClaudeAgentOptions(tools=[], setting_sources=[], cwd="/tmp", env=self.auth_env(credentials, home=home), cli_path=claude_cli.binary())
         async with ClaudeSDKClient(options) as client:
             # Claude Code's usage request has no public method in the SDK yet.
             answer = await client._query._send_control_request({"subtype": "get_usage", "skip_behaviors": True}, timeout=20)
@@ -1092,8 +1105,9 @@ class ClaudeCodeProvider(Provider):
         is shows them: one word to the small model, a few tokens. Without this, a subscription
         that no agent is running on keeps the numbers of its last turn for days."""
         options = ClaudeAgentOptions(
-            model=PROBE_MODEL, tools=[], system_prompt="Reply with the single word: ok", setting_sources=[], max_turns=1, cwd="/tmp", env=self.auth_env(credentials, home=home)
-        )
+            model=PROBE_MODEL, tools=[], system_prompt="Reply with the single word: ok", setting_sources=[], max_turns=1, cwd="/tmp", env=self.auth_env(credentials, home=home),
+            cli_path=claude_cli.binary(),
+        )  # fmt: skip
         windows: dict[str, LimitWindow] = {}
         covers: set[str] = set()
 
@@ -1112,27 +1126,29 @@ class ClaudeCodeProvider(Provider):
         return list(windows.values()), sorted(covers)
 
     async def complete(self, spec: CompletionSpec) -> CompletionResult:
-        async with self._home(spec.credentials) as home:
-            return await self._complete(spec, home)
+        with prompt_file(spec.system_prompt) as system_prompt_file:
+            async with self._home(spec.credentials) as home:
+                return await self._complete(spec, home, system_prompt_file)
 
-    async def _complete(self, spec: CompletionSpec, home: Path | None) -> CompletionResult:
+    async def _complete(self, spec: CompletionSpec, home: Path | None, system_prompt_file: str) -> CompletionResult:
         stderr_tail: collections.deque[str] = collections.deque(maxlen=30)
         options = ClaudeAgentOptions(
             model=spec.model,
             tools=[],
-            system_prompt=spec.system_prompt,
+            system_prompt={"type": "file", "path": system_prompt_file},
             setting_sources=[],
             max_turns=1,
             cwd="/tmp",
             env=self.auth_env(spec.credentials, spec.model, home),
             stderr=stderr_tail.append,
+            cli_path=claude_cli.binary(),
             **({"effort": spec.effort} if spec.effort else {}),
         )
         texts: list[str] = []
         result: ResultMessage | None = None
         try:
             async with ClaudeSDKClient(options=options) as client:
-                await client.query(spec.prompt)
+                await client.query(_with_images(spec) if spec.images else spec.prompt)
                 async for message in client.receive_response():
                     if isinstance(message, AssistantMessage):
                         texts.extend(b.text for b in message.content if isinstance(b, TextBlock))

@@ -7,8 +7,12 @@ import {
   BookOpen,
   CalendarClock,
   Flag,
+  CircleDot,
   FolderKanban,
   GitMerge,
+  Headset,
+  Inbox,
+  LayoutDashboard,
   Lightbulb,
   MessageSquare,
   NotebookPen,
@@ -17,6 +21,7 @@ import {
   Settings,
   SlidersHorizontal,
   Users,
+  Zap,
 } from "lucide-react";
 import {
   lazy,
@@ -30,13 +35,17 @@ import {
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { agentControls } from "../../lib/agentControls";
 import { useProjectEvents } from "../../api/events";
 import {
   useAccounts,
   useAgents,
+  useDashboards,
+  useIssueCount,
   useMe,
   useMeta,
   useProjects,
+  useSignalCounts,
 } from "../../api/queries";
 import type { Agent, Project } from "../../api/types";
 import { Button, EmptyState, IconButton, Spinner } from "../../components/ui";
@@ -68,28 +77,38 @@ import { seedChat } from "../../lib/drafts";
 // Rarely used views and dialogs load on first use (own chunks), keeping the first load small.
 const BrowserView = lazy(() => import("../browser/BrowserView").then((m) => ({ default: m.BrowserView })));
 const NotesView = lazy(() => import("../notes/NotesView").then((m) => ({ default: m.NotesView })));
+const SignalsView = lazy(() => import("../signals/SignalsView").then((m) => ({ default: m.SignalsView })));
 const ProjectWizard = lazy(() => import("../onboarding/ProjectWizard").then((m) => ({ default: m.ProjectWizard })));
 const ProjectSettings = lazy(() => import("../projects/ProjectSettings").then((m) => ({ default: m.ProjectSettings })));
+const ActionsView = lazy(() => import("../actions/ActionsView").then((m) => ({ default: m.ActionsView })));
 const SchedulesView = lazy(() => import("../schedules/SchedulesView").then((m) => ({ default: m.SchedulesView })));
 const SettingsDialog = lazy(() => import("../settings/SettingsDialog").then((m) => ({ default: m.SettingsDialog })));
 const FlowView = lazy(() => import("../flow/FlowView").then((m) => ({ default: m.FlowView })));
+const DashboardsView = lazy(() => import("../dashboards/DashboardsView").then((m) => ({ default: m.DashboardsView })));
 const StatsView = lazy(() => import("../stats/StatsView").then((m) => ({ default: m.StatsView })));
 const IdeasView = lazy(() => import("../ideas/IdeasView").then((m) => ({ default: m.IdeasView })));
 const DocsView = lazy(() => import("../docs/DocsView").then((m) => ({ default: m.DocsView })));
 const EpicsView = lazy(() => import("../epics/EpicsView").then((m) => ({ default: m.EpicsView })));
+const SupportView = lazy(() => import("../support/SupportView").then((m) => ({ default: m.SupportView })));
+const IssuesView = lazy(() => import("../issues/IssuesView").then((m) => ({ default: m.IssuesView })));
 const TeamView = lazy(() => import("../team/TeamView").then((m) => ({ default: m.TeamView })));
 
 export type View =
   | "board"
   | "epics"
   | "ideas"
+  | "issues"
   | "chat"
   | "team"
+  | "support"
   | "notes"
+  | "signals"
   | "docs"
   | "schedules"
+  | "actions"
   | "browser"
   | "stats"
+  | "dashboards"
   | "flow"
   | "project";
 
@@ -98,22 +117,28 @@ const VIEWS: { id: View; icon: (cls: string) => ReactNode }[] = [
   { id: "epics", icon: (c) => <Flag className={c} /> },
   { id: "chat", icon: (c) => <MessageSquare className={c} /> },
   { id: "ideas", icon: (c) => <Lightbulb className={c} /> },
+  { id: "issues", icon: (c) => <CircleDot className={c} /> },
   { id: "flow", icon: (c) => <GitMerge className={c} /> },
+  { id: "dashboards", icon: (c) => <LayoutDashboard className={c} /> },
   { id: "team", icon: (c) => <Users className={c} /> },
+  // Agents that answer questions from outside (#253): their own place, apart from the team.
+  { id: "support", icon: (c) => <Headset className={c} /> },
   { id: "notes", icon: (c) => <NotebookPen className={c} /> },
+  { id: "signals", icon: (c) => <Inbox className={c} /> },
   { id: "docs", icon: (c) => <BookOpen className={c} /> },
   { id: "schedules", icon: (c) => <CalendarClock className={c} /> },
+  { id: "actions", icon: (c) => <Zap className={c} /> },
   { id: "browser", icon: (c) => <AppWindow className={c} /> },
   { id: "stats", icon: (c) => <BarChart3 className={c} /> },
   // The project's own settings, with its tools (MCP servers): for its owners; a member sees its own part.
   { id: "project", icon: (c) => <SlidersHorizontal className={c} /> },
 ];
 /** The main navigation: daily work, in the sidebar and as the phone's tabs. */
-const MAIN: View[] = ["board", "epics", "chat", "ideas", "flow", "team"];
+const MAIN: View[] = ["board", "epics", "chat", "ideas", "issues", "flow", "dashboards", "team"];
 /** On phones the tabs have room for four views and the search: the team moves to the "…" menu. */
 const PHONE_MAIN: View[] = ["board", "chat", "ideas", "flow"];
-/** The rest: in the "…" menu at the project name and in the palette (Ctrl+K). */
-const RARE: View[] = ["notes", "docs", "schedules", "browser", "stats", "project"];
+/** The rest, support included: in the "…" menu at the project name and in the palette (Ctrl+K). */
+const RARE: View[] = ["support", "notes", "signals", "docs", "schedules", "actions", "browser", "stats", "project"];
 
 /** A link from outside (Telegram, #25): ?project=<id>&task=<id> opens that project and that ticket once. */
 const linked = (() => {
@@ -277,7 +302,8 @@ function StatusHints({
   const meta = useMeta();
   const accounts = useAccounts();
   const admin = !!useMe()?.is_admin;
-  const runnerDown = meta.data && !meta.data.runner_ok;
+  if (!meta.data || meta.data.runnerless) return null;
+  const runnerDown = !meta.data.runner_ok;
   const noCredentials =
     !runnerDown && accounts.data && !accounts.data.some((a) => a.enabled);
   if (!runnerDown && !noCredentials) return null;
@@ -379,18 +405,23 @@ function ProjectWorkspace({
   const [storedView, setView] = useStored<View>("plainboard.view", "board");
   const owner = project.role === "owner";
   const settings = owner || project.role === "member"; // a member's part: giving the project an own subscription
-  const views = VIEWS.filter((v) => v.id !== "project" || settings);
+  const agents = useAgents(project.id);
+  const runnerless = useMeta().data?.runnerless;
+  // A doc site's own agent is configured separately from the project team.
+  const visibleAgents = useMemo(() => agents.data?.filter((a) => !a.doc_site_id) ?? NO_AGENTS, [agents.data]);
+  const { chatAvailable: agentChatAvailable, showRunningNow } = agentControls(runnerless, visibleAgents);
+  const views = VIEWS.filter((v) => ((v.id !== "project" && v.id !== "support") || settings) && (v.id !== "chat" || agentChatAvailable));
   const view = views.some((v) => v.id === storedView) ? storedView : "board";
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [lookOpen, setLookOpen] = useState(false);
   const [noteRequest, setNoteRequest] = useState<{ id?: number; n: number }>({ n: 0 });
   const [ideaRequest, setIdeaRequest] = useState<{ id: number; n: number }>();
+  const [issueRequest, setIssueRequest] = useState<{ id: number; n: number }>();
   const [docRequest, setDocRequest] = useState<{ pageId: number; n: number }>();
   const [panelOpen, setPanelOpen] = useStored<boolean>(
     "plainboard.chatOpen",
     true,
   );
-  const agents = useAgents(project.id);
   const [chatAgentId, setChatAgentId] = useStored<number | null>(
     `plainboard.chatAgent.${project.id}`,
     null,
@@ -411,17 +442,22 @@ function ProjectWorkspace({
   });
   useProjectEvents(project.id);
 
-  // A doc site's own agent (#118) is set up in the site's settings: not in the team, the board or the agent choices.
-  const visibleAgents = useMemo(() => agents.data?.filter((a) => !a.doc_site_id) ?? NO_AGENTS, [agents.data]);
   const manager = agents.data?.find((a) => a.is_manager);
   const chatAgent = agents.data?.find((a) => a.id === chatAgentId) ?? manager;
   const activeChatId = chatAgent?.id ?? null;
+  const panelAvailable = agentChatAvailable && isDesktop && view !== "chat" && activeChatId !== null;
 
   const agentById = useCallback(
     (id: number | null | undefined) => agents.data?.find((a) => a.id === id),
     [agents.data],
   );
   const previews = useActivePreviews(project.id, agents.data ?? NO_AGENTS);
+  // Signals waiting in the inbox: a small number at its menu entry, nothing while it is empty.
+  const signalCounts = useSignalCounts(project.id);
+  const signalCount = Object.values(signalCounts.data ?? {}).reduce((sum, n) => sum + (n ?? 0), 0);
+  // Opening an issue leaves it in the shared triage queue.
+  const issueCount = useIssueCount(project.id).data;
+  const pendingIssues = issueCount?.attention ?? 0;
   const api: ShellApi = useMemo(
     () => ({
       project,
@@ -431,13 +467,15 @@ function ProjectWorkspace({
       agentById,
       previews,
       openChat: (id, text) => {
+        if (!agentChatAvailable) return;
         if (text) seedChat(id, text);
         setChatAgentId(id);
         if (isDesktop && view !== "chat") setPanelOpen(true);
         else setView("chat");
       },
+      chat: agentChatAvailable,
       panel: {
-        available: isDesktop && view !== "chat" && activeChatId !== null,
+        available: panelAvailable,
         open: panelOpen,
         toggle: () => setPanelOpen(!panelOpen),
       },
@@ -445,6 +483,10 @@ function ProjectWorkspace({
       openIdea: (id) => {
         setIdeaRequest((last) => ({ id, n: (last?.n ?? 0) + 1 }));
         setView("ideas");
+      },
+      openIssue: (id) => {
+        setIssueRequest((last) => ({ id, n: (last?.n ?? 0) + 1 }));
+        setView("issues");
       },
       openSettings,
       openProjectSettings: (section) => {
@@ -465,7 +507,8 @@ function ProjectWorkspace({
       setChatAgentId,
       isDesktop,
       view,
-      activeChatId,
+      agentChatAvailable,
+      panelAvailable,
       panelOpen,
       setPanelOpen,
       setView,
@@ -488,11 +531,23 @@ function ProjectWorkspace({
     label: t(`nav.${id}`),
     icon: VIEWS.find((v) => v.id === id)!.icon,
     marked: marked(id),
+    count: id === "signals" ? signalCount : id === "issues" ? pendingIssues : undefined,
   });
   const reachable = views.map((v) => v.id);
-  const rare = [...(isDesktop ? [] : MAIN.filter((id) => !PHONE_MAIN.includes(id))), ...RARE].filter((id) => reachable.includes(id));
+  // Dashboards join the main navigation once the project has one, issues once it has any or a linked project; until then they wait in the "…" menu.
+  const dashboards = useDashboards(project.id);
+  const main = MAIN.filter(
+    (id) =>
+      reachable.includes(id) &&
+      (id !== "dashboards" || (dashboards.data?.length ?? 0) > 0) &&
+      (id !== "issues" || (!!issueCount && issueCount.total + issueCount.links + issueCount.reports + issueCount.questions > 0)),
+  );
+  // The inbox has its icon at the foot of the desktop sidebar, next to the settings; on phones it stays in the "…".
+  const rare = [...MAIN.filter((id) => !(isDesktop ? main : PHONE_MAIN).includes(id)), ...RARE].filter(
+    (id) => reachable.includes(id) && !(isDesktop && id === "signals"),
+  );
   // The browser joins the main navigation while a preview runs, the open rare view while it is open.
-  const mainIds = [...MAIN, ...rare.filter((id) => (id === "browser" && marked(id)) || id === view)];
+  const mainIds = [...main, ...rare.filter((id) => (id === "browser" && marked(id)) || id === view)];
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") {
@@ -571,8 +626,7 @@ function ProjectWorkspace({
     setSideWidth(clampSide(to));
   };
 
-  const showPanel =
-    isDesktop && panelOpen && view !== "chat" && activeChatId !== null;
+  const showPanel = panelAvailable && panelOpen;
   const width = Math.min(
     Math.max(MIN_PANEL, panelWidth),
     Math.round(window.innerWidth * 0.75),
@@ -657,7 +711,7 @@ function ProjectWorkspace({
                 {/* Landing and Running now sit at the bottom, apart from the nav above. */}
                 <div data-stack-end className="mt-auto flex shrink-0 flex-col gap-5">
                   <FlowSide variant="table" compact={tier >= 1} bare={tier >= 2} gone={tier >= 4} onOpen={() => setView("flow")} />
-                  <RunningNow variant="table" onTight={setTier} />
+                  {showRunningNow && <RunningNow variant="table" onTight={setTier} />}
                 </div>
               </div>
             ) : (
@@ -671,6 +725,19 @@ function ProjectWorkspace({
               )}
             >
               <LookButton />
+              <IconButton
+                label={signalCount ? `${t("nav.signals")} (${signalCount})` : t("nav.signals")}
+                aria-current={view === "signals" ? "page" : undefined}
+                className={clsx("relative", view === "signals" && "bg-sunk text-fg")}
+                onClick={() => setView("signals")}
+              >
+                <Inbox className="size-4" />
+                {signalCount > 0 && (
+                  <span className="pointer-events-none absolute -top-0.5 -right-0.5 min-w-3.5 rounded-full bg-fg-2 px-1 text-center text-[10px] leading-3.5 font-semibold text-bg tabular-nums">
+                    {signalCount > 99 ? "99+" : signalCount}
+                  </span>
+                )}
+              </IconButton>
               <IconButton label={t("nav.settings")} onClick={onSettings}>
                 <Settings className="size-4" />
               </IconButton>
@@ -700,7 +767,7 @@ function ProjectWorkspace({
             isOwner={project.role === "owner"}
           />
           <HealthBanner project={project} />
-          {!isDesktop && view === "board" && <RunningNow variant="strip" />}
+          {!isDesktop && view === "board" && showRunningNow && <RunningNow variant="strip" />}
           {!isDesktop && view === "board" && <FlowSide variant="strip" onOpen={() => setView("flow")} />}
           {project.role === "viewer" && (
             <p
@@ -729,12 +796,17 @@ function ProjectWorkspace({
               >
                 {view === "team" && <TeamView />}
                 {view === "epics" && <EpicsView />}
+                {view === "support" && <SupportView />}
                 {view === "ideas" && <IdeasView focus={ideaRequest} />}
+                {view === "issues" && <IssuesView focus={issueRequest} />}
                 {view === "notes" && <NotesView key={noteRequest.n} initial={noteRequest.id} />}
+                {view === "signals" && <SignalsView />}
                 {view === "docs" && <DocsView focus={docRequest} />}
                 {view === "schedules" && <SchedulesView />}
+                {view === "actions" && <ActionsView />}
                 {view === "browser" && <BrowserView request={browserRequest} />}
                 {view === "stats" && <StatsView />}
+                {view === "dashboards" && <DashboardsView />}
                 {view === "flow" && <FlowView />}
                 {view === "project" && (
                   <ProjectSettings
@@ -772,7 +844,7 @@ function ProjectWorkspace({
 
           {!isDesktop && (
             <PhoneTabs
-              entries={PHONE_MAIN.map(entry)}
+              entries={PHONE_MAIN.filter((id) => reachable.includes(id)).map(entry)}
               view={view}
               setView={setView}
               search={paletteOpen}
