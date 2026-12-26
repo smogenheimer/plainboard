@@ -1715,7 +1715,7 @@ export interface DocSite {
   /** Days its visitors' questions are kept (#225). */
   assistant_keep_days: number;
   assistant_warning: string;
-  /** Its check of visitors' questions before an answer (#226): "" off, "model" (own small model) or "jev" (Jev AI via DefAPI). */
+  /** Its check of visitors' questions before an answer (#226): "" off, "model" (own small model) or "jev" (Jev AI of TypeSafe AI). */
   assistant_check: "" | "model" | "jev";
   assistant_check_model: string;
   assistant_check_threshold: number;
@@ -2110,8 +2110,10 @@ export interface IssueLink {
   source_id: number;
   created_by: string;
   created_at: string;
-  /** The user owns both projects. */
-  can_remove: boolean;
+  /** Messages of each manager to the other project in 24 hours; 0: no limit. */
+  daily_limit: number;
+  /** The user owns both projects: may set the limit and remove the link. */
+  can_change: boolean;
 }
 
 export interface IssueLinks {
@@ -2302,6 +2304,7 @@ export interface SupportRequest {
   category: string;
   /** Further messages of its batch that the check kept out. */
   also_refused: { message_id: string; status: "refused" | "check_failed"; category: string; text: string }[];
+  /** How sure the check was that it should be refused, also when it let it in; 0: unknown. */
   confidence: number;
   check_model: string;
   check_cost_usd: number;

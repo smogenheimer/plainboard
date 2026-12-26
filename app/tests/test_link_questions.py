@@ -75,16 +75,18 @@ def test_questions_are_few_and_never_the_same_twice(client, project, core, monke
     from plainboard.services import link_questions
 
     pid = project["id"]
-    ask(client, pid)
+    assert "Asked Core" in (sent := ask(client, pid)) and "4 of 5 questions to Core left in 24 hours. The answer comes" in sent
     assert "Asked already" in ask(client, pid, "which date format does the export use", force=True)
     assert "Asked already" in ask(client, pid, "Which date format does your export use?")
     assert "Asked Core" in ask(client, pid, "Which date format does your export use?", force=True)
     ask(client, pid, "Is the old API still supported?")
+    assert "Core: 2 of 5 questions left in 24 hours; 3 of 3 unanswered" in tool(client, pid, "list_questions")
     assert "the most at a time" in ask(client, pid, "Who calls the import hook?")
     monkeypatch.setattr(link_questions, "MAX_OPEN", 10)
     monkeypatch.setattr(link_questions, "MAX_A_DAY", 3)
     refused = ask(client, pid, "Who calls the import hook?")
-    assert "24 hours" in refused and "ask your user" in refused
+    assert "24 hours: the next one is possible in 2" in refused and "ask your user" in refused
+    assert "0 of 3 questions left in 24 hours, the next frees up in 2" in tool(client, pid, "list_questions", filter="answered")
     assert len(questions(client, core["id"])) == 3
 
 

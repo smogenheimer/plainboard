@@ -1372,6 +1372,10 @@ class IssueLinkIn(BaseModel):
     project_id: int
 
 
+class IssueLinkPatch(BaseModel):
+    daily_limit: int = Field(ge=0, le=100_000)  # 0: no limit
+
+
 class IssueLinkOut(BaseModel):
     """A linked project (#293, services/issue_links.py)."""
 
@@ -1380,7 +1384,8 @@ class IssueLinkOut(BaseModel):
     source_id: int  # the source its reports have here (the filter of the issue list)
     created_by: str
     created_at: UTCDateTime
-    can_remove: bool  # the asking person owns both projects
+    daily_limit: int  # messages of each manager to the other project in 24 hours (0: no limit)
+    can_change: bool  # the asking person owns both projects: may set the limit and remove the link
 
 
 class IssueLinkCandidate(BaseModel):
@@ -2664,7 +2669,7 @@ class DocKeysIn(BaseModel):
 
     deepl: str | None = Field(default=None, max_length=200)
     google: str | None = Field(default=None, max_length=200)
-    jev: str | None = Field(default=None, max_length=500)  # the assistant's question check through DefAPI (#226)
+    jev: str | None = Field(default=None, max_length=500)  # the assistant's question check, a key of TypeSafe AI (#226)
 
 
 class DocTranslationItem(BaseModel):
@@ -2782,7 +2787,7 @@ class DocSiteOut(ORM):
     assistant_check_model: str = ""
     assistant_check_threshold: float = 0.7
     assistant_check_fail_open: bool = False
-    assistant_check_key_set: bool = False  # its Jev AI key (DefAPI), write-only
+    assistant_check_key_set: bool = False  # its Jev AI key (TypeSafe AI), write-only
     assistant_check_warning: str = ""  # with Jev, every question goes to a third party: shown beside the choice
     assistant_warning: str = ""  # what reading the code and the board risks: shown beside assistant_code
     theme: DocTheme = Field(default_factory=DocTheme)
@@ -3314,7 +3319,7 @@ class PublicDashboard(BaseModel):
 
 
 SUPPORT_JEV_WARNING = (
-    "With Jev AI, every message for this agent, the last ones of its conversation and excerpts of text files are sent to DefAPI and TypeSafe AI, "
+    "With Jev AI, every message for this agent, the last ones of its conversation and excerpts of text files are sent to TypeSafe AI, "
     "a third party, to be checked. Author names and ids stay here."
 )
 
@@ -3403,7 +3408,7 @@ class SupportAgentOut(ORM):
     check_fail_open: bool = False
     check_purpose: str = ""
     check_refusal: str = ""
-    check_key_set: bool = False  # its Jev AI key (DefAPI), write-only
+    check_key_set: bool = False  # its Jev AI key (TypeSafe AI), write-only
     check_warning: str = ""  # with Jev, every message goes to a third party: shown beside the choice
     webhook_url: str
     webhook_secret: str
@@ -3548,7 +3553,7 @@ class SupportRequestRow(SupportRequestOut):
     model: str = ""
     cost_usd: float = 0.0  # of the turn alone
     files: list[SupportRequestFile] = []
-    confidence: float = 0.0  # of the refusal
+    confidence: float = 0.0  # how sure the check was that it is a problem, also when it let it in (of a batch the highest)
     check_model: str = ""
     check_cost_usd: float = 0.0
     check_error: str = ""  # why the check failed

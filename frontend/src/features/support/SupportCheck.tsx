@@ -15,7 +15,7 @@ import { useShell } from "../layout/shell-context";
 import { RequestFiles } from "./SupportFiles";
 import type { Save } from "./SupportView";
 
-const CATEGORIES = ["jailbreak", "data_extraction", "abuse", "hate", "sexual", "violence", "spam", "general_ai"];
+const CATEGORIES = ["jailbreak", "data_extraction", "abuse", "hate", "sexual", "violence", "spam", "general_ai", "off_topic"];
 const RANGES = [7, 30, 90];
 const PAGE = 50;
 
@@ -69,7 +69,15 @@ export function CheckForm({ agent, path, onSave }: { agent: SupportAgent; path: 
               <p>{t("support.check.bot")}</p>
             </div>
           </div>
-          <Field label={t("support.check.purpose")} hint={t("support.check.purposeHint")}>
+          <Field
+            label={t("support.check.purpose")}
+            hint={
+              <>
+                {t("support.check.purposeHint")}
+                {!form.purpose.trim() && <span className="block text-you-fg">{t("support.check.purposeMissing")}</span>}
+              </>
+            }
+          >
             <Textarea rows={2} maxLength={1000} value={form.purpose} placeholder={t("support.check.purposePlaceholder")} onChange={(e) => set({ purpose: e.target.value })} />
           </Field>
           <Field label={t("support.check.refusal")} hint={t("support.check.refusalHint")}>
@@ -263,6 +271,7 @@ export function RequestCheck({ request: r }: { request: SupportRequest }) {
       {r.status === "refused" && (
         <p>{t("support.check.refusedAs", { category: categoryLabel(t, r.category), share: sure(r.confidence) })}</p>
       )}
+      {r.status !== "refused" && r.status !== "check_failed" && r.confidence > 0 && <p>{t("support.check.passedAt", { share: sure(r.confidence) })}</p>}
       {r.checked === "failed" && (
         <p className="wrap-anywhere">
           {t(r.status === "check_failed" ? "support.check.failedWhy" : "support.check.partlyFailed")} <span className="text-you-fg">{r.check_error}</span>

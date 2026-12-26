@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 
 from sqlalchemy import func, or_, select, update
@@ -33,6 +33,7 @@ from . import issues as issue_service
 from . import link_questions
 from . import users as user_service
 from .errors import NotFound, ServiceError
+from .timing import duration
 from .util import truncate
 
 KIND = "project"
@@ -40,7 +41,6 @@ CLOSED = ("fixed", "declined")
 WORDS = {"open": "not taken up yet", "accepted": "accepted", "in_progress": "in progress", "fixed": "fixed", "declined": "closed without a fix", "reopened": "open again"}
 MAX_LINKS = 20  # per project
 MAX_OPEN = 25  # open reports of one project to another
-MAX_A_DAY = 50  # what one manager writes to the other project in 24 hours: reports and comments, or answers
 MAX_REOPENED = 3  # how often a reporter may say of one report that it is not fixed
 SIMILAR_TITLE = 0.9
 REMOVED = "The other project removed this issue."
@@ -148,6 +148,19 @@ async def link(session: AsyncSession, project_id: int, other_id: int, by: User |
     return next(x for x in await links(session, project_id) if x.project.id == other_id)
 
 
+async def set_daily_limit(session: AsyncSession, project_id: int, other_id: int, limit: int, by: User | None) -> Link:
+    """What each manager may write to the other project in 24 hours (reports and comments, or answers); 0: no limit."""
+    await _check_owner(session, by, project_id, other_id)
+    found = next((x for x in await links(session, project_id) if x.project.id == other_id), None)
+    if found is None:
+        raise NotFound("These projects are not linked.")
+    found.incoming.daily_limit = found.outgoing.daily_limit = limit
+    await session.commit()
+    publish(project_id)
+    publish(other_id)
+    return found
+
+
 async def unlink(session: AsyncSession, project_id: int, other_id: int, by: User | None) -> None:
     """Nothing goes over any more; issues, tickets and reports stay on both sides."""
     await _check_owner(session, by, project_id, other_id)
@@ -191,15 +204,55 @@ async def _target(session: AsyncSession, project_id: int, name: str) -> Link:
     return hits[0]
 
 
-async def check_rate(session: AsyncSession, source: IssueSource, *, own: bool) -> None:
-    """What the managers write to each other is bounded, per link and direction (``own``: from the reporter)."""
-    since = utcnow() - timedelta(hours=24)
+DAY = timedelta(hours=24)
+
+
+@dataclass
+class Quota:
+    """What was sent in the last 24 hours, against a limit of that."""
+
+    limit: int
+    sent: list[datetime]
+
+    @property
+    def left(self) -> int:
+        return max(0, self.limit - len(self.sent))
+
+    @property
+    def few(self) -> bool:
+        return self.left <= max(1, self.limit // 5)
+
+    @property
+    def next_in(self) -> str:
+        """Until one more is possible than now: the first when none is left (more than one must age out after a lower limit)."""
+        frees = sorted(self.sent)[max(0, len(self.sent) - self.limit)] + DAY
+        return duration(max(60.0, (frees - utcnow()).total_seconds()))
+
+
+async def quota(session: AsyncSession, source: IssueSource, *, own: bool) -> Quota | None:
+    """What the managers write to each other is bounded, per link and direction: the reports and comments of the reporter
+    (``own``), or the answers to them. None: no limit."""
+    if not source.daily_limit:
+        return None
+    since = utcnow() - DAY
     reports = select(IssueReport.id).where(IssueReport.source_id == source.id)
-    n = await session.scalar(select(func.count(IssueReportComment.id)).where(IssueReportComment.report_id.in_(reports), IssueReportComment.own.is_(own), IssueReportComment.created_at > since)) or 0
+    sent = list(await session.scalars(select(IssueReportComment.created_at).where(IssueReportComment.report_id.in_(reports), IssueReportComment.own.is_(own), IssueReportComment.created_at > since)))
     if own:
-        n += await session.scalar(select(func.count(IssueReport.id)).where(IssueReport.source_id == source.id, IssueReport.created_at > since)) or 0
-    if n >= MAX_A_DAY:
-        raise ServiceError(f"At most {MAX_A_DAY} messages to a linked project in 24 hours: gather the rest into one later.", 429)
+        sent += await session.scalars(select(IssueReport.created_at).where(IssueReport.source_id == source.id, IssueReport.created_at > since))
+    return Quota(source.daily_limit, sent)
+
+
+async def open_reports(session: AsyncSession, source: IssueSource) -> int:
+    return await session.scalar(select(func.count(IssueReport.id)).where(IssueReport.source_id == source.id, IssueReport.project_id == source.peer_id, IssueReport.state.not_in(CLOSED))) or 0
+
+
+async def check_rate(session: AsyncSession, source: IssueSource, *, own: bool) -> None:
+    now = await quota(session, source, own=own)
+    if now is not None and not now.left:
+        raise ServiceError(
+            f"The limit of this link is reached: {now.limit} messages in 24 hours. The next one is possible in {now.next_in}: gather the rest into it. "
+            'An owner of both projects can change the limit under Project settings → "Linked projects": tell the user if it is in the way.', 429,
+        )  # fmt: skip
 
 
 def _words(title: str) -> str:

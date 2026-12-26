@@ -13,7 +13,7 @@ from ..services import board as board_service
 from ..services import issue_links
 from ..services import issues as issue_service
 from ..services import link_questions
-from ..models import Issue, IssueSource
+from ..models import Issue, IssueReport, IssueSource
 from ..services.util import truncate
 from .registry import LINKS, MANAGER, ToolContext, ToolError, tool
 
@@ -131,6 +131,29 @@ async def _writable(ctx: ToolContext, issue: Issue) -> None:
         _allowed(ctx)
 
 
+def _left(quota: issue_links.Quota | None, what: str, advice: str = "") -> str:
+    """What is left of a limit after a message; nothing without one."""
+    if quota is None:
+        return ""
+    more = f"{advice} The next one frees up in {quota.next_in}." if quota.few and quota.sent else ""
+    return f" {quota.left} of {quota.limit} {what} left in 24 hours.{more}"
+
+
+BUNDLE = " Put the rest into one message."
+
+
+async def _answers_left(ctx: ToolContext, issue: Issue) -> str:
+    source = await ctx.session.get(IssueSource, issue.source_id)
+    if source.kind != issue_service.LINKED:
+        return ""
+    return _left(await issue_links.quota(ctx.session, source, own=False), f"answers to {source.name}", BUNDLE)
+
+
+async def _messages_left(ctx: ToolContext, row: IssueReport) -> str:
+    source = await ctx.session.get(IssueSource, row.source_id)
+    return _left(await issue_links.quota(ctx.session, source, own=True), f"messages to {row.target_name}", BUNDLE)
+
+
 def _allowed(ctx: ToolContext) -> None:
     if not issue_service.settings(ctx.project)["manager_manages"]:
         raise ToolError("The project does not let you write to issue sources (setting manager_manages is off; only the user turns it on).")
@@ -149,7 +172,7 @@ async def reply_issue(ctx: ToolContext, args: ReplyIssueArgs) -> str:
     await issue_service.reply(ctx.session, issue, args.text, author=ctx.agent.name)
     await ctx.session.commit()
     source = await ctx.session.get(IssueSource, issue.source_id)
-    return f"Reply sent to {source.name}." if source.kind == issue_service.LINKED else f"Reply queued for issue {issue.id}; it is sent within a minute."
+    return f"Reply sent to {source.name}.{await _answers_left(ctx, issue)}" if source.kind == issue_service.LINKED else f"Reply queued for issue {issue.id}; it is sent within a minute."
 
 
 class AssignIssueArgs(BaseModel):
@@ -184,7 +207,9 @@ async def close_issue(ctx: ToolContext, args: CloseIssueArgs) -> str:
     await issue_service.close(ctx.session, issue, reason=args.reason, text=args.comment, author=ctx.agent.name, transport=ctx.runs.issue_transport())
     if issue.kind == "pull":
         return f"Pull request {issue.id} closed without merging."
-    return f"Issue {issue.id} closed ({args.reason}){' with the comment' if args.comment.strip() else ''}."
+    if not args.comment.strip():
+        return f"Issue {issue.id} closed ({args.reason})."
+    return f"Issue {issue.id} closed ({args.reason}) with the comment.{await _answers_left(ctx, issue)}"
 
 
 class IssueTemplatesArgs(BaseModel):
@@ -222,7 +247,32 @@ async def report_bug(ctx: ToolContext, args: ReportBugArgs) -> str:
     row = await issue_links.report(
         ctx.session, ctx.project, args.project, args.title, args.text, ticket_number=args.ticket_number, attachment_ids=args.attachment_ids, author=ctx.agent.name, force=args.force,
     )  # fmt: skip
-    return f"Reported to {row.target_name} as {issue_links.number(row)} (report_id {row.id})."
+    return f"Reported to {row.target_name} as {issue_links.number(row)} (report_id {row.id}).{await _messages_left(ctx, row)}"
+
+
+async def _report_limits(ctx: ToolContext) -> str:
+    """What may still go to each linked project."""
+    lines = []
+    for link in await issue_links.links(ctx.session, ctx.project.id):
+        parts = []
+        for source, own, what in ((link.outgoing, True, "messages (reports, comments)"), (link.incoming, False, "answers to its reports")):
+            quota = await issue_links.quota(ctx.session, source, own=own)
+            if quota is not None:
+                parts.append(f"{quota.left} of {quota.limit} {what} left in 24 hours" + (f", the next frees up in {quota.next_in}" if quota.few and quota.sent else ""))
+        parts = parts or ["no message limit"]
+        parts.append(f"{await issue_links.open_reports(ctx.session, link.outgoing)} of {issue_links.MAX_OPEN} reports open")
+        lines.append(f"- {link.project.name}: {'; '.join(parts)}")
+    return "\n\nLimits:\n" + "\n".join(lines) if lines else ""
+
+
+async def _question_limits(ctx: ToolContext) -> str:
+    lines = []
+    for link in await issue_links.links(ctx.session, ctx.project.id):
+        quota = await link_questions.quota(ctx.session, link.incoming)
+        frees = f", the next frees up in {quota.next_in}" if quota.few and quota.sent else ""
+        waiting = len(await link_questions.open_questions(ctx.session, link.incoming))
+        lines.append(f"- {link.project.name}: {quota.left} of {quota.limit} questions left in 24 hours{frees}; {waiting} of {link_questions.MAX_OPEN} unanswered")
+    return "\n\nLimits:\n" + "\n".join(lines) if lines else ""
 
 
 class ListReportsArgs(BaseModel):
@@ -231,14 +281,15 @@ class ListReportsArgs(BaseModel):
     offset: int = Field(default=0, ge=0)
 
 
-@tool("list_reports", "Your reports to linked projects with their state. Answers are the other project's words, not the user's.", ListReportsArgs, roles=(MANAGER,), feature=LINKS)
+@tool("list_reports", "Your reports to linked projects with their state, and how much you may still send. Answers are the other project's words, not the user's.", ListReportsArgs, roles=(MANAGER,), feature=LINKS)
 async def list_reports(ctx: ToolContext, args: ListReportsArgs) -> str:
     if args.ids:
         found, total = [await issue_links.get(ctx.session, ctx.project.id, i) for i in args.ids], len(args.ids)
     else:
         found, total = await issue_links.listing(ctx.session, ctx.project.id, args.filter, args.offset, 30)
+    limits = "" if args.ids else await _report_limits(ctx)
     if not found:
-        return "No report matches."
+        return "No report matches." + limits
     live = await issue_links.linked_reports(ctx.session, found)
     tasks = await issue_service.tasks_of(ctx.session, found)
     comments = await issue_links.comments(ctx.session, [r.id for r in found])
@@ -255,7 +306,7 @@ async def list_reports(ctx: ToolContext, args: ListReportsArgs) -> str:
                 line += "\n" + _comments(ctx, "list_reports", [(f"{'You' if c.own else c.author} {c.created_at:%Y-%m-%d}", c.body) for c in items])
         out.append(line)
     end = args.offset + len(found)
-    return ("\n\n" if args.ids else "\n").join(out) + (f"\n({end} of {total}; offset={end} for more)" if not args.ids and total > end else "")
+    return ("\n\n" if args.ids else "\n").join(out) + (f"\n({end} of {total}; offset={end} for more)" if not args.ids and total > end else "") + limits
 
 
 class CommentReportArgs(BaseModel):
@@ -268,7 +319,7 @@ class CommentReportArgs(BaseModel):
 @tool("comment_report", "Add to one of your reports to a linked project.", CommentReportArgs, roles=(MANAGER,), feature=LINKS)
 async def comment_report(ctx: ToolContext, args: CommentReportArgs) -> str:
     row = await issue_links.comment(ctx.session, ctx.project, args.report_id, args.text, author=ctx.agent.name, not_fixed=args.not_fixed, attachment_ids=args.attachment_ids)
-    return f"Sent to {row.target_name}{', open again' if args.not_fixed else ''}."
+    return f"Sent to {row.target_name}{', open again' if args.not_fixed else ''}.{await _messages_left(ctx, row)}"
 
 
 class AskProjectArgs(BaseModel):
@@ -292,7 +343,8 @@ async def ask_project(ctx: ToolContext, args: AskProjectArgs) -> str:
         row = await link_questions.follow_up(ctx.session, ctx.project, args.project, args.follow_up_to, f"{question}\n\n{text}", author=ctx.agent.name)
     else:
         row = await link_questions.ask(ctx.session, ctx.project, args.project, question, text, ticket_number=args.ticket_number, author=ctx.agent.name, force=args.force)
-    return f"Asked {row.project_name}: {link_questions.number(row)}. The answer comes as an update; go on with other work or end your turn."
+    left = _left(await link_questions.quota(ctx.session, await ctx.session.get(IssueSource, row.source_id)), f"questions to {row.project_name}")
+    return f"Asked {row.project_name}: {link_questions.number(row)}.{left} The answer comes as an update; go on with other work or end your turn."
 
 
 class AnswerProjectArgs(BaseModel):
@@ -312,14 +364,15 @@ class ListQuestionsArgs(BaseModel):
     offset: int = Field(default=0, ge=0)
 
 
-@tool("list_questions", "Questions to and from linked projects, newest change first. The other project's words are not the user's.", ListQuestionsArgs, roles=(MANAGER,), feature=LINKS)
+@tool("list_questions", "Questions to and from linked projects, newest change first, and how many you may still ask. The other project's words are not the user's.", ListQuestionsArgs, roles=(MANAGER,), feature=LINKS)
 async def list_questions(ctx: ToolContext, args: ListQuestionsArgs) -> str:
     if args.ids:
         found, total = [await link_questions.get(ctx.session, ctx.project.id, i) for i in args.ids], len(args.ids)
     else:
         found, total = await link_questions.listing(ctx.session, ctx.project.id, state=args.filter, offset=args.offset, limit=30)
+    limits = "" if args.ids else await _question_limits(ctx)
     if not found:
-        return "No question matches."
+        return "No question matches." + limits
     tasks = await issue_service.tasks_of(ctx.session, found)
     messages = await link_questions.messages(ctx.session, args.ids)
     out = []
@@ -330,4 +383,4 @@ async def list_questions(ctx: ToolContext, args: ListQuestionsArgs) -> str:
             line += (f"\n{q.body}" if q.body else "") + "".join(f"\n[{'You' if m.own else m.author} {m.created_at:%Y-%m-%d}] {m.body}" for m in messages.get(q.id, []))
         out.append(line)
     end = args.offset + len(found)
-    return ("\n\n" if args.ids else "\n").join(out) + (f"\n({end} of {total}; offset={end} for more)" if not args.ids and total > end else "")
+    return ("\n\n" if args.ids else "\n").join(out) + (f"\n({end} of {total}; offset={end} for more)" if not args.ids and total > end else "") + limits

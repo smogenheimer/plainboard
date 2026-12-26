@@ -155,10 +155,10 @@ async def new_key(session: AsyncSession, agent: SupportAgent) -> str:
 
 
 async def set_check_key(session: AsyncSession, agent: SupportAgent, key: str) -> SupportAgent:
-    """The agent's Jev AI key (DefAPI), stored encrypted and never shown; "" removes it."""
+    """The agent's Jev AI key (from console.typesafe.ai), stored encrypted and never shown; "" removes it."""
     key = key.strip()
     if len(key) > 500 or not key.isascii() or any(c.isspace() or not c.isprintable() for c in key):
-        raise ServiceError("This is not a DefAPI key.", 422)
+        raise ServiceError("This is not a TypeSafe AI key. Create one at console.typesafe.ai.", 422)
     agent.check_key_enc = encrypt(key) if key else None
     await session.commit()
     return agent

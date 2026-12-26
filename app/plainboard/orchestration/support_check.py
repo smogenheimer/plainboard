@@ -159,7 +159,8 @@ async def _ask(runs: RunManager, job: _Job, items: list[Item]) -> None:
         for item, image in zip(with_images, seen, strict=True):  # both must let it in
             item.lang = image.lang
             if item.result == checks.PASSED or image.result == checks.REFUSED and item.result != checks.REFUSED:
-                item.verdict, item.error = image.verdict, image.error
+                if item.result != checks.PASSED or image.result != checks.PASSED or image.verdict.confidence > item.verdict.confidence:
+                    item.verdict, item.error = image.verdict, image.error
     else:
         await _batch(runs, job, items, job.setup)
 
@@ -243,8 +244,10 @@ async def _store(runs: RunManager, request_id: int, items: list[Item], todo: lis
                 row = await s.get(SupportMessage, item.message.id)
                 if row is not None:
                     row.checked, row.check_error = states[item.n], _error(item)
+                    if item.verdict is not None:
+                        row.confidence = item.verdict.confidence  # let in too: how close it was
                     if states[item.n] == checks.REFUSED:
-                        row.category, row.confidence = item.verdict.category, item.verdict.confidence
+                        row.category = item.verdict.category
         asked = [i for i in items if i.message is None or i.message.asked]
         let_in = [i for i in items if states[i.n] in checks.LET_IN]
         kept_out = [i for i in asked if states[i.n] in checks.KEPT_OUT]
@@ -258,6 +261,7 @@ async def _store(runs: RunManager, request_id: int, items: list[Item], todo: lis
         request.check_note = truncate("Checked only in part: " + ", ".join(partial), 500) if partial else ""
         main = None
         if started:
+            request.confidence = max(i.verdict.confidence if i.verdict is not None else i.message.confidence if i.message is not None else 0.0 for i in started)
             if started[-1].message is not None:
                 request.reply_to = started[-1].message.external_id
         else:

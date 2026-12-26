@@ -6,8 +6,38 @@ import { api } from "../../api/client";
 import { qk, useIssueLinks } from "../../api/queries";
 import type { IssueLink } from "../../api/types";
 import { SavedAtOnce } from "../../components/SettingsLayout";
-import { Button, ErrorText, Field, IconButton, Select } from "../../components/ui";
+import { Button, ErrorText, Field, IconButton, Input, Select } from "../../components/ui";
 import { formatDateTime } from "../../lib/format";
+
+const MAX_LIMIT = 100_000;
+
+/** Stored when it is left; what is not a number goes back to the stored value. */
+function DailyLimit({ link, disabled, onSave }: { link: IssueLink; disabled: boolean; onSave: (v: number) => void }) {
+  const { t } = useTranslation();
+  const [draft, setDraft] = useState<string | null>(null);
+  const save = () => {
+    const next = draft?.trim() ? Math.min(MAX_LIMIT, Math.max(0, Math.floor(Number(draft)))) : link.daily_limit;
+    setDraft(null);
+    if (next !== link.daily_limit) onSave(next);
+  };
+  return (
+    <Field label={t("issueLinks.dailyLimit")} hint={t(link.can_change ? "issueLinks.dailyLimitHint" : "issueLinks.dailyLimitOwners")}>
+      <Input
+        type="number"
+        inputMode="numeric"
+        min={0}
+        max={MAX_LIMIT}
+        aria-label={t("issueLinks.dailyLimitFor", { name: link.name })}
+        className="sm:w-40"
+        disabled={disabled || !link.can_change}
+        value={draft ?? String(link.daily_limit)}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={save}
+        onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+      />
+    </Field>
+  );
+}
 
 /** The projects whose managers may pass bugs on to this one, and the other way round (#293). */
 export function IssueLinksEditor({ projectId }: { projectId: number }) {
@@ -43,13 +73,16 @@ export function IssueLinksEditor({ projectId }: { projectId: number }) {
         <div className="space-y-2">
           <ul className="divide-y divide-line rounded-sm ring-1 ring-line">
             {items.map((link) => (
-              <li key={link.project_id} data-part="issue-link" className="flex items-center gap-2 px-3 py-2.5">
-                <Link2 className="size-4 shrink-0 text-fg-3" aria-hidden />
-                <div className="min-w-0 flex-1">
-                  <div className="truncate font-medium">{link.name}</div>
-                  <div className="break-words text-fg-3">{t("issueLinks.made", { name: link.created_by, date: formatDateTime(link.created_at) })}</div>
+              <li key={link.project_id} data-part="issue-link" className="flex items-start gap-2 px-3 py-2.5">
+                <Link2 className="mt-0.5 size-4 shrink-0 text-fg-3" aria-hidden />
+                <div className="min-w-0 flex-1 space-y-3">
+                  <div>
+                    <div className="truncate font-medium">{link.name}</div>
+                    <div className="break-words text-fg-3">{t("issueLinks.made", { name: link.created_by, date: formatDateTime(link.created_at) })}</div>
+                  </div>
+                  <DailyLimit link={link} disabled={busy} onSave={(v) => void change(() => api.patch(`${base}/${link.project_id}`, { daily_limit: v }))} />
                 </div>
-                {link.can_remove && (
+                {link.can_change && (
                   <IconButton label={t("issueLinks.remove", { name: link.name })} disabled={busy} onClick={() => remove(link)}>
                     <Trash2 className="size-3.5" />
                   </IconButton>

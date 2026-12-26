@@ -66,14 +66,14 @@ def test_only_an_owner_of_both_projects_links_and_unlinks_them(client, project):
     assert client.post(url, json={"project_id": other}).status_code == 409
     assert client.post(f"/api/projects/{other}/issue-links", json={"project_id": pid}).status_code == 409  # one link, both ways
     (there,) = client.get(f"/api/projects/{other}/issue-links").json()["items"]
-    assert (there["project_id"], there["can_remove"], there["created_by"]) == (pid, True, "Olga")
+    assert (there["project_id"], there["can_change"], there["created_by"]) == (pid, True, "Olga")
     assert client.get(f"/api/projects/{pid}/issue-sources").json() == []  # not one to change or delete there
     assert client.delete(f"/api/projects/{other}/issue-sources/{there['source_id']}").status_code == 404
 
     as_admin(client)
     client.put(f"/api/projects/{other}/members/{olga['id']}", json={"role": "viewer"})
     sign_in(client, "olga", "olga-password")
-    assert client.get(url).json()["items"][0]["can_remove"] is False
+    assert client.get(url).json()["items"][0]["can_change"] is False
     assert client.delete(f"{url}/{other}").status_code == 403
     as_admin(client)
     assert client.delete(f"{url}/{other}").status_code == 204
@@ -192,9 +192,59 @@ def test_the_same_bug_is_reported_once_and_open_reports_are_bounded(client, proj
     assert "Reported to Core" in bug(client, pid, "Export crashes on empty list", force=True)
     monkeypatch.setattr(issue_links, "MAX_OPEN", 2)
     assert "still open" in bug(client, pid, "Something else")
-    monkeypatch.setattr(issue_links, "MAX_A_DAY", 2)
-    assert "24 hours" in tool(client, pid, "comment_report", report_id=reports(client, pid)[0]["id"], text="more")
     assert len(issues(client, core["id"])) == 2
+
+
+def test_the_owners_set_how_many_messages_go_over_a_link_in_a_day(client, project, core):
+    pid, cid = project["id"], core["id"]
+    here, there = f"/api/projects/{pid}/issue-links", f"/api/projects/{cid}/issue-links"
+
+    def limits() -> list[int]:
+        return [client.get(url).json()["items"][0]["daily_limit"] for url in (here, there)]
+
+    def write(text: str) -> str:
+        return tool(client, pid, "comment_report", report_id=reports(client, pid)[0]["id"], text=text)
+
+    assert limits() == [50, 50]
+    assert "49 of 50 messages to Core left in 24 hours." in (sent := bug(client, pid)) and "frees up" not in sent
+    listed = tool(client, pid, "list_reports")
+    assert "Core: 49 of 50 messages (reports, comments) left in 24 hours; 50 of 50 answers to its reports left in 24 hours; 1 of 25 reports open" in listed
+    assert "What you may write to each in 24 hours is limited" in runner(client).specs[-1].system_prompt
+    assert client.patch(f"{here}/{cid}", json={"daily_limit": 1}).json()["daily_limit"] == 1
+    assert limits() == [1, 1]
+    refused = write("more")
+    assert "1 messages in 24 hours" in refused and "Linked projects" in refused and "owner of both projects" in refused
+    assert re.search(r"next one is possible in (24 h|23 h)", refused)
+    (issue,) = issues(client, cid)
+    assert "Reply sent" in tool(client, cid, "reply_issue", issue_id=issue["id"], text="Which version?")  # counted for itself
+    assert "0 of 1 answers to its reports left" in tool(client, cid, "list_reports")
+    assert "1 messages in 24 hours" in tool(client, cid, "reply_issue", issue_id=issue["id"], text="And which system?")
+
+    assert client.patch(f"{there}/{pid}", json={"daily_limit": 2}).status_code == 200  # from the other side, at once
+    assert limits() == [2, 2]
+    assert re.search(r"Sent to Core\. 0 of 2 messages to Core left in 24 hours\. Put the rest into one message\. The next one frees up in 2", write("Version 3"))
+    assert "2 messages in 24 hours" in write("Version 4")
+    assert client.patch(f"{here}/{cid}", json={"daily_limit": 0}).status_code == 200
+    assert limits() == [0, 0]
+    assert "left in 24 hours" not in (sent := write("Version 4")) and "Sent to Core." in sent
+    assert "left in 24 hours" not in (sent := tool(client, cid, "reply_issue", issue_id=issue["id"], text="And which system?")) and "Reply sent" in sent
+    assert "Core: no message limit; 1 of 25 reports open" in tool(client, pid, "list_reports")
+    client.patch(f"{here}/{cid}", json={"daily_limit": 5})
+    assert "with the comment. 2 of 5 answers to" in tool(client, cid, "close_issue", issue_id=issue["id"], comment="Fixed in 3.1")
+    client.patch(f"{here}/{cid}", json={"daily_limit": 0})
+
+    assert client.patch(f"{here}/{cid}", json={"daily_limit": -1}).status_code == 422
+    olga = new_user(client, "olga")
+    client.put(f"/api/projects/{pid}/members/{olga['id']}", json={"role": "owner"})
+    client.put(f"/api/projects/{cid}/members/{olga['id']}", json={"role": "member"})
+    sign_in(client, "olga", "olga-password")
+    assert client.get(here).json()["items"][0]["can_change"] is False
+    assert client.patch(f"{here}/{cid}", json={"daily_limit": 9}).status_code == 403
+    assert client.patch(f"{there}/{pid}", json={"daily_limit": 9}).status_code == 403
+    as_admin(client)
+    assert limits() == [0, 0]
+    assert client.delete(f"{here}/{cid}").status_code == 204
+    assert client.patch(f"{here}/{cid}", json={"daily_limit": 9}).status_code == 404
 
 
 def test_a_removed_link_keeps_everything_and_a_new_one_goes_on_with_it(client, project, core):

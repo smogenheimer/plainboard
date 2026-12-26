@@ -31,7 +31,7 @@ from starlette.datastructures import UploadFile
 
 from ..models import Issue, IssueComment, IssueReport, IssueSource, LinkQuestion, Task
 from ..schemas import (
-    AttachmentOut, IssueAttentionIn, IssueCloseIn, IssueCommentOut, IssueDetail, IssueIdsIn, IssueLinkCandidate, IssueLinkIn, IssueLinkOut, IssueLinksOut, IssueOut,
+    AttachmentOut, IssueAttentionIn, IssueCloseIn, IssueCommentOut, IssueDetail, IssueIdsIn, IssueLinkCandidate, IssueLinkIn, IssueLinkOut, IssueLinkPatch, IssueLinksOut, IssueOut,
     IssueQuestionDetail, IssueQuestionMessage, IssueQuestionOut, IssueQuestionPage,
     IssueReportCommentOut, IssueReportDetail, IssueReportOut, IssueReportPage, IssuePage, IssueReplyIn, IssueSettingsIn, IssueSettingsOut, IssueSourceIn, IssueSourceOut,
     IssueGithubStatus, IssuePull, IssueSourcePatch, IssueTicketIn, TaskOut,
@@ -361,13 +361,21 @@ async def list_links(project_id: int, session: Session, who: Who) -> IssueLinksO
     )
 
 
-def _link_out(x: issue_links.Link, can_remove: bool) -> IssueLinkOut:
-    return IssueLinkOut(project_id=x.project.id, name=x.project.name, source_id=x.incoming.id, created_by=x.incoming.created_by, created_at=x.incoming.created_at, can_remove=can_remove)
+def _link_out(x: issue_links.Link, can_change: bool) -> IssueLinkOut:
+    return IssueLinkOut(
+        project_id=x.project.id, name=x.project.name, source_id=x.incoming.id, created_by=x.incoming.created_by, created_at=x.incoming.created_at,
+        daily_limit=x.incoming.daily_limit, can_change=can_change,
+    )  # fmt: skip
 
 
 @router.post("/projects/{project_id}/issue-links", response_model=IssueLinkOut, status_code=201)
 async def create_link(project_id: int, body: IssueLinkIn, session: Session, who: Who) -> IssueLinkOut:
     return _link_out(await issue_links.link(session, project_id, body.project_id, who.user), True)
+
+
+@router.patch("/projects/{project_id}/issue-links/{other_id}", response_model=IssueLinkOut)
+async def change_link(project_id: int, other_id: int, body: IssueLinkPatch, session: Session, who: Who) -> IssueLinkOut:
+    return _link_out(await issue_links.set_daily_limit(session, project_id, other_id, body.daily_limit, who.user), True)
 
 
 @router.delete("/projects/{project_id}/issue-links/{other_id}", status_code=204)

@@ -411,7 +411,7 @@ class SupportAgent(Timestamps, Base):
     check_model: Mapped[str] = mapped_column(String(100), default="", server_default="")  # "": the small one; with jev for images
     check_threshold: Mapped[float] = mapped_column(Float, default=0.7, server_default="0.7")
     check_fail_open: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())  # answer when it fails
-    check_key_enc: Mapped[str | None] = mapped_column(Text)  # write-only: Jev AI through DefAPI
+    check_key_enc: Mapped[str | None] = mapped_column(Text)  # write-only: Jev AI's, of TypeSafe AI
     check_purpose: Mapped[str] = mapped_column(Text, default="", server_default="")  # what the agent is there for, for the check
     check_refusal: Mapped[str] = mapped_column(Text, default="", server_default="")  # shown on refusal; "": a sentence in the asker's language
     webhook_url: Mapped[str] = mapped_column(String(500), default="")
@@ -534,6 +534,8 @@ class IssueSource(Timestamps, Base):
     kind: Mapped[str] = mapped_column(String(20))  # github | gitea | api | project (a linked one, services/issue_links.py)
     # project: the linked project, whose reports arrive here. None: that project is gone.
     peer_id: Mapped[int | None] = mapped_column(ForeignKey("projects.id", ondelete="SET NULL"), index=True)
+    # project: messages of a manager over the link in 24 hours, the same on both sides (0: no limit)
+    daily_limit: Mapped[int] = mapped_column(Integer, default=50, server_default="50")
     name: Mapped[str] = mapped_column(String(200), default="")
     repo: Mapped[str] = mapped_column(String(200), default="")  # github, gitea: owner/name
     base_url: Mapped[str] = mapped_column(String(300), default="", server_default="")  # gitea: its installation, one an admin trusts (#283)
@@ -1303,7 +1305,7 @@ class DocSite(Timestamps, Base):
     assistant_check_model: Mapped[str] = mapped_column(String(100), default="", server_default="")  # "": the small one
     assistant_check_threshold: Mapped[float] = mapped_column(Float, default=0.7, server_default="0.7")
     assistant_check_fail_open: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())  # answer when it fails
-    assistant_check_key_enc: Mapped[str | None] = mapped_column(Text)  # write-only: Jev AI through DefAPI
+    assistant_check_key_enc: Mapped[str | None] = mapped_column(Text)  # write-only: Jev AI's, of TypeSafe AI
     # Its look (#121, services/docs_theme.py): logos, colours, font, corners, header links, custom CSS. Empty: the
     # look every site has.
     theme: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, server_default="{}")

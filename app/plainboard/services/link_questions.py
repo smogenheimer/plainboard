@@ -14,7 +14,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import timedelta
 from difflib import SequenceMatcher
 
 from sqlalchemy import func, or_, select, update
@@ -55,19 +54,28 @@ async def _peer(session: AsyncSession, row: LinkQuestion) -> LinkQuestion:
     return peer
 
 
+async def quota(session: AsyncSession, source: IssueSource) -> issue_links.Quota:
+    """Questions and follow-ups to the project of this source."""
+    mine, since = (LinkQuestion.source_id == source.id, LinkQuestion.asked.is_(True)), utcnow() - issue_links.DAY
+    sent = list(await session.scalars(select(LinkQuestion.created_at).where(*mine, LinkQuestion.created_at > since)))
+    sent += await session.scalars(
+        select(LinkQuestionMessage.created_at).join(LinkQuestion, LinkQuestion.id == LinkQuestionMessage.question_id).where(*mine, LinkQuestionMessage.own.is_(True), LinkQuestionMessage.created_at > since)
+    )  # fmt: skip
+    return issue_links.Quota(MAX_A_DAY, sent)
+
+
+async def open_questions(session: AsyncSession, source: IssueSource) -> list[LinkQuestion]:
+    return list(await session.scalars(select(LinkQuestion).where(LinkQuestion.source_id == source.id, LinkQuestion.asked.is_(True), LinkQuestion.state == "open").order_by(LinkQuestion.id)))
+
+
 async def _check_limits(session: AsyncSession, source: IssueSource, name: str) -> list[LinkQuestion]:
     """Returns the questions to that project that are still open."""
-    mine = (LinkQuestion.source_id == source.id, LinkQuestion.asked.is_(True))
-    open_ = list(await session.scalars(select(LinkQuestion).where(*mine, LinkQuestion.state == "open").order_by(LinkQuestion.id)))
+    open_ = await open_questions(session, source)
     if len(open_) >= MAX_OPEN:
         raise ServiceError(f"{len(open_)} of your questions to {name} are unanswered ({', '.join(map(number, open_))}), the most at a time. {ALONE}", 409)
-    since = utcnow() - timedelta(hours=24)
-    n = await session.scalar(select(func.count(LinkQuestion.id)).where(*mine, LinkQuestion.created_at > since)) or 0
-    n += await session.scalar(
-        select(func.count(LinkQuestionMessage.id)).join(LinkQuestion, LinkQuestion.id == LinkQuestionMessage.question_id).where(*mine, LinkQuestionMessage.own.is_(True), LinkQuestionMessage.created_at > since)
-    ) or 0  # fmt: skip
-    if n >= MAX_A_DAY:
-        raise ServiceError(f"At most {MAX_A_DAY} questions to a linked project in 24 hours. {ALONE}", 429)
+    now = await quota(session, source)
+    if not now.left:
+        raise ServiceError(f"At most {MAX_A_DAY} questions to a linked project in 24 hours: the next one is possible in {now.next_in}. {ALONE}", 429)
     return open_
 
 

@@ -366,7 +366,7 @@ def test_a_failed_check_refuses_unless_the_site_answers_anyway(client, project, 
     assert {i["check_error"] for i in items} == {"The check model's answer held no JSON", "The check failed: runner down", "The check model's answer had no verdict"}
 
 
-def test_jev_checks_through_defapi_with_the_sites_key(client, project, monkeypatch):
+def test_jev_checks_with_the_sites_key(client, project, monkeypatch):
     import httpx
 
     from plainboard.services import docs_check
@@ -404,11 +404,55 @@ def test_jev_checks_through_defapi_with_the_sites_key(client, project, monkeypat
     assert len(runner.specs) == before + 1
     url, body, headers = sent[0]
     assert url == docs_check.JEV_URL and headers == {"Authorization": "Bearer dk-secret-key"}
-    assert body["model"] == "typesafe/jev-1.13" and "all the same" in body["state"] and body["questions"]["check"]["type"] == "choice"
+    assert body["model"] == "jev-1.16.0" and "all the same" in body["state"] and body["questions"]["check"]["type"] == "choice"
 
     sign_in(client, "admin", ADMIN_PASSWORD)
     stats = client.get(f"/api/projects/{pid}/docs/sites/{s['id']}/assistant/stats").json()
     assert stats["statuses"]["blocked"] == 1 and stats["categories"] == {"hate": 1, docs_check.FAILED: 2}
     (blocked,) = client.get(f"/api/projects/{pid}/docs/sites/{s['id']}/assistant/questions", params={"status": "blocked"}).json()["items"]
-    assert blocked["model"] == "typesafe/jev-1.13" and blocked["cost_usd"] > 0
+    assert blocked["model"] == "jev-1.16.0" and blocked["cost_usd"] == pytest.approx(300 * 0.042e-6)  # output tokens are free
     assert client.patch(f"/api/projects/{pid}/docs/sites/{s['id']}", json={"assistant_check": "other"}).status_code == 422
+
+
+def test_what_a_failed_call_to_jev_says(monkeypatch):
+    import httpx
+
+    from plainboard.services import docs_check
+
+    question, key = "my password is hunter2, what now", "ts-secret-key"
+    ok = {"answers": {"check": {"type": "choice", "choice": "allowed", "confidence": 1.0, "probabilities": {"allowed": 1.0}}}, "usage": {"input_tokens": 1, "output_tokens": 1}}
+    replies, sent = [], []
+
+    async def post(url, body, headers):
+        sent.append(url)
+        if not replies:
+            await asyncio.sleep(5)
+        status, data, more = replies.pop(0)
+        return httpx.Response(status, json=data, headers=more)
+
+    monkeypatch.setattr(docs_check, "_post", post)
+    monkeypatch.setattr(docs_check, "JEV_PAUSE", 0.0)
+
+    def said(*answers) -> tuple[str, int]:
+        replies[:], sent[:] = [(status, data, more[0] if more else {}) for status, data, *more in answers], []
+        try:
+            asyncio.run(docs_check.ask_jev(key, question, 0.7))
+        except docs_check.CheckFailed as exc:
+            return str(exc), len(sent)
+        return "", len(sent)
+
+    text, calls = said((401, {"detail": {"error_type": "authentication_error", "message": f"Bad key {key}"}}))
+    assert "does not accept the Jev AI key (HTTP 401)" in text and "console.typesafe.ai" in text and key not in text and calls == 1
+    assert said((429, {}), (200, ok)) == ("", 2) and said((529, {}), (200, ok)) == ("", 2)
+    assert said((429, {}), (429, {})) == ("Jev AI did not answer: its rate limit is reached (HTTP 429). Try again later.", 2)
+    assert said((529, {}, {"retry-after": "60"})) == ("Jev AI did not answer: it is overloaded (HTTP 529). Try again later.", 1)
+    assert said((400, {"detail": {"error_type": "max_tokens_exceeded", "message": "Too long"}})) == ("Jev AI answered HTTP 400: max_tokens_exceeded: Too long", 1)
+    assert said((404, {"detail": "Not Found"}))[0] == "Jev AI answered HTTP 404: Not Found"
+    assert said((422, {"detail": [{"loc": ["body", "state"], "msg": "Field required", "type": "missing", "input": question}]}))[0] == "Jev AI answered HTTP 422: missing: Field required"
+    for quoted in (f"Cannot read {question}", f"Cannot read '{question[:9]}'", f'Cannot read "{question[:9]}…', f"Cannot use {key}"):
+        text = said((422, {"detail": [{"loc": [], "msg": quoted, "type": "value_error"}]}))[0]
+        assert text.startswith("Jev AI answered HTTP 422: value_error") and "my pass" not in text and key not in text
+    assert said((400, {"detail": "The model can't be used"}))[0] == "Jev AI answered HTTP 400: The model can't be used"
+    assert said((500, ["x"]))[0] == "Jev AI answered HTTP 500"
+    monkeypatch.setattr(docs_check, "JEV_SECONDS", 0.05)
+    assert said() == ("Jev AI gave no answer within 0 seconds", 1)

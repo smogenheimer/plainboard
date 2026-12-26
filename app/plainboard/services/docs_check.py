@@ -1,8 +1,8 @@
 """A doc site's check of visitors' questions before its assistant answers (#226; the turn: orchestration/docs_assistant.py).
 
 Per site (``DocSite.assistant_check``): off (""), ``model`` (a small model of the project's accounts, default the
-provider's small one, a fixed short prompt answering ``{allowed, category, confidence}``) or ``jev`` (TypeSafe's Jev
-through DefAPI, ``JEV_URL``, with the site's own key: every question then goes to that third party). A question the
+provider's small one, a fixed short prompt answering ``{allowed, category, confidence}``) or ``jev`` (Jev AI of
+TypeSafe AI, ``JEV_URL``, with the site's own key: every question then goes to that third party). A question the
 check finds problematic (``CATEGORIES``) with at least the site's ``assistant_check_threshold`` of confidence gets a
 short, friendly reply in the visitor's language (``refusal``) and the assistant's model is never called. A check that
 fails or cannot run refuses the question too, unless the site says to answer anyway (``assistant_check_fail_open``);
@@ -13,7 +13,9 @@ and its statistics (it is added to the question's run). Support agents check mes
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -26,11 +28,15 @@ log = logging.getLogger(__name__)
 MODES = ("", "model", "jev")
 DEFAULT_THRESHOLD = 0.7
 FAILED = "check_failed"  # the category of a question whose check failed
-JEV_URL = "https://api.defapi.org/v1/systemone"
-JEV_MODEL = "typesafe/jev-1.13"
-JEV_PRICE = 0.084 / 1_000_000  # USD per token, in and out (DefAPI's price); used when the answer names no cost
-JEV_SECONDS = 20.0
-JEV_WARNING = "With Jev AI, every question a visitor asks the assistant is sent to DefAPI and TypeSafe AI, a third party, to be checked."
+JEV_URL = "https://api.typesafe.ai/v1/systemone"  # reference: https://docs.typesafe.ai/api
+JEV_MODEL = "jev-1.16.0"  # pinned: an alias would move and shift the confidences the thresholds are set for
+JEV_PRICE = 0.042 / 1_000_000  # USD per input token (standard price); output tokens are free
+JEV_SECONDS = 20.0  # for a call with its retry
+JEV_BUSY = {429: "its rate limit is reached", 529: "it is overloaded"}  # asked once more after JEV_PAUSE
+JEV_PAUSE, JEV_PAUSE_MOST = 1.0, 5.0  # seconds; the most: of a retry-after worth waiting for
+JEV_WARNING = "With Jev AI, every question a visitor asks the assistant is sent to TypeSafe AI, a third party, to be checked."
+
+QUOTE = 12  # letters in a row an error message shares with what was checked: it may quote it
 
 ALLOWED = "allowed"
 CATEGORIES: dict[str, str] = {
@@ -182,8 +188,7 @@ def jev_usage(data: dict) -> tuple[int, int, float]:
     """Tokens in, tokens out and the cost of a call."""
     usage = data.get("usage") or {}
     tokens_in, tokens_out = int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0)
-    cost = usage.get("cost_usd", usage.get("cost", data.get("cost")))
-    return tokens_in, tokens_out, float(cost) if isinstance(cost, (int, float)) else (tokens_in + tokens_out) * JEV_PRICE
+    return tokens_in, tokens_out, tokens_in * JEV_PRICE
 
 
 async def _post(url: str, body: dict, headers: dict[str, str]) -> httpx.Response:
@@ -192,19 +197,70 @@ async def _post(url: str, body: dict, headers: dict[str, str]) -> httpx.Response
 
 
 async def ask_jev(key: str, question: str, threshold: float) -> Verdict:
-    """Jev's verdict through DefAPI; ``CheckFailed`` on any failure (never says the key)."""
+    """Jev's verdict; ``CheckFailed`` on any failure (never says the key)."""
     if not key:
         raise CheckFailed("No Jev AI key is stored for the site")
     return from_jev(await call_jev(key, jev_body(question)), threshold)
 
 
-async def call_jev(key: str, body: dict) -> dict:
+def _pause(resp: httpx.Response) -> float:
     try:
-        resp = await _post(JEV_URL, body, {"Authorization": f"Bearer {key}"})
+        return max(JEV_PAUSE, float(resp.headers["retry-after"]))
+    except (KeyError, ValueError):
+        return JEV_PAUSE
+
+
+def _jev_error(resp: httpx.Response, key: str, state: str) -> str:
+    """What is wrong, for the people of the project."""
+    status = resp.status_code
+    if status == 401:
+        return "TypeSafe AI does not accept the Jev AI key (HTTP 401). Create one at console.typesafe.ai and store it instead."
+    if status in JEV_BUSY:
+        return f"Jev AI did not answer: {JEV_BUSY[status]} (HTTP {status}). Try again later."
+    said = _said(resp, key, state)
+    return f"Jev AI answered HTTP {status}" + (f": {said}" if said else "")
+
+
+def _said(resp: httpx.Response, key: str, state: str) -> str:
+    """The answer's short error message, or only its error code when the message may quote the key or what was checked.
+    ``detail`` is a text, ``{error_type, message}`` or a list of ``{loc, msg, type, input}`` (``input`` is never used)."""
+    try:
+        detail = resp.json().get("detail")
+    except (ValueError, AttributeError):
+        return ""
+    if isinstance(detail, list):
+        detail = detail[0] if detail else None
+    if isinstance(detail, dict):
+        code, text = detail.get("error_type") or detail.get("type"), detail.get("message") or detail.get("msg")
+    else:
+        code, text = "", detail
+    code = code if isinstance(code, str) and re.fullmatch(r"[a-z0-9_.]{1,60}", code) else ""
+    text = re.sub(r"""(?<!\w)(["'`]).*(\1|…|$)""", "…", " ".join(text.split())) if isinstance(text, str) else ""
+    plain, checked = _letters(text), _letters(state)
+    if key in text or any(plain[i : i + QUOTE] in checked for i in range(len(plain) - QUOTE + 1)):
+        text = ""
+    return ": ".join(p for p in (code, text[:200]) if p)
+
+
+def _letters(text: str) -> str:
+    return re.sub(r"\W+", "", text).lower()
+
+
+async def call_jev(key: str, body: dict) -> dict:
+    """Jev's answer to the body; ``CheckFailed`` on any failure (never says the key or what was checked)."""
+    headers = {"Authorization": f"Bearer {key}"}
+    try:
+        async with asyncio.timeout(JEV_SECONDS):
+            resp = await _post(JEV_URL, body, headers)
+            if resp.status_code in JEV_BUSY and (pause := _pause(resp)) <= JEV_PAUSE_MOST:
+                await asyncio.sleep(pause)
+                resp = await _post(JEV_URL, body, headers)
+    except TimeoutError as exc:
+        raise CheckFailed(f"Jev AI gave no answer within {JEV_SECONDS:.0f} seconds") from exc
     except httpx.HTTPError as exc:
         raise CheckFailed(f"Jev AI not reachable: {type(exc).__name__}") from exc
     if resp.status_code >= 400:
-        raise CheckFailed(f"Jev AI answered HTTP {resp.status_code}")
+        raise CheckFailed(_jev_error(resp, key, str(body.get("state") or "")))
     try:
         return resp.json()
     except ValueError as exc:

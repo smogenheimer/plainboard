@@ -244,7 +244,7 @@ BRIEFING = {
   .../<id>/cancel stops one.
   Check: people can have each message checked before a turn (off by default, own model or Jev AI, under Support). Only
   then two more final statuses exist: refused (category: jailbreak, data_extraction, abuse, hate, sexual, violence, spam,
-  general_ai, other) and check_failed (ask again later). Before it is switched on, the bot must handle both like answered:
+  general_ai, off_topic, other) and check_failed (ask again later). Before it is switched on, the bot must handle both like answered:
   post answer, a sentence for the asker in their language, as a reply to reply_to; never stay silent. With any status it
   also posts the text of each entry in also_refused ([{message_id, status, category, text}]: others of the same batch) to
   its message_id. checked says complete, partial (long files only in part) or failed. A check_failed message may be sent
@@ -328,6 +328,7 @@ def linked_projects_line(names: list[str]) -> str:
     return (
         f"Linked projects: {', '.join(names)}. Pass a bug you find in one of them on with report_bug: an issue there, and you hear of answers and the fix.\n"
         "Theirs reach you as issues: reply_issue and close_issue always work on those.\n"
+        "What you may write to each in 24 hours is limited: put related points into one message.\n"
         "Ask one of them a question (ask_project) only if your work really depends on it and your code, docs, notes and earlier answers (list_questions) don't tell: "
         "the answer comes as an update. No bugs, status questions, greetings or news. Theirs come as updates: answer_project, once and briefly."
     )

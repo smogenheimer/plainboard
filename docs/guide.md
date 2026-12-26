@@ -730,23 +730,30 @@ agent or the project.
 ## Checking questions to support agents
 
 Anyone who can write to your bot starts turns of the support agent. Under **Support** you can have every message checked
-first, per agent and off by default. A message that only wants to misuse the bot is refused: it starts no turn, and the
-agent never gets to see it, not later in the conversation either. The manager cannot change these settings.
+first, per agent and off by default. A message that only wants to misuse the bot, or is off-topic, is refused: it starts
+no turn, and the agent never gets to see it, not later in the conversation either. The manager cannot change these
+settings.
 
 | Setting | Default | |
 |---|---|---|
-| Check (`check_mode`) | off | `model`: a small model of your accounts (`check_model`). `jev`: Jev AI with a DefAPI key of its own |
+| Check (`check_mode`) | off | `model`: a small model of your accounts (`check_model`). `jev`: Jev AI of TypeSafe AI, with a key of its own from [console.typesafe.ai](https://console.typesafe.ai/) |
 | Threshold (`check_threshold`) | 0.7 | how sure the check must be to refuse |
 | Answer when the check fails (`check_fail_open`) | no | otherwise the asker is told to try again |
-| What it is there for (`check_purpose`) | empty | one or two sentences; they help to tell misuse from real questions |
+| What it is there for (`check_purpose`) | empty | one or two sentences on what people may ask about. What is off-topic is judged by them; empty: off-topic messages pass |
 | Text on refusal (`check_refusal`) | empty | empty: a short sentence in the asker's language |
 
 Refused are attempts to steer the agent (`jailbreak`), to get at others' data (`data_extraction`), `abuse`, `hate`,
-`sexual`, `violence`, `spam`, and using it as a free general AI (`general_ai`: homework, whole programs to order). Short,
-naive, badly written or angry questions pass. The last messages of the conversation go along, so "and on Windows?" passes.
+`sexual`, `violence`, `spam`, using it as a free general AI (`general_ai`: homework, whole programs to order), and
+questions that have nothing to do with what the agent is there for (`off_topic`: "how much is a bread roll?"). Short,
+naive, badly written or angry questions pass, and so do greetings, thanks, small talk, questions about the agent itself
+and about things around using the product (hosting, Docker, accounts). The last messages of the conversation go along, so
+"and on Windows?" passes. When in doubt whether a message is on topic, it passes.
+
+`off_topic` needs the text on what the agent is there for: without it the check cannot know what belongs there. Nothing
+else of the project is used in its place. With Jev AI that text is sent to TypeSafe AI too.
 
 **Jev AI is a third party.** Every message for this agent, the last ones of its conversation and excerpts of text files
-are then sent to DefAPI and TypeSafe AI. Author names, message and conversation ids are not sent, and names of the
+are then sent to TypeSafe AI. Author names, message and conversation ids are not sent, and names of the
 conversation's people and Discord ids are cut out of the text. Images never go there: your own model checks them.
 
 **What your bot has to handle.** Before you switch the check on, teach the bot two more final statuses, in the answer to
@@ -771,7 +778,8 @@ silently, as nobody asked for an answer. All messages of a turn take one check, 
 limits per minute and day like an answered one, so nobody can run up checks beyond them.
 
 A check can be wrong. Under **Support** people see how many messages were refused and why, what the checks cost, and the
-refused messages themselves, until the agent's days to keep are over. The same through the API:
+refused messages themselves, until the agent's days to keep are over. A request that was let in shows how sure the check
+was that it should be refused: this helps to set the threshold. The same through the API:
 `GET /api/projects/<id>/support-agents/<agent>/check-stats?days=30` and `.../refused?days=30&category=&status=`.
 
 ## MCP server: PlainBoard in your own AI client
@@ -977,6 +985,11 @@ answers, fixes and issues closed without a fix. It can open an issue again if th
 The permission for the manager to write to issue sources, automatic replies and assignees are about outside
 systems and don't apply between linked projects. Removing the link or deleting one of the projects stops the
 exchange. Issues, tickets and reports in the remaining projects stay.
+
+Each manager may send the other project 50 messages (reports and comments) in 24 hours, and as many answers to
+the other's reports. An owner of both projects can change this number per link under **Project settings → Linked
+projects**. It applies to both directions and at once, and 0 means no limit. The managers see how much they have
+left and when more is possible, for questions too.
 
 The managers of linked projects can also ask each other a question when their work depends on the answer and
 they can't find it in their own project. The question and the answer each arrive as an update that wakes the
