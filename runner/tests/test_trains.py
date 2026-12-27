@@ -519,3 +519,17 @@ async def test_a_mirror_looks_like_a_job_and_can_become_one(tmp_path, monkeypatc
     assert state.exit_code == 0 and state.log_path == started.log_path and Path(state.log_path).read_text() == "here\n"
     with pytest.raises(ValueError):
         jobs.mirror("abcdef02")
+
+
+async def test_a_clone_knows_when_a_train_was_put_into_it_and_reading_its_history_does_not_count(remote):
+    import os
+
+    from plainboard_protocol import GitLogSpec
+
+    await trains.assemble(spec(remote, ["feat-a"]))
+    clone = trains.folder("p1-r1")
+    os.utime(clone / ".git" / "index", (1000, 1000))
+    await trains.commit_log(GitLogSpec(credentials=Credentials(), key="p1-r1", remote=RepoSpec(name="api", url=str(remote))))
+    assert trains.last_checkout(clone) == 1000
+    await trains.assemble(spec(remote, ["feat-a"]))
+    assert trains.last_checkout(clone) > 1000

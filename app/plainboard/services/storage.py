@@ -58,6 +58,7 @@ EMERGENCY_AGAIN = timedelta(minutes=5)  # near full and nothing could go: tried 
 EMERGENCY_TOLD = timedelta(hours=1)  # a notice with a cleanup run at most this often, in between only what went
 EMERGENCY_IDLE = timedelta(days=1)  # members idle this long lose build outputs first (as the runner's soft level)
 EMERGENCY_AT_ONCE = 4  # folders cleaned at once: one that hangs holds up no other
+CLONE_WAIT = 20  # seconds the last step of a round waits for an earlier one in the same clone of the landing checks
 EMERGENCY_ROUND = 600  # seconds after which a round no longer waits for a step that hangs
 KEPT = 10
 LIST_WAIT = 40  # seconds the runner waits for new sizes for a tool call, which must answer in time; earlier sizes count meanwhile
@@ -80,6 +81,10 @@ BUILD_EVERY = timedelta(hours=1)  # build outputs no process uses are swept this
 BUILD_IDLE = timedelta(hours=3)  # ... those untouched this long (compile results; installed dependencies only above the target)
 BUILD_HIGH_AGAIN = timedelta(minutes=20)  # above the target: swept again this often, also younger ones ...
 BUILD_HOT = timedelta(minutes=30)  # ... untouched this long, the biggest first ...
+# Build outputs of the landing checks' clones: kept between checks on purpose, without them a check builds everything anew.
+TRAIN_IDLE = timedelta(days=7)  # not checked this long: they go whatever the disk ...
+TRAIN_IDLE_HIGH = timedelta(days=2)  # ... above the target already after this ...
+TRAIN_AGED = timedelta(days=1)  # ... and, if all else is not enough, of those checked often what has piled up this long: one full build a day at most
 BUILD_BELOW = 10.0  # ... until this many points below the target: the target is a ceiling, not a level to stay at
 INSTALLED = frozenset({"node_modules", ".venv", "venv"})  # installed dependencies: below the target they stay (reinstalling costs a step)
 
@@ -253,11 +258,6 @@ class Listing:
         """Folder (as the runner measures it) → project."""
         root = get_config().workspaces_root.rstrip("/")
         out = {f.path: p.id for f in self.machine.folders if (p := cleanup_service.project_of(f.path, root, self.projects))}
-        from .usage import _train_project
-
-        for f in self.machine.folders:
-            if f.kind == "train" and (pid := _train_project(f.path, root)) is not None:
-                out[f.path] = pid
         out.update({i.candidate.path: i.project_id for i in self.items if i.candidate.what in ("home", "cache") and i.project_id is not None})
         return out
 
@@ -390,7 +390,7 @@ async def listing(
     for r in all_repos:
         clones[r.project_id].append(r.name)
     folders = cleanup_service.folders(projects, agents, busy, turns, machine.folders, root, clones, locked)
-    found = await runner.cleanup_candidates(CandidatesSpec(folders=folders, wait=wait))
+    found = await runner.cleanup_candidates(CandidatesSpec(folders=folders, trains=True, wait=wait))
     by_folder = {f"{root}/{p.slug}/{a.slug}": a for a in agents for p in projects if p.id == a.project_id and not p.workspace_path}
     items = []
     homes = home_owners([c for c in found if c.what in ("home", "cache")], owners)
@@ -451,6 +451,8 @@ def routine_items(listing: Listing, project_id: int, now: float) -> list[Item]:
     out = []
     for i in listing.visible(project_id):
         c = i.candidate
+        if c.train:  # the sweep's
+            continue
         if c.safety != "safe" or c.bytes < SMALL or c.tool or i.users & listing.busy or i.locked:
             continue
         if c.what in ("workdir", "folder"):
@@ -476,20 +478,27 @@ def sweep_items(listing: Listing, now: float, need: int) -> list[Item]:
     """The build outputs the sweep deletes, of every project and also of members with an open assignment: never while a
     turn or job runs in their folder (#246), and only those no process uses right now (the runner looked: none works in it
     or in the folder it is in, runs a program from it or has a file in it open). Compile results untouched for ``BUILD_IDLE``; with ``need`` (above the target) also younger ones and installed
-    dependencies untouched for ``BUILD_HOT``, the biggest first, until that much is free. The biggest first."""
-    old, young = [], []
+    dependencies untouched for ``BUILD_HOT``, the biggest first, until that much is free. The biggest first. Those of the landing checks go
+    later (``TRAIN_IDLE``), and of a clone checked often only with ``need`` and after all others."""
+    old, young, checks = [], [], []
     for i in listing.items:
         c = i.candidate
         if c.what != "build" or not c.unused or i.locked or c.safety not in ("safe", "busy") or c.bytes < SMALL or not c.modified:
             continue
         age = now - c.modified
+        if c.train and c.warm_since:
+            if age >= (TRAIN_IDLE_HIGH if need else TRAIN_IDLE).total_seconds():
+                old.append(i)
+            elif need and age >= BUILD_HOT.total_seconds() and now - c.warm_since >= TRAIN_AGED.total_seconds():
+                checks.append(i)
+            continue
         min_age = sweep_min_age(c, now)
         if min_age == BUILD_IDLE.total_seconds():
             old.append(i)
         elif need and age >= min_age:
             young.append(i)
     freed = sum(i.candidate.bytes for i in old)
-    for i in sorted(young, key=lambda i: -i.candidate.bytes):
+    for i in [*sorted(young, key=lambda i: -i.candidate.bytes), *sorted(checks, key=lambda i: -i.candidate.bytes)]:
         if freed >= need:
             break
         old.append(i)
@@ -550,6 +559,8 @@ def item_line(item: Item, project_id: int, busy: set[int]) -> str:
     what = {"build": "build output", "folder": "folder of a removed agent", "workdir": "extra work folder", "cache": "cache", "home": "home folder"}[c.what]
     if item.agent is not None and c.what in ("build", "workdir"):
         what += f" of {item.agent.name}"
+    if c.train:
+        what += " of the landing checks"
     details = []
     if c.what in ("home", "cache") or c.parent:
         whose = "yours" if item.project_id == project_id else "shared"

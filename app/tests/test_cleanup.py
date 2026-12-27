@@ -940,3 +940,46 @@ def test_a_listing_on_a_busy_machine_says_that_it_still_measures_or_how_old_it_i
     assert "this is an earlier look, 30 min ago" in storage.tool_listing(listed, project, None, SETTINGS)
     old.looked = time.time()
     assert "earlier look" not in storage.tool_listing(listed, project, None, SETTINGS)
+
+
+def test_the_regular_sweep_and_the_emergency_free_the_landing_checks_build_outputs_and_their_projects_manager_hears_it(client, project):
+    pid, slug = project["id"], project["slug"]
+    other = client.post("/api/projects", json={"name": "Other Project", "description": "Someone else's"}).json()
+    wait_for(lambda: idle(client, pid) and idle(client, other["id"]))
+    manager, theirs = (agents_by_slug(client, p)["manager"] for p in (pid, other["id"]))
+    fake, watcher = client.app_ref.state.runner, client.app_ref.state.cleanup
+    now, day, root = time.time(), 86400, "/home/agent/.plainboard/trains"
+    clones = {"week": f"{root}/p{pid}-r1", "days": f"{root}/p{pid}-r2-release", "often": f"{root}/p{pid}-r3", "new": f"{root}/p{pid}-r4", "other": f"{root}/p{other['id']}-r5"}
+    path = {k: f"{c}/target" for k, c in clones.items()}
+
+    def build(key, size, changed, made):
+        return CleanupCandidate(path=path[key], what="build", bytes=size * GB, safety="safe", unused=True, train=True, modified=now - changed, checked=now - changed, warm_since=now - made)
+
+    fake.candidates = [build("week", 2, 8 * day, 30 * day), build("days", 3, 3 * day, 4 * day), build("often", 38, 3600, 2 * day), build("new", 30, 3600, 7200), build("other", 1, 3 * day, 4 * day)]
+    fake.machine_usage = MachineUsage(volumes=[_volume(60)])
+    _tick(client)
+    client.portal.call(watcher.wait_regular)
+    assert [p for d in fake.deletes for p in d.paths] == [path["week"]]  # below the target only what no check used for a week
+
+    listed = client.portal.call(_listing, fake)
+    assert {i.candidate.path for i in listed.visible(other["id"])} == {path["other"]}
+    assert "build output of the landing checks" in storage.item_line(listed.visible(other["id"])[0], other["id"], set())
+
+    storage.TREND.samples = []
+    fake.machine_usage = MachineUsage(volumes=[_volume(90)])
+    _tick(client, utcnow() + timedelta(minutes=25))
+    assert [d.paths for d in fake.deletes if d.unused][-1] == [path["often"], path["days"], path["other"]]  # one made today stays
+    notes = [t for t in _inbox(client, theirs["id"]) if "PlainBoard deleted build outputs" in t]
+    assert len(notes) == 1 and path["other"] in notes[0] and path["often"] not in notes[0]
+    assert path["often"] in [t for t in _inbox(client, manager["id"]) if "PlainBoard deleted build outputs" in t][-1]
+
+    storage.TREND.samples = []
+    fake.urgent = _once(CleanupResult())
+    fake.machine_usage = MachineUsage(volumes=[_volume(98)], folders=[FolderUsage(path=clones["new"], kind="train", bytes=30 * GB)])
+    _tick(client, utcnow() + timedelta(minutes=50))
+    assert [s.level for s in fake.cleanups if [f.path for f in s.folders] == [clones["new"]]] == ["soft", "hard"]
+
+
+async def _listing(runner):
+    async with sessionmaker()() as s:
+        return await storage.listing(s, runner)

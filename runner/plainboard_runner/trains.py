@@ -15,7 +15,7 @@ from pathlib import Path
 
 from plainboard_protocol import SUMMARY_FILES, SUMMARY_SUBJECTS, BranchSummary, ChangedFile, CheckResult, Credentials, GitCommit, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTag, GitTagsResult, GitTagsSpec, JobSpec, JobState, RepoSpec, TidyBranch, TidyResult, TidySpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec
 
-from . import jobs
+from . import deletions, jobs
 from .workspace import WorkspaceError, config_args, git_env, run_cmd
 
 log = logging.getLogger(__name__)
@@ -47,6 +47,27 @@ def folder(key: str) -> Path:
 
 def _lock(key: str) -> CloneLock:
     return _locks.setdefault(key, CloneLock())
+
+
+def clones() -> list[Path]:
+    try:
+        return sorted(p for p in trains_root().iterdir() if not p.is_symlink() and (p / ".git").is_dir())
+    except OSError:
+        return []
+
+
+def in_use(where: Path) -> bool:
+    """Someone works in the clone (``_lock``), or a check starts or runs there."""
+    lock = _locks.get(where.name)
+    return (lock is not None and lock.locked()) or deletions.beginning(where) or jobs.runs_in(where)
+
+
+def last_checkout(where: Path) -> float:
+    """When a train or check was last put into the clone (git writes the index then, never when it only fetches)."""
+    try:
+        return (where / ".git" / "index").stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 class Git:
@@ -210,6 +231,7 @@ async def _summary(git: Git, before: str, after: str) -> BranchSummary:
     summary.subjects = [s.strip() for s in out.splitlines() if s.strip()]
     return summary
 async def _clean(where: Path) -> None:
+    await deletions.starting(where)  # the lock is held: no cleanup begins there now, one under way is waited for
     keep = [f"--exclude=/{name}" for name in warm_builds(where)]
     await run_cmd(["git", "clean", "-q", "-fdx", *keep], cwd=where, env={})
 
@@ -220,11 +242,14 @@ async def start_check(spec: TrainCheckSpec) -> JobState:
     where = folder(spec.key)
     if not (where / ".git").exists():
         raise WorkspaceError("The train has not been assembled on this runner")
-    if spec.clean_head:
-        async with _lock(spec.key):
-            await run_cmd(["git", "checkout", "-q", "-f", "--detach", spec.clean_head], cwd=where, env={})
-            await _clean(where)
-    return await jobs.start(JobSpec(id=spec.id, command=spec.command, workspace=str(where), credentials=spec.credentials, env={"PLAINBOARD_BUILD": spec.id}), cwd=where)
+    with deletions.begin(where):
+        if not await deletions.starting(where, jobs.CLEANUP_WAIT):
+            raise WorkspaceError("PlainBoard still deletes build outputs in this clone because the disk is short: start the check again in a minute")
+        if spec.clean_head:
+            async with _lock(spec.key):
+                await run_cmd(["git", "checkout", "-q", "-f", "--detach", spec.clean_head], cwd=where, env={})
+                await _clean(where)
+        return await jobs.start(JobSpec(id=spec.id, command=spec.command, workspace=str(where), credentials=spec.credentials, env={"PLAINBOARD_BUILD": spec.id}), cwd=where)
 
 
 async def land(spec: TrainLandSpec) -> CheckResult:

@@ -21,7 +21,11 @@ nothing may work in it (no process has its working directory there). What goes, 
    (``CACHEDIR.TAG`` of cargo, ``pyvenv.cfg``). Soft: build output and tool caches; hard: also
    installed dependencies (``node_modules``, virtualenvs) and ``dist``/``build``.
 
-Never: uploads, the database, secrets, the runner's own clones, anything of a project with a folder
+The clones of the landing checks (trains.py) lose only their build outputs, by the same rules, and never while someone works
+in the clone or a check starts or runs there (``_clone_held``). A build folder there goes as a whole: cargo keeps no
+record of when it last used a file (a dependency built once keeps its old date), so trimming by age would take what each check needs.
+
+Never: uploads, the database, secrets, the runner's own clones themselves, anything of a project with a folder
 of its own (the app does not send those), git history. ``git gc`` is not run on purpose: git runs
 ``gc --auto`` itself, and a forced one rewrites the packs, which is a lot of writing for little room.
 """
@@ -43,7 +47,7 @@ from pathlib import Path
 
 from plainboard_protocol import QUICK_CHECK_FOLDER, SCRATCH, CandidatesSpec, CleanedItem, CleanupCandidate, CleanupFolder, CleanupResult, CleanupSpec, DeleteSpec, TrimSpec, UnpushedSpec, UnpushedWork
 
-from . import config, deletions, disk, jobs
+from . import config, deletions, disk, jobs, trains
 from .usage import folder_of
 
 log = logging.getLogger(__name__)
@@ -59,6 +63,8 @@ CACHES = (".cargo/registry/cache", ".npm/_cacache", ".cache/pip", ".cache/yarn")
 CACHE_UNUSED_DAYS = {"soft": 30, "hard": 7}
 SEARCH_DEPTH = 3  # clones are searched this deep below an agent's folder
 GIT_TIMEOUT = 300
+JUST_ASSEMBLED = 600  # seconds a train's clone is left alone after a checkout: its check is about to start
+OFTEN_CHECKED = 2 * 86400  # a clone checked within this: deleting its build outputs makes the next check build everything anew
 BUSY = "a cleanup runs already"  # the app knows this answer and asks again soon
 
 
@@ -446,6 +452,42 @@ def _valid(entry: CleanupFolder) -> Path | None:
     return path
 
 
+def _train_clone(path: str | Path) -> Path | None:
+    """The train's clone a path is, or is in."""
+    return next((c for c in trains.clones() if _within(str(path), str(c))), None)
+
+
+def _clone_held(clone: Path, cwds: set[str]) -> str:
+    """Why nothing may be deleted in a train's clone now ("": it may)."""
+    if trains.in_use(clone):
+        return "a landing check runs there"
+    if any(_within(c, str(clone)) for c in cwds):
+        return "a process works in it"
+    if time.time() - trains.last_checkout(clone) < JUST_ASSEMBLED:
+        return "a landing check is about to start there"
+    return ""
+
+
+def _run_clone(spec: CleanupSpec, clone: Path, now: float, asked: float, result: CleanupResult) -> None:
+    if now - trains.last_checkout(clone) < (0 if spec.level == "hard" else MIN_IDLE_SECONDS["soft"]):
+        return
+    with deletions.claim(clone) as free:
+        if not free:
+            result.skipped.append(BUSY)
+            return
+        for path in build_outputs(clone, "hard"):  # installed dependencies too: the next train's clean takes them anyway
+            if result.freed >= spec.need:
+                break
+            cwds = _cwds()
+            if _clone_held(clone, cwds) or deletions.overtaken(clone, asked):
+                result.skipped.append(f"{clone}: in use")
+                break
+            if _unused(path, cwds, _opened()):
+                _remove([path], "build", result)
+            else:
+                result.skipped.append(f"{path}: in use")
+
+
 def run(spec: CleanupSpec, now: float | None = None, asked: float | None = None) -> CleanupResult:
     """``spec.urgent`` (nearly full): nothing is measured first; the app sends one folder at a time, so that one that hangs
     holds up no other, and none for the logs and caches. ``asked``: when the request came (``time.monotonic``); where a turn
@@ -490,6 +532,9 @@ def _run_folders(spec: CleanupSpec, now: float, asked: float, result: CleanupRes
     for entry in sorted(spec.folders, key=lambda f: (not f.orphan, f.idle_since)):
         if result.freed >= spec.need:
             break
+        if (clone := _train_clone(entry.path)) is not None and str(clone) == entry.path:
+            _run_clone(spec, clone, now, asked, result)
+            continue
         folder = _valid(entry)
         if folder is None:
             result.skipped.append(f"{entry.path}: not an agent's folder")
@@ -1009,7 +1054,31 @@ def _home_candidates(home: Path, look: _Look, wanted: Callable[[Path], bool] = _
     return found
 
 
+def _train_candidates(look: _Look, wanted: Callable[[Path], bool] = _everything) -> list[CleanupCandidate]:
+    """The build outputs in the trains' clones, without sizes."""
+    found = []
+    for clone in trains.clones():
+        if not wanted(clone):
+            continue
+        held, checked = _clone_held(clone, look.cwds), trains.last_checkout(clone)
+        often = "" if time.time() - checked >= OFTEN_CHECKED else "landing checks use it often, the next one builds everything anew"
+        warm = trains.warm_builds(clone)
+        for path in build_outputs(clone, "hard"):
+            unused = not held and _unused(path, look.cwds, look.opened)
+            since = 0.0
+            if path.parent == clone and path.name in warm:
+                with contextlib.suppress(OSError):
+                    since = (path / "CACHEDIR.TAG").stat().st_mtime
+            found.append(
+                CleanupCandidate(
+                    path=str(path), what="build", safety="busy" if held or often else "safe", why=held or often, unused=unused, locked=not unused, train=True, warm_since=since, checked=checked
+                )
+            )
+    return found
+
+
 HOME = "home"  # the shared home's key in ``_looked``, next to the agent folders' paths
+TRAINS = "trains"  # and that of the trains' clones
 _looked: dict[str, tuple[float, list[CleanupCandidate]]] = {}  # agent folder or HOME → when it was last looked at whole, what may be offered of it
 _clones: dict[str, list[Path]] = {}  # agent folder → its clones at that look
 
@@ -1021,15 +1090,20 @@ class StillLooking(Exception):
         super().__init__(f"Still looking through the folders on this busy machine ({done} of {total} done), it goes on by itself: ask again in some minutes.")
 
 
-def _look_at(entries: list[tuple[CleanupFolder, Path]], home: Path | None) -> None:
+def _look_at(entries: list[tuple[CleanupFolder, Path]], home: Path | None, clones_too: bool = False) -> None:
     """Look at these folders and keep what may be offered of each, those never looked at first, then the longest ago."""
     todo: list[tuple[str, CleanupFolder | None, Path]] = [(str(folder), entry, folder) for entry, folder in entries]
     if home is not None:
         todo.append((HOME, None, home))
+    if clones_too:
+        todo.append((TRAINS, None, trains.trains_root()))
     for key, entry, folder in sorted(todo, key=lambda x: _looked.get(x[0], (0.0, []))[0]):
         look, at = _look_now(), time.time()
         try:
-            found = _home_candidates(folder, look) if entry is None else _folder_candidates(entry, folder, look)
+            if key == TRAINS:
+                found = _train_candidates(look)
+            else:
+                found = _home_candidates(folder, look) if entry is None else _folder_candidates(entry, folder, look)
             clones = [] if entry is None else repos(folder)
         except Exception:  # e.g. deleted meanwhile: the others are looked at all the same
             log.exception("Could not look for cleanup candidates in %s", folder)
@@ -1041,15 +1115,16 @@ def _look_at(entries: list[tuple[CleanupFolder, Path]], home: Path | None) -> No
             _clones[key] = clones
 
 
-def _kept_look(entries: list[tuple[CleanupFolder, Path]], home: Path | None, deadline: float) -> list[CleanupCandidate]:
+def _kept_look(entries: list[tuple[CleanupFolder, Path]], home: Path | None, deadline: float, clones_too: bool = False) -> list[CleanupCandidate]:
     """A new look if it is done by the deadline, else the earlier one of each folder not done (``CleanupCandidate.looked``
     says when); the look goes on for the next call. Only for listings: a deletion always looks again itself."""
-    keys = [str(folder) for _, folder in entries] + ([HOME] if home is not None else [])
+    keys = [str(folder) for _, folder in entries] + ([HOME] if home is not None else []) + ([TRAINS] if clones_too else [])
     asked = time.time()
     for _ in range(2):  # a look for another call may run already: then once more for what it did not do
         due = [(e, f) for e, f in entries if _looked.get(str(f), (0.0, []))[0] < asked]
         at_home = home if home is not None and _looked.get(HOME, (0.0, []))[0] < asked else None
-        if not (due or at_home) or not _in_background("look", lambda d=due, h=at_home: _look_at(d, h), _until(deadline)):
+        at_trains = clones_too and _looked.get(TRAINS, (0.0, []))[0] < asked
+        if not (due or at_home or at_trains) or not _in_background("look", lambda d=due, h=at_home, t=at_trains: _look_at(d, h, t), _until(deadline)):
             break
     with _lock:
         done = [k for k in keys if k in _looked]
@@ -1067,7 +1142,7 @@ def candidates(spec: CandidatesSpec, only: set[str] | None = None, sizes: bool =
     home = Path.home()
     entries = [(e, f) for e in spec.folders if (f := _valid(e)) is not None]
     if only is None and deadline is not None:
-        found = _kept_look(entries, home if spec.home else None, deadline)
+        found = _kept_look(entries, home if spec.home else None, deadline, spec.trains)
     else:
 
         def wanted(path: Path) -> bool:
@@ -1080,6 +1155,8 @@ def candidates(spec: CandidatesSpec, only: set[str] | None = None, sizes: bool =
         found = [c for entry, folder in entries if wanted(folder) for c in _folder_candidates(entry, folder, look, wanted)]
         if spec.home:
             found += _home_candidates(home, look, wanted, exact)
+        if spec.trains:
+            found += _train_candidates(look, wanted)
         for c in found:
             c.looked = at
 
@@ -1087,6 +1164,8 @@ def candidates(spec: CandidatesSpec, only: set[str] | None = None, sizes: bool =
         measured = _measure([Path(c.path) for c in found], _until(deadline))
         for c in found:
             c.bytes, c.modified = measured.get(c.path, (0, 0.0))
+            if c.train and c.modified:
+                c.modified = max(c.modified, c.checked)  # a check that built nothing new used it all the same
             c.measured = _measured.get(c.path, 0.0) if c.path in measured else 0.0
             if c.what in ("home", "cache"):
                 inside = sorted(((Path(p).name, n) for p, (n, _) in measured.items() if os.path.dirname(p) == c.path), key=lambda e: -e[1])
@@ -1190,7 +1269,7 @@ def delete(spec: DeleteSpec, asked: float | None = None) -> CleanupResult:
     it or uses it), not even with ``force``. ``unused``: only build outputs no process uses now. ``asked``: see ``run``."""
     asked = time.monotonic() if asked is None else asked
     paths = [os.path.normpath(os.path.expanduser(p)) for p in spec.paths]
-    found = {c.path: c for c in candidates(CandidatesSpec(folders=spec.folders), only=set(paths), sizes=False)}
+    found = {c.path: c for c in candidates(CandidatesSpec(folders=spec.folders, trains=True), only=set(paths), sizes=False)}
     result = CleanupResult()
     for path in paths:
         c = found.get(path)
@@ -1210,6 +1289,8 @@ def delete(spec: DeleteSpec, asked: float | None = None) -> CleanupResult:
             with deletions.claim(path) as free:
                 if not free or deletions.overtaken(path, asked):
                     result.skipped.append(f"{path}: " + ("in use" if free else BUSY))
+                elif c.train and (held := _clone_held(_train_clone(path) or Path(path), _cwds())):  # the one before can take a while
+                    result.skipped.append(f"{path}: in use ({held})")
                 elif c.what == "workdir":
                     _remove_workdir(Path(path), result)
                 else:

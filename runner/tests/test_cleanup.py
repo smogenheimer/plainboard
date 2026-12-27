@@ -743,3 +743,95 @@ def test_a_listing_answers_in_time_when_the_checks_before_the_sizes_are_slow(ws,
     assert time.monotonic() - started < 8
     assert again[str(repo / "target")].bytes == 20_000 and again[str(repo / "target")].looked == first[str(repo / "target")].looked
     cleanup._work["look"].join(10)
+
+
+def train(tmp_path, key, checked, made=None):
+    """A clone of the landing checks with cargo's folder in it: when a train was last put into it, when the folder was made."""
+    from plainboard_runner import trains
+
+    root = trains.trains_root()
+    root.mkdir(parents=True, exist_ok=True)
+    repo = clone(tmp_path, root, key)
+    (repo / "target" / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+    (repo / "notes").mkdir()
+    (repo / "notes" / "unclear").write_text("x")
+    now = time.time()
+    os.utime(repo / "target" / "CACHEDIR.TAG", (now - (made or checked),) * 2)
+    os.utime(repo / ".git" / "index", (now - checked,) * 2)
+    return repo
+
+
+def test_the_landing_checks_clones_offer_and_lose_only_their_build_outputs_and_none_while_a_check_uses_them(ws, tmp_path, monkeypatch):
+    import asyncio
+
+    from plainboard_protocol import CandidatesSpec, Credentials, DeleteSpec, TrainCheckSpec
+
+    from plainboard_runner import trains
+
+    monkeypatch.setattr(jobs, "_jobs", {})
+    monkeypatch.setattr(trains, "_locks", {})
+    idle, often, fresh = train(tmp_path, "p1-r1", 5 * DAY), train(tmp_path, "p1-r2", 3600, 3 * DAY), train(tmp_path, "p2-r3-release", 60)
+    assert not cleanup.candidates(CandidatesSpec())  # an app that does not know them is not offered any
+    for spec in (CandidatesSpec(trains=True), CandidatesSpec(trains=True, wait=20)):
+        found = {c.path: c for c in cleanup.candidates(spec)}
+        a, b, c = (found[str(r / "target")] for r in (idle, often, fresh))
+        assert (a.safety, a.unused, b.safety, b.unused, c.safety, c.locked) == ("safe", True, "busy", True, "busy", True)
+        assert a.train and time.time() - b.warm_since > 2 * DAY and time.time() - b.modified < DAY
+        assert not [p for p in found if "notes" in p or ".git" in p]
+
+    async def check(key, job):
+        return await trains.start_check(TrainCheckSpec(credentials=Credentials(), key=key, id=job, command="sleep 20"))
+
+    async def scenario():
+        await check("p1-r1", "c1")
+        os.utime(idle / ".git" / "index", (0, 0))
+        paths = [str(r / "target") for r in (idle, often, fresh)]
+        folders = [CleanupFolder(path=str(r)) for r in (idle, often, fresh)]
+        assert not cleanup.delete(DeleteSpec(paths=[paths[0], paths[2]], force=True)).items
+        async with trains._lock("p1-r2"):  # a train is assembled there
+            assert not cleanup.run(CleanupSpec(level="hard", need=10**12, folders=folders, urgent=True)).items
+        assert not cleanup.run(CleanupSpec(level="soft", need=10**12, folders=folders, urgent=True)).items  # soft: only those not checked for a day
+        assert cleanup.delete(DeleteSpec(paths=[paths[1]], unused=True)).freed > 0
+        jobs.stop("c1")
+        while jobs.runs_in(idle):
+            await asyncio.sleep(0.05)
+        assert cleanup.run(CleanupSpec(level="soft", need=10**12, folders=folders, urgent=True)).freed > 0
+
+    asyncio.run(scenario())
+    assert not (idle / "target").exists() and not (often / "target").exists() and (fresh / "target").exists()
+    assert all((r / "src.rs").exists() and (r / "notes" / "unclear").exists() and (r / ".git" / "HEAD").exists() for r in (idle, often))
+
+
+def test_a_landing_check_that_starts_waits_for_a_deletion_under_way_in_its_clone(ws, tmp_path, monkeypatch):
+    import asyncio
+    import threading
+
+    from plainboard_protocol import Credentials, TrainCheckSpec
+
+    from plainboard_runner import trains
+
+    monkeypatch.setattr(jobs, "_jobs", {})
+    monkeypatch.setattr(trains, "_locks", {})
+    repo = train(tmp_path, "p1-r1", 5 * DAY)
+    deleting, release, real = threading.Event(), threading.Event(), cleanup._rmtree
+
+    def slow(path):
+        deleting.set()
+        release.wait(10)
+        return real(path)
+
+    monkeypatch.setattr(cleanup, "_rmtree", slow)
+
+    async def scenario():
+        spec = CleanupSpec(level="hard", need=10**12, folders=[CleanupFolder(path=str(repo))], urgent=True)
+        cleaning = asyncio.create_task(asyncio.to_thread(cleanup.run, spec))
+        await asyncio.to_thread(deleting.wait, 10)
+        start = asyncio.create_task(trains.start_check(TrainCheckSpec(credentials=Credentials(), key="p1-r1", id="c2", command="true")))
+        await asyncio.sleep(0.3)
+        assert not start.done() and not jobs._jobs
+        release.set()
+        await asyncio.wait_for(asyncio.gather(start, cleaning), 10)
+        assert len(cleaning.result().items) == 1  # nothing more went once the check wanted to start
+        await asyncio.sleep(0.3)
+
+    asyncio.run(scenario())

@@ -1,4 +1,4 @@
-"""Deleting in an agent's folder and starting a turn or job there exclude each other here too. The app's gate
+"""Deleting in an agent's folder (or a train's clone) and starting a turn or job (a check) there exclude each other here too. The app's gate
 (``services/cleanup.Gate``) opens when it no longer waits for a cleanup (its request timed out, the connection broke, it
 was started anew), but the cleanup goes on in its thread here, or only begins once a thread is free."""
 
@@ -18,13 +18,19 @@ POLL = 0.1
 _lock = threading.Lock()
 _deleting: set[str] = set()  # agent folders a cleanup works in now
 _started: dict[str, float] = {}  # agent folder → when a turn or job was last started there
+_begins: dict[str, int] = {}  # folders a job starts in right now: not among the jobs yet
 
 
 def _folder(path: str | Path) -> str | None:
-    """The agent folder a path is in: two levels below the workspaces root."""
-    path, root = Path(path).resolve(), config.WORKSPACES_ROOT.resolve()
-    parts = path.relative_to(root).parts if path.is_relative_to(root) else ()
-    return str(root.joinpath(*parts[:2])) if len(parts) >= 2 else None
+    """The agent folder a path is in (two levels below the workspaces root), or the train's clone."""
+    from .trains import trains_root  # it imports jobs, which imports this
+
+    path = Path(path).resolve()
+    for root, depth in ((config.WORKSPACES_ROOT.resolve(), 2), (trains_root().resolve(), 1)):
+        parts = path.relative_to(root).parts if path.is_relative_to(root) else ()
+        if len(parts) >= depth:
+            return str(root.joinpath(*parts[:depth]))
+    return None
 
 
 def overtaken(path: str | Path, asked: float) -> bool:
@@ -49,6 +55,23 @@ def claim(path: str | Path) -> Iterator[bool]:
         if free:
             with _lock:
                 _deleting.discard(folder)
+
+
+def beginning(path: str | Path) -> bool:
+    return _begins.get(_folder(path) or "", 0) > 0
+
+
+@contextlib.contextmanager
+def begin(path: str | Path) -> Iterator[None]:
+    """Around ``starting`` and the start itself, until the job counts as running: no cleanup begins in between."""
+    folder = _folder(path) or ""
+    with _lock:
+        _begins[folder] = _begins.get(folder, 0) + 1
+    try:
+        yield
+    finally:
+        with _lock:
+            _begins[folder] -= 1
 
 
 async def starting(path: str | Path, limit: float | None = None) -> bool:

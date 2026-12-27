@@ -346,7 +346,7 @@ CleanupLevel = Literal["soft", "hard"]
 class CleanupFolder(BaseModel):
     """An agent's folder the app found safe to clean: its agent runs no turn and has no open assignment."""
 
-    path: str  # two levels below the workspaces root
+    path: str  # two levels below the workspaces root; for a cleanup also a train's clone (only its build outputs go)
     idle_since: float = 0  # unix time of its agent's last turn; oldest first
     orphan: bool = False  # no agent has it any more (deleted or renamed): may go entirely if nothing in it is unpushed
     busy: bool = False  # its agent works (turn, open assignment, running job): only listed, deleted only when asked to
@@ -399,11 +399,15 @@ class CleanupCandidate(BaseModel):
     measured: float = 0  # unix time its size was measured (sizes are kept for a while)
     looked: float = 0  # unix time its safety was looked at (0: an older runner); earlier than the listing when the machine is too busy to look again in time
     locked: bool = False  # in use: a turn or job runs in its folder, or a process works in it or uses it; never deleted, not even with force
+    train: bool = False  # build: in the clone of a repository's landing checks
+    checked: float = 0  # train: unix time a train or check was last put into its clone
+    warm_since: float = 0  # train: unix time a build folder that stays between checks was made (0: the next train's clean takes it)
 
 
 class CandidatesSpec(BaseModel):
     folders: list[CleanupFolder] = Field(default_factory=list)  # every agent folder of the projects without a folder of their own
     home: bool = True  # False: only what is in these folders, not the shared home
+    trains: bool = False  # also the build outputs in the clones of the landing checks
     wait: float | None = None  # seconds to wait for sizes measured again; None: until all are
 
 

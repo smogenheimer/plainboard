@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
@@ -222,10 +223,26 @@ def _unix(at: datetime) -> float:
     return (at - datetime(1970, 1, 1)).total_seconds()
 
 
+TRAIN = re.compile(r"/\.plainboard/trains/p(\d+)-r\d+(?:-release)?(?:/|$)")  # landings.train_key, promotions.key
+
+
+def train_project(path: str) -> int | None:
+    """The id of the project whose landing checks (or promotions) run in the clone a path is, or is in."""
+    match = TRAIN.search(path)
+    return int(match[1]) if match else None
+
+
+def train_folders(measured: list[FolderUsage]) -> list[CleanupFolder]:
+    """The clones of the landing checks: only their build outputs go, the runner looks whether a check uses them."""
+    return [CleanupFolder(path=f.path) for f in measured if f.kind == "train"]
+
+
 def project_of(path: str, root: str, projects: list[Project]) -> Project | None:
+    """Whose an agent's folder or a clone of the landing checks is, or what is in it."""
     root = root.rstrip("/")
     if not path.startswith(root + "/"):
-        return None
+        pid = train_project(path)
+        return next((p for p in projects if p.id == pid), None)
     slug = path[len(root) + 1 :].split("/", 1)[0]
     return next((p for p in projects if p.slug == slug and not p.workspace_path), None)
 

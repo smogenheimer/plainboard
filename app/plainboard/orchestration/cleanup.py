@@ -14,6 +14,7 @@ oldest entries first, and the managers of the projects that use them hear it. Me
 
 Build outputs no process uses go also while their agents work (``_sweep``): hourly those untouched for a few hours; above the
 target, before any notice, also younger ones and installed dependencies, the biggest first, until the disk is well below it.
+Those in the clones of the landing checks keep checks fast, so they go later (``storage.TRAIN_IDLE``).
 
 The target is a ceiling, not a budget: a regular cleanup keeps the disk small whatever its level (``_regular``). Daily: old
 job logs, cache files unused for a month, temp leftovers untouched for days, the big shared tool caches trimmed, and of each
@@ -565,6 +566,7 @@ class CleanupWatcher:
             busy, locked = await cleanup_service.busy_agents(s), await cleanup_service.working_agents(s)
             folders = cleanup_service.folders(projects, agents, busy, await cleanup_service.last_turns(s), machine.folders, root, locked=locked)
         sizes = {x.path: x.bytes for x in machine.folders}  # earlier ones: only for the order
+        clones = sorted(cleanup_service.train_folders(machine.folders), key=lambda x: -sizes.get(x.path, 0))
         folders.sort(key=lambda x: -sizes.get(x.path, 0))
         long = cleanup_service._unix(now) - storage.EMERGENCY_IDLE.total_seconds()
         free = f.total - f.used
@@ -580,8 +582,10 @@ class CleanupWatcher:
 
         steps: list[Callable[[], Awaitable[CleanupResult]]] = [shared]
         steps += [partial(self._free, client, cleaning, x, "soft") for x in sorted(folders, key=lambda x: not x.orphan) if not x.busy and (x.orphan or x.idle_since <= long)]
+        steps += [partial(self._free, client, cleaning, x, "soft") for x in clones]  # not checked for a day
         steps.append(caches)
         steps += [partial(self._free, client, cleaning, x, "hard") for x in sorted(folders, key=lambda x: x.busy) if not x.locked and not x.orphan]
+        steps += [partial(self._free_clone, client, cleaning, x) for x in clones]
         sums: dict[int, int] = defaultdict(int)
         for path, size in sizes.items():
             if (project := cleanup_service.project_of(path, root, projects)) is not None:
@@ -675,6 +679,13 @@ class CleanupWatcher:
             if level == "hard" and result.skipped != BUSY:
                 self._emptied[x.path] = (time.monotonic(), result.freed)
             return result
+
+    async def _free_clone(self, client: Any, cleaning: _Round, x: CleanupFolder) -> CleanupResult:
+        """What no check uses in a clone of the landing checks. With few folders its soft step may still run: a short wait."""
+        until = time.monotonic() + storage.CLONE_WAIT
+        while self._runs.gate.held(x.path) and time.monotonic() < until:
+            await asyncio.sleep(0.05)
+        return await self._free(client, cleaning, x, "hard")
 
     def _emptied_since(self, folder: str, since: float) -> int | None:
         """The bytes that went there if what no process uses was deleted since then."""

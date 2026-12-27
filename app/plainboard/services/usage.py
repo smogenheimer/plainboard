@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 from datetime import UTC, datetime
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,7 +26,6 @@ from ..schemas import AgentUsageOut, FolderOut, MachineOut, ProjectUsageOut, Run
 
 LOW_FREE_SHARE = 0.1  # a volume is short of room below a tenth free ...
 LOW_FREE_BYTES = 10 * 2**30  # ... or below 10 GB
-TRAIN = re.compile(r"^p(\d+)-r\d+$")  # landings.train_key
 
 
 @dataclass
@@ -83,8 +81,7 @@ def _within(path: str, folder: str) -> bool:
 
 def _train_project(path: str, root: str) -> int | None:
     """The project of a train's clone (outside the workspaces)."""
-    match = None if _within(path, root) else TRAIN.match(Path(path).name)
-    return int(match[1]) if match else None
+    return None if _within(path, root) else cleanup_service.train_project(path)
 
 
 CPU_WINDOWS_HOURS = (1, 6, 24)

@@ -44,6 +44,7 @@ class Job:
     finished_at: float | None = None
     preview: str = ""
     stopping: asyncio.Task[None] | None = None
+    cwd: Path | None = None
 
 
 _jobs: dict[str, Job] = {}
@@ -112,11 +113,16 @@ async def start(spec: JobSpec, cwd: Path | None = None) -> JobState:
             stderr=asyncio.subprocess.STDOUT,
             start_new_session=True,  # its own process group, so stop() reaches its children too
         )
-    job = Job(proc=proc, log_path=log_path)
+    job = Job(proc=proc, log_path=log_path, cwd=cwd)
     _jobs[spec.id] = job
     _spawn_task(_watch(job, {**spec.credentials.secrets, "GH_TOKEN": spec.credentials.github_token or ""}))
     log.info("Job %s started (pid %s)", spec.id, proc.pid)
     return _state(job)
+
+
+def runs_in(folder: Path) -> bool:
+    """Whether a job started in that folder still runs."""
+    return any(j.cwd is not None and j.finished_at is None and j.cwd.is_relative_to(folder) for j in list(_jobs.values()))
 
 
 def _mirrors(job_id: str) -> bool:
