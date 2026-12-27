@@ -222,6 +222,27 @@ def fullest(windows: list[LimitWindow], model: str | None = None) -> float:
     return max([1.0 if w.status == "rejected" else w.utilization for w in windows if applies(w, model)], default=0.0)
 
 
+def remaining_percent(windows: list[LimitWindow], period: str) -> float | None:
+    matching = [w for w in windows if not w.model and w.name.endswith(period)]
+    return max(0.0, min(1.0, 1 - fullest(matching))) * 100 if matching else None
+
+
+async def reported_usage(session: AsyncSession, since: str) -> dict[str, list[dict]]:
+    """Only observations. Never project a forecast or replace a past reset with a measured zero."""
+    _, accounts = await _stored(session)
+    return {
+        key: [
+            {
+                "name": name, "model": window.get("model"), "utilization": window.get("utilization"),
+                "seen_at": window.get("seen_at", stored.get("updated_at")), "resets_at": window.get("resets_at"),
+                "daily_growth": {day: value for day, value in stored.get("growth", {}).get(name, {}).get("days", {}).items() if day >= since},
+            }
+            for name, window in stored.get("windows", {}).items()
+        ]
+        for key, stored in accounts.items()
+    }
+
+
 async def windows(session: AsyncSession) -> dict[str, list[LimitWindow]]:
     """Each account's windows (by key) as they are now."""
     _, accounts = await _stored(session)

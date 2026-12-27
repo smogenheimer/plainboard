@@ -54,7 +54,9 @@ async def _wait(ctx: ToolContext, job, minutes: int, *, started: bool = False) -
     await ctx.session.refresh(job)
     if job.status != JobStatus.RUNNING:
         return f"Job #{job.id} has ended ({job.status}, exit code {job.exit_code}). Log: {job.log_path}"
-    return f"Job #{job.id} is still running after {timing_service.duration(seconds)}. Log: {job.log_path}. Go on with what does not depend on it, or end your turn: you continue when it ends." + await _news(ctx)
+    waits = (await ctx.runs.builds.waits(ctx.session, [job.runner_id])).get(job.runner_id)
+    state = f"has waited {timing_service.duration(seconds)} for its build to start, it does not hang: {waits}" if waits else f"is still running after {timing_service.duration(seconds)}."
+    return f"Job #{job.id} {state} Log: {job.log_path}. Go on with what does not depend on it, or end your turn: you continue when it ends." + await _news(ctx)
 
 
 async def _news(ctx: ToolContext) -> str:
@@ -65,7 +67,7 @@ async def _news(ctx: ToolContext) -> str:
 
 @tool(
     "start_job",
-    "Run a slow shell command (build, install, test suite) outside your turn. With wait_minutes you get its result in this turn if it ends in time; otherwise it arrives as an update when it ends, and your assignment stays open until then.",
+    "Run in background. Result now or by update. Servers run until stopped.",
     StartJobArgs,
 )
 async def start_job(ctx: ToolContext, args: StartJobArgs) -> str:
@@ -107,15 +109,19 @@ def _age(job) -> str:
 async def list_jobs(ctx: ToolContext, _args) -> str:
     jobs = await job_service.recent_for_agent(ctx.session, ctx.agent.id)
     lines = []
+    team = [j for j in await job_service.running_for_project(ctx.session, ctx.project.id) if j.agent_id != ctx.agent.id] if ctx.agent.is_manager else []
+    waits = await ctx.runs.builds.waits(ctx.session, [j.runner_id for j in (*jobs, *team) if j.status == JobStatus.RUNNING])
+
+    def waiting(job) -> str:
+        return f" · its build has not started: {waits[job.runner_id]}" if job.runner_id in waits else ""
+
     for job in jobs:
         code = f", exit {job.exit_code}" if job.exit_code is not None else ""
-        lines.append(f"#{job.id} {job.status}{code}: {truncate(job.command, 100)} · log: {job.log_path}")
+        lines.append(f"#{job.id} {job.status}{code}: {truncate(job.command, 100)} · log: {job.log_path}{waiting(job)}")
     names = {a.id: a.name for a in await agent_service.list_for_project(ctx.session, ctx.project.id)} if ctx.agent.is_manager else {}
-    if ctx.agent.is_manager:
-        team = [j for j in await job_service.running_for_project(ctx.session, ctx.project.id) if j.agent_id != ctx.agent.id]
-        if team:
-            lines.append("Running in the team:")
-            lines += [f"#{j.id} {names.get(j.agent_id, '?')}, since {_age(j)}: {truncate(j.command, 100)}" for j in team]
+    if team:
+        lines.append("Running in the team:")
+        lines += [f"#{j.id} {names.get(j.agent_id, '?')}, since {_age(j)}: {truncate(j.command, 100)}{waiting(j)}" for j in team]
     # Detached processes and containers of earlier turns (#187): they stop when their agent is paused or stopped.
     left = await ctx.runs.leftovers(ctx.session, list(names) or [ctx.agent.id], stop=False)
     if left:

@@ -68,7 +68,7 @@ class JobWatcher:
                     log.info("Skipping job check: %s", exc)
             for job in asked:
                 await s.refresh(job)
-                state = states.get(job.runner_id)
+                state, _ = await self._runs.builds.seen(s, job.runner_id, states.get(job.runner_id))
                 if job.status != JobStatus.RUNNING or (state and state.running):
                     continue
                 await self._runs.job_ended(s, job, state)

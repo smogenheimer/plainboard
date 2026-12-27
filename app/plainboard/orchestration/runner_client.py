@@ -6,9 +6,11 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 import httpx
-from plainboard_protocol import GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, ProjectFiles, TidyResult, TidySpec, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CompletionResult, CompletionSpec, Credentials, DeleteSpec, JobPort, JobSpec, JobState, LeftoverResult, LeftoverSpec, JobTiming, LimitsEvent, MachineUsage, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, PullRequestCheck, PullRequestComment, PullRequestState, RepoSpec, RunEvent, RunSpec, SkillFetch, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamState, parse_event
+from plainboard_protocol import FolderMoves, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, ProjectFiles, TidyResult, TidySpec, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CompletionResult, CompletionSpec, Credentials, DeleteSpec, JobPort, JobSpec, JobState, LeftoverResult, LeftoverSpec, JobTiming, LimitsEvent, MachineUsage, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, PullRequestCheck, PullRequestComment, PullRequestState, RepoSpec, RunEvent, RunSpec, SkillFetch, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamState, parse_event
+from plainboard_protocol.builds import BuildDescription, BuildPackSpec, BuildPlace
 
 from ..services.errors import ServiceError
 
@@ -21,6 +23,14 @@ RESUME_RETRY_SECONDS = 1.0
 
 class RunnerError(RuntimeError):
     pass
+
+
+class RunnerRefused(RunnerError):
+    """The runner answered, but did not do it. ``status``: its answer."""
+
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.status = status
 
 
 class RunnerUnavailable(RunnerError):
@@ -47,6 +57,22 @@ def unreachable(exc: BaseException) -> str:
     """``Runner unreachable: ExceptionType: text``; some httpx errors (a reset connection) have no text at all."""
     text = str(exc).strip()
     return f"Runner unreachable: {type(exc).__name__}: {text}" if text else f"Runner unreachable: {type(exc).__name__}"
+
+
+async def stage_update(client: httpx.AsyncClient, data: bytes, sha256: str, commit: str, timeout: float = 90) -> None:
+    """The self-update of a runner or a builder: both take it the same way (the runner's selfupdate.py)."""
+    try:
+        resp = await client.post("/update", content=data, headers={"x-plainboard-sha256": sha256, "x-plainboard-commit": commit}, timeout=timeout)
+    except httpx.HTTPError as exc:
+        raise RunnerError(unreachable(exc)) from exc
+    if resp.status_code in (404, 405):
+        raise UpdateRefused("its image is from before runners could update themselves")
+    if resp.status_code >= 400:
+        try:
+            detail = str(resp.json().get("detail"))
+        except (ValueError, AttributeError):
+            detail = resp.text
+        raise (UpdateRefused if resp.status_code == 409 else RunnerError)(detail[:300])
 
 
 class RunnerClient:
@@ -109,18 +135,7 @@ class RunnerClient:
     async def stage_update(self, data: bytes, sha256: str, commit: str, timeout: float = 90) -> None:
         """An external runner's self-update (services/runner_update.py): it checks and unpacks the code.
         UpdateRefused: it can't take it; RunnerError: it did not arrive whole or the line broke."""
-        try:
-            resp = await self._client.post("/update", content=data, headers={"x-plainboard-sha256": sha256, "x-plainboard-commit": commit}, timeout=timeout)
-        except httpx.HTTPError as exc:
-            raise RunnerError(unreachable(exc)) from exc
-        if resp.status_code in (404, 405):
-            raise UpdateRefused("its image is from before runners could update themselves")
-        if resp.status_code >= 400:
-            try:
-                detail = str(resp.json().get("detail"))
-            except (ValueError, AttributeError):
-                detail = resp.text
-            raise (UpdateRefused if resp.status_code == 409 else RunnerError)(detail[:300])
+        await stage_update(self._client, data, sha256, commit, timeout)
 
     async def restart_update(self, commit: str) -> None:
         """The staged update starts: the runner restarts."""
@@ -156,6 +171,42 @@ class RunnerClient:
         """States of the jobs the runner knows; a missing id means it restarted in the meantime."""
         return {k: JobState.model_validate(v) for k, v in (await self._post_job("/jobs/status", ids)).json().items()}
 
+    # --- builds on build servers (#299): the code goes out from here, and a job without a process shows each build
+
+    async def _build(self, method: str, path: str, **options) -> httpx.Response:
+        try:
+            resp = await self._client.request(method, path, **options)
+        except httpx.HTTPError as exc:
+            raise RunnerError(unreachable(exc)) from exc
+        if resp.status_code >= 400:
+            raise RunnerRefused(resp.text[:500], resp.status_code)
+        return resp
+
+    async def describe_build(self, spec: BuildPlace) -> BuildDescription:
+        """What a build of this commit has to find beside its files: branches, tags, submodules."""
+        return BuildDescription.model_validate((await self._build("POST", "/builds/describe", json=spec.model_dump(mode="json"), timeout=httpx.Timeout(300, connect=10))).json())
+
+    @asynccontextmanager
+    async def pack_build(self, spec: BuildPackSpec) -> AsyncIterator[AsyncIterator[bytes]]:
+        """A commit as a git pack, as it is made: it can be larger than what the app may hold."""
+        try:
+            async with self._client.stream("POST", "/builds/pack", json=spec.model_dump(mode="json"), timeout=httpx.Timeout(600, connect=10)) as resp:
+                if resp.status_code >= 400:
+                    raise RunnerRefused((await resp.aread()).decode(errors="replace")[:500], resp.status_code)
+                yield resp.aiter_bytes()
+        except httpx.HTTPError as exc:
+            raise RunnerError(unreachable(exc)) from exc
+
+    async def mirror_job(self, key: str) -> JobState:
+        return JobState.model_validate((await self._build("POST", "/jobs/mirror", json={"id": key})).json())
+
+    async def append_mirror(self, key: str, offset: int, data: bytes) -> int:
+        """Its log is cut at ``offset`` and goes on with ``data``. The length it has then."""
+        return int((await self._build("PUT", f"/jobs/{key}/mirror", params={"offset": offset}, content=data)).json()["length"])
+
+    async def end_mirror(self, key: str, exit_code: int) -> None:
+        await self._build("POST", f"/jobs/{key}/mirror/end", json={"exit_code": exit_code})
+
     async def job_ports(self, ids: list[str]) -> dict[str, list[JobPort]]:
         """The web servers running jobs have started: the runner's job id -> its ports."""
         found = (await self._post_job("/jobs/ports", ids)).json()
@@ -164,6 +215,14 @@ class RunnerClient:
     async def job_listening(self, ids: list[str]) -> dict[str, list[int]]:
         """Every port these jobs listen on, web server or not (who may open a preview): job id -> ports."""
         return (await self._post_job("/jobs/listening", ids)).json()
+
+    async def job_output(self, runner_id: str, limit: int | None = None) -> str | None:
+        """The end of a job's output so far (``limit`` bytes at most); None: the runner no longer knows the job."""
+        return (await self._post_job(f"/jobs/{runner_id}/output" + (f"?limit={limit}" if limit else ""), {})).json()["text"]
+
+    async def forget_job(self, runner_id: str) -> None:
+        """An ended job and its log go at once (a dashboard's script, #217), not after the retention."""
+        await self._post_job(f"/jobs/{runner_id}/forget", {})
 
     async def stop_job(self, runner_id: str) -> bool:
         return (await self._post_job(f"/jobs/{runner_id}/stop", {})).json()["stopped"]
@@ -412,7 +471,7 @@ class RunnerClient:
     async def clean_up(self, spec: CleanupSpec) -> CleanupResult:
         """Free room on the workspaces' volume; can take long (sizes, deleting big folders)."""
         try:
-            resp = await self._client.post("/cleanup", json=spec.model_dump(mode="json"), timeout=3 * 3600)
+            resp = await self._client.post("/cleanup", json=spec.model_dump(mode="json"), timeout=1800 if spec.urgent else 3 * 3600)
             resp.raise_for_status()
             return CleanupResult.model_validate(resp.json())
         except (httpx.HTTPError, ValueError) as exc:
@@ -421,10 +480,14 @@ class RunnerClient:
     async def cleanup_candidates(self, spec: CandidatesSpec) -> list[CleanupCandidate]:
         """What may be deleted, with sizes (measured with du, kept for some minutes) and safety."""
         try:
-            timeout = 1800 if spec.wait is None else spec.wait + 30  # the checks before the sizes take some seconds too
+            timeout = 1800 if spec.wait is None else spec.wait + 30
             resp = await self._client.post("/cleanup/candidates", json=spec.model_dump(mode="json"), timeout=timeout)
+            if resp.status_code == 503 and isinstance(detail := resp.json().get("detail"), str):
+                raise RunnerError(detail)  # it still looks, no folder sizes to answer with yet
             resp.raise_for_status()
             return [CleanupCandidate.model_validate(c) for c in resp.json()]
+        except httpx.ReadTimeout as exc:
+            raise RunnerError("The runner is still measuring, the machine is busy: ask again in some minutes.") from exc
         except (httpx.HTTPError, ValueError) as exc:
             raise RunnerError(unreachable(exc)) from exc
 
@@ -459,6 +522,18 @@ class RunnerClient:
             resp = await self._client.post("/files/remove", json=spec.model_dump(mode="json"), timeout=300)
         except httpx.HTTPError as exc:
             return CheckResult(ok=False, detail=unreachable(exc))
+        if resp.status_code >= 400:
+            return CheckResult(ok=False, detail=resp.text[:300])
+        return CheckResult.model_validate(resp.json())
+
+    async def move_files(self, spec: FolderMoves) -> CheckResult:
+        """``ok=False``: nothing moved. Raises RunnerError when it is not known (no answer)."""
+        try:
+            resp = await self._client.post("/files/move", json=spec.model_dump(mode="json"), timeout=120)
+        except httpx.HTTPError as exc:
+            raise RunnerError(unreachable(exc)) from exc
+        if resp.status_code == 404:
+            return CheckResult(ok=False, detail="The runner is too old to rename folders: update it first.")
         if resp.status_code >= 400:
             return CheckResult(ok=False, detail=resp.text[:300])
         return CheckResult.model_validate(resp.json())
@@ -558,6 +633,10 @@ class RunnerClient:
     async def assemble_train(self, spec: TrainSpec) -> TrainResult:
         """Merge finished branches into one train (one check run for all of them)."""
         return TrainResult.model_validate((await self._github("/trains", spec.model_dump(mode="json"), 900)).json())
+
+    async def publish_train(self, spec: TrainSpec, result: TrainResult) -> TrainResult:
+        body = {"spec": spec.model_dump(mode="json"), "result": result.model_dump(mode="json")}
+        return TrainResult.model_validate((await self._github("/trains/publish", body, 400)).json())
 
     async def check_train(self, spec: TrainCheckSpec) -> JobState:
         """Start the repository's check command on the assembled train; poll it with ``job_status``."""

@@ -5,7 +5,11 @@ At the start, code the runner staged and asked for (``next``) becomes ``current`
 not confirmed within ``TRIAL_SECONDS`` (it started and reached PlainBoard), or the runner ends before
 that, or the container starts again while it is on trial, the old code is put back and ``failed`` says
 why: the runner tells PlainBoard with its next hello. The launcher ends with the runner, so Docker
-(restart: unless-stopped) starts the container again, with nothing of the old processes left."""
+(restart: unless-stopped) starts the container again, with nothing of the old processes left.
+
+As the container's first process it also inherits every process whose parent ended (what a job or an
+agent's shell left in the background) and has to collect it once it ended (``_reap``): otherwise it
+stays in the process table until the container has no process ids left."""
 
 from __future__ import annotations
 
@@ -63,6 +67,16 @@ def prepare() -> None:
         print(f"launcher: starting the update to {target[:10]}, on trial", flush=True)
 
 
+def _reap(runner: subprocess.Popen) -> None:
+    """Collects inherited processes that ended. Never the runner itself: ``runner.wait`` needs its exit
+    code. The runner's own children are not ours, so their exit codes stay with it."""
+    try:
+        while (ended := os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)) and ended.si_pid != runner.pid:
+            os.waitpid(ended.si_pid, 0)
+    except ChildProcessError:
+        pass  # none left
+
+
 def main(argv: list[str]) -> int:
     prepare()
     child = subprocess.Popen(argv, env=dict(os.environ, PLAINBOARD_LAUNCHER="1"))
@@ -72,10 +86,10 @@ def main(argv: list[str]) -> int:
     stopping = 0.0
     while True:
         try:
-            code = child.wait(timeout=5)
+            code = child.wait(timeout=1)
             break
         except subprocess.TimeoutExpired:
-            pass
+            _reap(child)
         if stopping and time.monotonic() - stopping > 30:
             child.kill()
         elif not stopping and (ROOT / "trial").exists() and time.monotonic() - started > TRIAL_SECONDS:

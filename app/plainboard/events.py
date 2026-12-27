@@ -21,6 +21,10 @@ class EventBus:
         self._subscribers[project_id].add(queue)
         return queue
 
+    def join(self, channel: int, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        """This subscriber hears a further channel."""
+        self._subscribers[channel].add(queue)
+
     def unsubscribe(self, project_id: int, queue: asyncio.Queue[dict[str, Any]]) -> None:
         self._subscribers[project_id].discard(queue)
 
@@ -34,4 +38,10 @@ class EventBus:
                 log.warning("Dropping event for slow subscriber (project %s)", project_id)
 
 
+INSTALLATION = 0  # the channel of what is no project's: the sockets of admins listen to it too (api/ws.py)
 bus = EventBus()
+
+
+def personal(user_id: int) -> int:
+    """The channel of what is only one person's: their sockets listen to it too (api/ws.py)."""
+    return -user_id

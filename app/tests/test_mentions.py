@@ -56,3 +56,24 @@ def test_a_mention_reaches_only_people_with_access_and_is_read_once(client, proj
     assert client.delete(f"/api/projects/{pid}/members/{otto['id']}").status_code == 200
     sign_in(client, "otto", "otto-password")
     assert client.get("/api/mentions").json()["unread"] == 0
+
+
+def test_an_interim_message_is_in_the_chat_at_once_and_the_final_answer_is_the_answer(client, project):
+    pid = project["id"]
+    manager = agents_by_slug(client, pid)["manager"]
+    luchs = new_user(client, "luchs")
+    assert client.put(f"/api/projects/{pid}/members/{luchs['id']}", json={"role": "member"}).status_code == 200
+
+    def texts():
+        messages = client.get(f"/api/agents/{manager['id']}/conversation").json()["messages"]
+        return [m["content"] for m in messages if m["role"] == "assistant" and m["kind"] == "text"]
+
+    chat(client, manager["id"], "Hi\nINTERIM Backup is off, @luchs. Checking why.\nHOLD\nSAY The disk was full, @luchs.")
+    wait_for(lambda: texts() == ["Backup is off, @luchs. Checking why."])  # while the turn still runs
+    runner(client).released = True
+    wait_for(lambda: idle(client, pid))
+    assert texts()[1:] == ["The disk was full, @luchs."]
+    assert client.get(f"/api/projects/{pid}/runs").json()[0]["result_text"] == "The disk was full, @luchs."
+
+    sign_in(client, "luchs", "luchs-password")
+    assert [m["excerpt"] for m in client.get("/api/mentions").json()["items"] if m["author"] == "Manager"] == ["The disk was full, @luchs."]

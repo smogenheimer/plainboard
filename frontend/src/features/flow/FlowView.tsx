@@ -8,7 +8,8 @@ import { Badge, Button, EmptyState, PageHead, Segmented, Spinner } from "../../c
 import { formatDateTime } from "../../lib/format";
 import { useSince } from "../../lib/time";
 import { useShell } from "../layout/shell-context";
-import { clock, elapsedOf, ms, typicalOf, useFlowModel, type FlowModel } from "./flow";
+import { BuildsList } from "../builds/BuildsList";
+import { clock, elapsedOf, ms, startOf, typicalOf, useFlowModel, waits, type FlowModel } from "./flow";
 import { Branch, Held, Mark, Progress, Who } from "./parts";
 import { PromoteButton, PromotionLine } from "./Promote";
 
@@ -35,7 +36,7 @@ function Stages({ m }: { m: FlowModel }) {
   const items = [
     [t("flow.working"), live.work.filter((w) => w.status !== "background").length],
     [t("flow.handed"), live.branches.filter((b) => b.status === "waiting" || b.status === "repairing" || b.status === "stuck").length],
-    [t("flow.checking"), live.trains.reduce((n, x) => n + x.size, 0)],
+    [t("flow.checking"), live.trains.reduce((n, x) => n + (waits(x) ? 0 : x.size), 0)],
     [t("flow.landed"), live.branches.filter((b) => b.status === "merged" && Date.now() - ms(b.merged_at) < 24 * 3600_000).length],
   ] as const;
   return (
@@ -216,17 +217,22 @@ export function FlowView() {
                   {handed.length === 0 && <Empty>{t("flow.noneHanded")}</Empty>}
                 </Lane>
 
-                <Lane title={t("flow.checking")} count={trains.reduce((n, x) => n + x.size, 0)}>
+                <Lane title={t("flow.checking")} count={trains.reduce((n, x) => n + (waits(x) ? 0 : x.size), 0)}>
                   {trains.map((train) => (
                     <div key={train.id} className="border-b border-line px-2.5 py-2">
                       <div className="flex items-baseline gap-2">
-                        <Mark kind={train.status === "blocked" ? "you" : "run"} />
+                        <Mark kind={train.status === "blocked" ? "you" : waits(train) ? "plan" : "run"} />
                         <span className="font-extrabold">{t("flow.train", { n: train.id })}</span>
                         <span className="flex-1" />
                         <span className="text-fg-2">{t("flow.branches", { count: train.size })}</span>
                       </div>
                       {train.status === "blocked" ? (
                         <p className="my-2 text-fg-2">{t("flow.blocked")}</p>
+                      ) : waits(train) ? (
+                        <>
+                          <p className="mt-1 text-fg-2">{t("flow.waits", { count: repo.check_interval_minutes })}</p>
+                          <p className="font-semibold">{startOf(train, m.now, t)}</p>
+                        </>
                       ) : (
                         <>
                           {typical ? <Progress elapsed={elapsedOf(train, m.now)} typical={typical} className="my-2" /> : <div className="h-2" />}
@@ -278,6 +284,8 @@ export function FlowView() {
             </div>
           );
         })}
+
+        <BuildsList />
 
         <div className="px-4 pb-8">
           <div className="rule-b flex min-h-9 flex-wrap items-center gap-2 pb-1">

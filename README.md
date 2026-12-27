@@ -214,7 +214,9 @@ check** (format, lint) runs at once, the full **check command** once per train. 
 - **Runners on other servers.** A project's agents can work on a server of their own: it only needs
   Docker and connects out to PlainBoard ([below](#agents-on-another-server)).
 - **PlainBoard in your own AI client.** PlainBoard is an MCP server: with a personal token, Claude
-  Desktop, Claude Code, Cursor and others work with your projects, with your role.
+  Desktop, Claude Code, Cursor and others work with your projects, with your role. With OIDC they can
+  also sign in through your identity provider ([guide](docs/guide.md#mcp-sign-in-with-oauth); web-based
+  clients need their host in `PLAINBOARD_MCP_OAUTH_REDIRECT_HOSTS`, default `claude.ai`).
 - **A look at what was built.** Agents post a link to the page they started, and the **Browser** view
   shows it as the agent sees it.
 - **Show progress on your website.** Tickets can have a title and text for customers, in several
@@ -292,9 +294,14 @@ services:
       PLAINBOARD_SECURE_COOKIES: ${PLAINBOARD_SECURE_COOKIES:-}
       PLAINBOARD_HSTS: ${PLAINBOARD_HSTS:-true}
       PLAINBOARD_ALLOWED_ORIGINS: ${PLAINBOARD_ALLOWED_ORIGINS:-}
+      PLAINBOARD_TRUSTED_PROXIES: ${PLAINBOARD_TRUSTED_PROXIES:-}
+      # Only the board, without agents: for your own AI client through MCP (docs/guide.md, "MCP server").
+      PLAINBOARD_RUNNERLESS: ${PLAINBOARD_RUNNERLESS:-false}
       # auto: PostgreSQL in the "db" below. An installation that has its data in SQLite stays on it until
       # you move it with one click in Settings (docs/guide.md, "PostgreSQL"). Or sqlite, or a PostgreSQL
       # server of yours: postgresql://user:password@host:5432/name.
+      PLAINBOARD_MCP_PROJECT_MANAGEMENT: ${PLAINBOARD_MCP_PROJECT_MANAGEMENT:-false}
+      PLAINBOARD_MCP_RATE_LIMIT: ${PLAINBOARD_MCP_RATE_LIMIT:-120}
       PLAINBOARD_DATABASE: ${PLAINBOARD_DATABASE:-auto}
       PLAINBOARD_RUNNER_URL: http://runner:8090
       PLAINBOARD_INTERNAL_URL: http://app:8080
@@ -395,6 +402,7 @@ The runner updates itself to PlainBoard's version. Should PlainBoard ask for it:
 | Change the look | The palette button: three designs, each light and dark |
 | Run it on a server | `.env`: a setup password (`PLAINBOARD_PASSWORD`), behind a reverse proxy with TLS: [guide](docs/guide.md#behind-a-reverse-proxy) |
 | Use another port than 8080 | `.env`: `PLAINBOARD_PORT=9000` |
+| Use only the board, with your own AI client through MCP | `.env`: `PLAINBOARD_RUNNERLESS=true`: [guide](docs/guide.md#only-the-board-without-agents) |
 | Let agents work in a folder on your machine | `.env`: `PLAINBOARD_WORKSPACES_DIR`, then **Project settings → Advanced → Shared folder** |
 
 `.env` is optional: a file next to your `docker-compose.yml`. [`.env.example`](.env.example) explains each line. The [guide](docs/guide.md) walks

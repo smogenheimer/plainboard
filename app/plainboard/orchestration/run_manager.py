@@ -26,6 +26,7 @@ import re
 import secrets
 import time
 from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -36,6 +37,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..config import get_config
+from ..db import connection_lost
 from ..events import bus
 from ..models import (
     ACTIVE_RUN_STATUSES,
@@ -43,6 +45,8 @@ from ..models import (
     Assignment,
     AssignmentStatus,
     Attachment,
+    Build,
+    BuildStatus,
     Comment,
     Conversation,
     Decision,
@@ -66,10 +70,13 @@ from ..models import (
 from ..schemas import AssignmentOut, MessageOut, RunOut, TaskUpdate
 from ..services import agents as agent_service
 from ..services import board as board_service
+from ..services import builds as build_service
+from ..services import cleanup as cleanup_service
 from ..services import decisions as decision_service
 from ..services import docs as docs_service
 from ..services import docs_proposals
 from ..services import ideas as idea_service
+from ..services import issue_links
 from ..services import ticket_state
 from ..services import flow_log
 from ..services import jobs as job_service
@@ -91,11 +98,14 @@ from ..services import accounts as account_service
 from ..services import limits as limits_service
 from ..services import settings as settings_service
 from ..services import supervisor as supervisor_service
+from ..services import signals as signal_service
 from ..services.errors import NotFound, ServiceError, WaitEnded
+from ..services.tool_outputs import ToolOutputs
 from ..services.util import truncate
 from ..tools import registry
+from . import actions as action_flow
 from . import inbox, prompts, tool_code
-from .context import ContextManager, workspace_path
+from .context import ContextManager, hard_limit, should_compress, workspace_path
 from .runner_client import RunnerClient, RunnerError, RunnerStreamBroken, RunnerUnavailable
 from .runner_updates import RunnerUpdates
 from .runners import Runners
@@ -122,6 +132,10 @@ CUT_SHORT_SECONDS = 300
 EMPTY_TURN = "The turn ended without a single step (no answer, no tool call), also when tried once more"
 SWITCH_TRIES = 3  # a turn turned away by a used-up plan limit runs again on another account, this often at most
 RUNNER_TRIES, RUNNER_RETRY_SECONDS = 12, 5.0  # how long a turn waits for a runner that is not up yet (about a minute, plus connect timeouts)
+# A turn whose database connection breaks before the runner has it starts again after these pauses, then waits in the queue.
+START_PAUSES, START_HOLD_SECONDS = (0.5, 2.0, 5.0), 30.0
+END_PAUSES = (1.0, 2.0, 5.0, 10.0, 20.0)  # ... and one that breaks while a turn's end is written: that is written again
+HINT_SECONDS = 5.0  # how long the start of an assignment waits for the hint of related history
 LOST = "The turn broke off: the runner no longer had it"
 LOST_AFTER_SECONDS = 60  # a turn the runner does not list for this long is over (check_turns)
 # An assignment turn that a used-up plan limit or an overloaded provider ended is not a failure of the work:
@@ -130,6 +144,20 @@ LOST_AFTER_SECONDS = 60  # a turn the runner does not list for this long is over
 # setting limit_retries allows, then it goes to the manager as failed with this reason.
 LIMIT_RETRIES_EXHAUSTED = "limit retries exhausted"
 OVERLOADED = re.compile(r"overloaded|\b529\b|\b503\b.*unavailable", re.IGNORECASE)  # the provider's message, not a limit of the account
+
+
+@dataclass
+class Before:
+    """What ``_prepare`` found and changes for good, step by step, so that ``_put_back`` can undo it."""
+
+    assignment_id: int | None = None
+    task_id: int | None = None
+    conversation: dict[str, Any] = field(default_factory=dict)  # what tells the next turn what its agent has not seen yet
+    inbox: set[int] = field(default_factory=set)
+    job_news: bool = False
+    comment_news: set[int] = field(default_factory=set)
+    resumed: int | None = None
+    marks_landing: bool = False  # the assignment closes its ticket if that stays as it is: its own move to In Progress does not count
 
 
 @dataclass
@@ -143,7 +171,10 @@ class RunContext:
     assignment_id: int | None = None  # the piece of work this turn belongs to
     task_id: int | None = None
     tools: frozenset[str] | None = None  # the only tools it may call (a question, orchestration/questions.py); None: its role's
+    outputs: ToolOutputs = field(default_factory=ToolOutputs)
     doc_chat: Any = None  # a visitor's question to a doc site's assistant (orchestration/docs_assistant.Chat): its tools only
+    support: Any = None  # a support agent's answer to a question from outside (orchestration/support.Turn): ``tools`` holds its permissions'
+    turn: tuple[str, int, str | None] | None = None  # the turn's text, its message and scratchpad: a fresh session is built from them again
 
 
 def _count_and_age(stats: tuple[int, datetime | None] | None) -> tuple[int, int]:
@@ -159,10 +190,18 @@ class Outcome:
     error: str | None = None
     cancelled: bool = False
     last_text: str | None = None
+    usage_details: dict = field(default_factory=dict)
     tool_messages: dict[str, int] = field(default_factory=dict)
     resumed: bool = False
     limited: bool = False  # the provider reported a used-up plan limit of the account during the turn
     broken: bool = False  # the connection to the runner broke during the turn
+    provider: str = ""  # the provider the turn ran on: its session means nothing to another one
+
+    @property
+    def session_lost(self) -> bool:
+        """A resumed turn failed at once because the provider no longer has its session."""
+        failed = self.error or (self.result.error if self.result and self.result.is_error else None)
+        return self.resumed and not self.cancelled and not self.tool_messages and not self.last_text and _session_lost(failed)
 
     @property
     def broke_early(self) -> bool:
@@ -216,19 +255,29 @@ class RunManager:
         self._sm = sessionmaker
         self.runner = runner  # the built-in runner: what is the installation's, not a project's
         self.runners = Runners(runner)  # each project's runner (orchestration/runners.py)
+        from .builds import Builds
+
+        self.builds = Builds(self)  # check runs on build servers (#299), for the projects that switched them on
+        self.gate = cleanup_service.Gate(self._working)  # starts wait while PlainBoard deletes in their folder (#246)
         self.updates = RunnerUpdates(self)  # external runners update themselves when free
         self.runners.on_connect = lambda _runner_id: self._wake.set()
         self.context = ContextManager(self.runners)
+        self._summary_tasks: set[asyncio.Task[None]] = set()  # summaries taken over while their agent is free
+        agent_service.waits_for = self.waits_for
         from .questions import Questions  # it builds on this module
 
         self.questions = Questions(self)  # people's questions beside the chat: no queue, read only
         from .docs_assistant import DocsAssistant
 
         self.docs_assistant = DocsAssistant(self)  # visitors' questions on doc sites: no queue, no built-in tools
+        from .support import Support
+
+        self.support = Support(self)  # questions from outside to support agents (#253): no queue, only their permissions' tools
         from .ideas import Ideas
 
         self.ideas = Ideas(self)  # sorting ideas and planning tickets from them: no queue, no tools
         self.wake_landing: Callable[[int], None] = lambda repository_id: None  # the landing watcher's wake (main.py)
+        self.issue_transport: Callable[[], Any] = lambda: None  # GitHub for the issue tools: the issue watcher's (main.py; tests mock it)
         self._uploads: dict[int, set[str]] = {}  # external runner -> attachment files it has
         self._copying: dict[tuple[int, int], asyncio.Task[None]] = {}  # (runner, project) -> attachments being copied in the background
         self._seen: dict[int, float] = {}  # runner id -> when its last_seen_at was last written (monotonic)
@@ -252,6 +301,7 @@ class RunManager:
         self._cancel_requested: set[int] = set()
         self._streams: dict[int, float] = {}  # run id -> when its current request to the runner began
         self._preparing: set[int] = set()  # running turns not handed to the runner yet (prompt, attachments copied)
+        self._start_holds: dict[int, float] = {}  # queued turns the database was away for -> when they may start again (monotonic)
         self._missing: dict[int, float] = {}  # running turn -> since when the runner does not list it
         self._lost: set[int] = set()  # turns being ended because the runner lost them
         self._limits_asked = 0.0
@@ -272,6 +322,8 @@ class RunManager:
         # Running turn -> questions and chat messages (runs) it was told to end its turn for (#150): an assignment
         # turn that ends while one of them still waits stays open, and goes on after it (_settle).
         self._interrupts: dict[int, set[int]] = {}
+        # Running turn -> waiting chat run -> its messages (part ids) the turn got as a notice with a key (#219)
+        self._chat_got: dict[int, dict[int, set[int]]] = {}
         self._resumed: set[int] = set()  # assignments whose next turn goes on after such an interruption
         # agent -> what changes its waiting chat run (a message joining, one withdrawn): read and write back
         # the parts one after the other, so no message overwrites another. The app runs as one process.
@@ -489,12 +541,22 @@ class RunManager:
             bus.publish(project_id, "uploads.copying", {"done": 0, "total": 0})
             raise
 
+    @property
+    def runnerless(self) -> bool:
+        return get_config().runnerless
+
+    def require_runner(self) -> None:
+        if self.runnerless:
+            raise ServiceError("Agent turns are unavailable in runnerless mode.", 409)
+
     async def start(self) -> None:
         async with self._sm() as s:
             self.paused = await pause_service.state(s) is not None  # a pause holds across the restart it was made for
             await self.runners.load(s)
             for runner_id in self.runners.in_use()[1:]:
                 self.runners.away_since.setdefault(runner_id, time.monotonic())  # until it connects
+        if self.runnerless:
+            return
         await self._recover_interrupted()
         async with self._sm() as s:
             await supervisor_service.recover(s)  # proposals a restart cut off while they were carried out
@@ -633,6 +695,8 @@ class RunManager:
                     *self._state_tasks.values(),
                     *self._resting,
                     *self._orphan_checks,
+                    *self.context.summarizing.values(),
+                    *self._summary_tasks,
                 )
                 if task is not None and not task.done()
             ]
@@ -673,6 +737,7 @@ class RunManager:
         parts: list[dict] | None = None,
     ) -> Run:
         """``paused_ok``: a turn for a paused agent is kept: it waits in the queue until the agent is enabled again."""
+        self.require_runner()
         if not agent.enabled and not stopping and not paused_ok:
             raise ServiceError(f"Agent '{agent.name}' is disabled")
         run = Run(
@@ -733,6 +798,7 @@ class RunManager:
         ``several``: several people work in the project (``users.author``). Then the name also stands
         in front of the text, which is what the agent reads: it has to tell them apart.
         ``key``: the sender's own id of the message; the same message sent again is not taken twice."""
+        self.require_runner()
         if attachment_ids and len(await board_service.chat_attachments(s, agent.project_id, attachment_ids)) != len(set(attachment_ids)):
             raise ServiceError("Unknown attachment")
         part = {"id": 1, "author": author, "text": text, "named": bool(author and several and text.strip()), "attachment_ids": list(attachment_ids or []), "at": _iso(utcnow())}
@@ -756,7 +822,12 @@ class RunManager:
             await s.commit()
             bus.publish(agent.project_id, "run.upserted", RunOut.model_validate(run))
         if busy_run and (text.strip() or attachment_ids):
-            if await self.runners.of(agent.project_id).notify_run(busy_run, prompts.chat_notice(text, len(attachment_ids or []))):
+            if not attachment_ids and self.runners.notice_keys(self.runners.runner_id(agent.project_id)):
+                # The turn answers it right there; once the runner says the agent got it, its own turn is not
+                # needed any more (_chat_read, #219). Not got before the turn ends: its own turn answers it.
+                part_id = max(p["id"] for p in chat_parts(run))
+                await self.runners.of(agent.project_id).notify_run(busy_run, prompts.chat_notice_now(text), key=f"chat:{run.id}:{part_id}")
+            elif await self.runners.of(agent.project_id).notify_run(busy_run, prompts.chat_notice(text, len(attachment_ids or []))):
                 self._unread.setdefault(busy_run, set()).add(run.id)  # it reads it after the step it is in
                 self._interrupts.setdefault(busy_run, set()).add(run.id)
             if ended := self._end_waits(busy_run, "the user wrote to you"):  # no wait is worth more than the user
@@ -900,6 +971,7 @@ class RunManager:
     async def hand_ticket(self, s: AsyncSession, task: Task, author: str | None = None) -> Run:
         """Give a ticket to the project manager, who plans and delegates it. ``author``: who did, where
         several people work in the project (as for ``decision_answered`` and ``user_action_done``)."""
+        self.require_runner()
         manager = await agent_service.get_manager(s, task.project_id)
         busy = await s.scalar(
             select(Run.id).where(Run.agent_id == manager.id, Run.task_id == task.id, Run.trigger == RunTrigger.TICKET, Run.status.in_((RunStatus.QUEUED, RunStatus.RUNNING)))
@@ -925,6 +997,7 @@ class RunManager:
         landing_id: int | None = None,
         train_id: int | None = None,
         source: str | None = None,
+        finish_on_landing: bool = False,
     ) -> Assignment:
         """``source``: who ordered it when no agent did (e.g. "PlainBoard"); else the user or PlainBoard's landing."""
         if task is not None and task.project_id != target.project_id:
@@ -939,6 +1012,7 @@ class RunManager:
             created_by_agent_id=caller.id if caller else None,
             title=title,
             instructions=instructions,
+            finish_on_landing_at=task.updated_at if finish_on_landing and task and caller and caller.is_manager and get_config().automatic_landing_completion else None,
             effort=effort,
             landing_id=landing_id,
             train_id=train_id,
@@ -999,7 +1073,16 @@ class RunManager:
                 reserved.difference_update(ids)
 
     async def _notices_read(self, s: AsyncSession, run_id: int, agent_id: int, keys: list[str]) -> None:
-        """The runner says the turn got these notices: they are read, and kept for recovery."""
+        """The runner says the turn got these notices: chat messages are answered in it (#219), inbox items are
+        read and kept for recovery."""
+        chats: dict[int, set[int]] = {}
+        for key in keys:
+            kind, _, rest = key.partition(":")
+            chat_run, _, part_id = rest.partition(":")
+            if kind == "chat" and chat_run.isdigit() and part_id.isdigit():
+                chats.setdefault(int(chat_run), set()).add(int(part_id))
+        if chats:
+            await self._chat_read(s, agent_id, chats)
         ids = {int(i) for key in keys if key.startswith("inbox:") for i in key.removeprefix("inbox:").split(",") if i.isdigit()}
         if not ids:
             return
@@ -1019,6 +1102,41 @@ class RunManager:
             self._job_news.discard(agent_id)
             self._comment_news.pop(agent_id, None)
         return [item.text for item in items]
+
+    async def _chat_read(self, s: AsyncSession, agent_id: int, got: dict[int, set[int]]) -> None:
+        """The running turn got these waiting chat messages (run -> part ids) and answers them there (#219):
+        their own turn is not needed. The message goes into the chat now, above that answer. A run with a
+        message the turn did not get (one that joined later, files) keeps its turn, and nothing is lost."""
+        busy_run = await s.scalar(select(Run.id).where(Run.agent_id == agent_id, Run.status == RunStatus.RUNNING).limit(1))
+        if busy_run is None:
+            return
+        async with self._chat_locks.setdefault(agent_id, asyncio.Lock()):
+            await s.commit()  # a message may have joined or been withdrawn meanwhile
+            for run_id, part_ids in got.items():
+                seen = self._chat_got.setdefault(busy_run, {}).setdefault(run_id, set())
+                seen.update(part_ids)
+                run = await s.get(Run, run_id, populate_existing=True)
+                if run is None or run.agent_id != agent_id or run.trigger != RunTrigger.CHAT or run.status != RunStatus.QUEUED:
+                    continue
+                now = utcnow()
+                run.read_at = run.read_at or now
+                parts = chat_parts(run)
+                if run.attachment_ids or {p["id"] for p in parts} - seen:
+                    await s.commit()
+                    bus.publish(run.project_id, "run.upserted", RunOut.model_validate(run))
+                    continue
+                conv = await agent_service.conversation_for(s, agent_id)
+                meta: dict = {"trigger": run.trigger, "read_in_run": busy_run}
+                if run.author_name:
+                    meta["author"] = run.author_name
+                meta["parts"] = [{k: p[k] for k in ("author", "text", "attachment_ids", "at", "key") if k in p} for p in parts]
+                message = Message(conversation_id=conv.id, role="user", kind="text", content=run.input_text, meta=meta, run_id=run.id, created_at=now)
+                run.status, run.started_at, run.finished_at = RunStatus.SUCCEEDED, now, now
+                s.add(message)
+                await s.commit()
+                self._chat_got[busy_run].pop(run_id, None)
+                bus.publish(run.project_id, "message.created", MessageOut.model_validate(message))
+                bus.publish(run.project_id, "run.upserted", RunOut.model_validate(run))
 
     async def end_job_wait(self, s: AsyncSession, agent: Agent, reason: str) -> bool:
         """Something for the agent is in its inbox while its turn sits in a wait for a job: end that wait, so
@@ -1085,6 +1203,8 @@ class RunManager:
 
     async def _settle(self, s: AsyncSession, agent_id: int) -> None:
         """Make sure an open assignment that waits for nothing any more gets the turn that finishes it."""
+        if self.runnerless:
+            return
         held = await self._held_assignment(s, agent_id)
         if held is None or await job_service.running_for_assignment(s, held.id):
             return
@@ -1138,6 +1258,8 @@ class RunManager:
         """Queue one turn to process inbox updates, unless a queued run will consume them anyway. A manager's
         wake-up gathers updates for ``wake_gather_seconds`` first (#32), so reports that come one after the
         other share one turn; ``urgent`` (a person answered or wrote) starts it at once."""
+        if self.runnerless:
+            return
         if urgent:
             self._urgent.add(agent_id)
             self._wake.set()
@@ -1176,7 +1298,7 @@ class RunManager:
         """Tickets that were moved to done after their state was last written get it written once
         more, a few per look: also the ones from before this existed. One that fails (no model to
         ask) is not asked for again within the hour."""
-        if self.paused:
+        if self.runnerless or self.paused:
             return
         now = time.monotonic()
         waiting = [task_id for task_id in await ticket_state.behind_closed(s, CLOSED_STATES_LOOKED_AT) if now - self._state_tried.get(task_id, -CLOSED_STATE_RETRY_SECONDS) >= CLOSED_STATE_RETRY_SECONDS]
@@ -1219,7 +1341,8 @@ class RunManager:
                 state = await ticket_state.store(s, task, result.text, until)
                 self._state_tried.pop(task_id, None)  # written: only a failure is held back
                 await flow_log.record(
-                    s, task.project_id, "ticket.state_written", task_id=task.id, reports=len(reports), until=state.until_assignment_id, chars=len(state.text), cost_usd=result.cost_usd, closed=bool(closed)
+                    s, task.project_id, "ticket.state_written", task_id=task.id, reports=len(reports), until=state.until_assignment_id, chars=len(state.text), closed=bool(closed),
+                    agent_id=manager.id, model=spec.model, cost_usd=result.cost_usd, input_tokens=result.input_tokens, output_tokens=result.output_tokens,
                 )  # fmt: skip
                 await board_service.publish_task_id(s, task.id)
         except Exception:
@@ -1342,6 +1465,8 @@ class RunManager:
         A paused (disabled) agent keeps its assignments: they go on when it is enabled again (``resume``).
         ``jobs_end``: everything is paused, so its jobs are stopped for it (``_rest_jobs``).
         Returns whether the agent is still wrapping up."""
+        if self.runnerless:
+            return False
         rows = (await s.execute(select(Run.id, Run.status, Run.assignment_id).where(Run.agent_id == agent.id, Run.status.in_((RunStatus.QUEUED, RunStatus.RUNNING))))).all()
         running = False
         for run_id, status, assignment_id in rows:
@@ -1366,6 +1491,8 @@ class RunManager:
         """An agent was enabled again: what it had open when it was paused goes on by itself. Unless its
         project still rests, the stop its pause asked for is over: a turn told to wrap up may go on (and
         what it left running is not stopped when it ends), a turn queued only to stop its jobs is dropped."""
+        if self.runnerless:
+            return
         if not self.paused and not await s.scalar(
             select(Project.id).where(Project.id == agent.project_id, Project.paused_at.is_not(None) | Project.limit_paused_at.is_not(None))
         ):
@@ -1737,6 +1864,7 @@ class RunManager:
                 log.exception("Dispatcher error")
 
     async def _dispatch_once(self) -> None:
+        self._start_holds = {run_id: until for run_id, until in self._start_holds.items() if until > time.monotonic()}
         async with self._sm() as s:
             queued = (await s.scalars(select(Run).where(Run.status == RunStatus.QUEUED).order_by(Run.id))).all()
             # Every project has its own limit, and counts its own members only. 0 pauses them.
@@ -1796,6 +1924,9 @@ class RunManager:
                 # An external runner that is away: its turns wait for it in the queue. One that runs idle to
                 # update itself still starts what a running turn waits for (an answer) and what wraps up.
                 and (self.runners.ready(r.project_id) if r.parent_run_id is not None or r.stop_requested_at else self.runners.accepts(r.project_id))
+                # Past the hard limit its next turn waits for the summary being made (_compress_later).
+                and r.agent_id not in self.context.holding
+                and r.id not in self._start_holds
             ]
             if candidates:
                 held = await self._held_by_limits(s, [r for r in queued if r.id in {c[0] for c in candidates}])
@@ -1879,12 +2010,11 @@ class RunManager:
         own_login = False
         self._preparing.add(run_id)
         try:
-            prepared = await self._prepare(run_id)
+            prepared = await self._start(run_id, agent_id)
             if prepared is None:
                 return
             spec, ctx = prepared
             own_login = spec.credentials.login_files is not None
-            await self._sync_uploads(ctx.project_id, spec.prompt)
             for attempt in range(RUNNER_TRIES):
                 try:
                     self._streams[run_id] = time.monotonic()
@@ -1902,6 +2032,11 @@ class RunManager:
                     break
                 spec = switched
                 outcome = await self._stream(spec, ctx)
+            if outcome.session_lost and run_id not in self._cancel_requested:
+                # Taken up again in a fresh session, from the summary and the recent messages: nobody sends anything again.
+                log.warning("Run %s: the provider no longer has session %s, it runs in a fresh one", run_id, spec.resume_session_id)
+                spec = await self._fresh_session(spec, ctx)
+                outcome = await self._stream(spec, ctx)
             if (outcome.empty or outcome.broke_early) and run_id not in self._cancel_requested:
                 log.warning("Run %s ended without a single step (%s), it runs once more", run_id, outcome.error or "no result")
                 if outcome.broke_early:
@@ -1909,14 +2044,14 @@ class RunManager:
                 outcome = await self._stream(spec, ctx)
                 if outcome.empty:
                     outcome.error = EMPTY_TURN
-            await self._finish(run_id, outcome)
+            await self._end(run_id, outcome)
         except asyncio.CancelledError:
             ended = Outcome(error=LOST) if run_id in self._lost else Outcome(error="Run cancelled", cancelled=True)
             await asyncio.shield(self._finish(run_id, ended))
             raise
         except Exception as exc:
             log.exception("Run %s failed", run_id)
-            await self._finish(run_id, Outcome(error=str(exc)[:4000]))
+            await self._end(run_id, Outcome(error=str(exc)[:4000]))
         finally:
             if ctx:
                 self._tokens.pop(ctx.token, None)
@@ -1931,9 +2066,12 @@ class RunManager:
             self._job_waits.pop(run_id, None)
             self._unread.pop(run_id, None)
             self._interrupts.pop(run_id, None)
+            self._chat_got.pop(run_id, None)
             self._told.pop(agent_id, None)  # what it did not get stays in its inbox for the next turn
             self._busy_agents.discard(agent_id)
             self._wake.set()
+            if agent_id in self.context.ready:
+                self._take_summary_soon(agent_id)
             try:
                 async with self._sm() as s:
                     rests = select(Project.id, Project.paused_at, Project.limit_paused_at).join(Agent, Agent.project_id == Project.id).where(Agent.id == agent_id)
@@ -1955,7 +2093,108 @@ class RunManager:
             except Exception:
                 log.exception("Could not publish agent state")
 
-    async def _prepare(self, run_id: int) -> tuple[RunSpec, RunContext] | None:
+    async def _working(self, agent_id: int) -> bool:
+        async with self._sm() as s:
+            return agent_id in await cleanup_service.working_agents(s, servers=False)
+
+    async def _folder(self, agent_id: int) -> str:
+        async with self._sm() as s:
+            row = (await s.execute(select(Project, Agent).join(Agent, Agent.project_id == Project.id).where(Agent.id == agent_id))).one_or_none()
+            return workspace_path(row[0], row[1]) if row else ""
+
+    async def _start(self, run_id: int, agent_id: int) -> tuple[RunSpec, RunContext] | None:
+        """Everything a turn needs before the runner gets it. If the database connection breaks meanwhile, what was
+        done is undone and done again in a fresh session. If that does not help the turn waits in the queue: its work
+        has not begun, so nothing has failed. None: no turn starts now."""
+        for pause in (*START_PAUSES, None):
+            before, ctx = Before(), None
+            try:
+                async with self.gate.start(await self._folder(agent_id), agent_id, turn=True):
+                    prepared = await self._prepare(run_id, before)
+                if prepared is not None:
+                    spec, ctx = prepared
+                    self._tokens[ctx.token] = ctx  # only here: _prepare can still break when its session closes, and nobody would take it back
+                    await self._sync_uploads(ctx.project_id, spec.prompt)
+                return prepared
+            except BaseException as exc:
+                if ctx:
+                    self._tokens.pop(ctx.token, None)
+                if not connection_lost(exc):
+                    raise
+                log.warning("Run %s: the database connection broke while it was prepared", run_id, exc_info=True)
+            await self._put_back(run_id, before)
+            if run_id in self._cancel_requested:
+                await self._end(run_id, Outcome(error="Run cancelled", cancelled=True))
+                return None
+            if pause is not None:
+                await asyncio.sleep(pause)
+        log.warning("Run %s waits in the queue: the database connection kept breaking", run_id)
+        self._start_holds[run_id] = time.monotonic() + START_HOLD_SECONDS
+        asyncio.get_running_loop().call_later(START_HOLD_SECONDS + 0.1, self._wake.set)
+        return None
+
+    async def _put_back(self, run_id: int, before: Before) -> None:
+        """Back to the queue as if the turn had not been started; as soon as the database answers."""
+        pause = START_PAUSES[0]
+        while True:
+            try:
+                return await self._undo_start(run_id, before)
+            except Exception as exc:
+                if not connection_lost(exc):
+                    raise
+                log.warning("Run %s is not back in the queue yet, the database is away: %s", run_id, exc)
+            await asyncio.sleep(pause)
+            pause = min(pause * 2, START_HOLD_SECONDS)
+
+    async def _undo_start(self, run_id: int, before: Before) -> None:
+        """In one transaction, and nothing if it is undone already. A ticket moved to In Progress stays there."""
+        async with self._sm() as s:
+            run = await s.get(Run, run_id)
+            if run is None or run.status != RunStatus.RUNNING:
+                return  # its first commit did not get through
+            task_id = run.task_id
+            assignment = await s.get(Assignment, run.assignment_id) if run.assignment_id else None
+            if assignment and run.trigger == RunTrigger.ASSIGNMENT and assignment.status == AssignmentStatus.RUNNING:
+                assignment.status = AssignmentStatus.QUEUED
+            if assignment and before.marks_landing and (task := await s.get(Task, task_id)):
+                assignment.finish_on_landing_at = task.updated_at
+            run.status, run.started_at, run.account_key = RunStatus.QUEUED, None, None
+            run.assignment_id, run.task_id = before.assignment_id, before.task_id
+            conv = await agent_service.conversation_for(s, run.agent_id)
+            for name, value in before.conversation.items():
+                setattr(conv, name, value)
+            messages = list(await s.scalars(select(Message.id).where(Message.run_id == run_id, Message.role == "user")))
+            await s.execute(sql_delete(Message).where(Message.id.in_(messages)))
+            await s.execute(update(InboxItem).where(InboxItem.id.in_(before.inbox)).values(consumed_at=None))
+            await s.commit()
+            if before.job_news:
+                self._job_news.add(run.agent_id)
+            if before.comment_news:
+                self._comment_news.setdefault(run.agent_id, set()).update(before.comment_news)
+            if before.resumed is not None:
+                self._resumed.add(before.resumed)
+            for message_id in messages:
+                bus.publish(run.project_id, "message.deleted", {"id": message_id, "conversation_id": conv.id})
+            bus.publish(run.project_id, "run.upserted", RunOut.model_validate(run))
+            if assignment:
+                bus.publish(run.project_id, "assignment.upserted", AssignmentOut.model_validate(assignment))
+            await agent_service.publish_by_id(s, run.agent_id)
+            await board_service.publish_task_id(s, task_id)
+
+    async def _end(self, run_id: int, outcome: Outcome) -> None:
+        """``_finish``, again in a fresh session if the database connection breaks: the work is done, only its end is not
+        written. Once it is, another try changes nothing."""
+        for pause in END_PAUSES:
+            try:
+                return await self._finish(run_id, outcome)
+            except Exception as exc:
+                if not connection_lost(exc):
+                    raise
+                log.warning("Run %s: the database connection broke while its end was written", run_id, exc_info=True)
+            await asyncio.sleep(pause)
+        await self._finish(run_id, outcome)
+
+    async def _prepare(self, run_id: int, before: Before) -> tuple[RunSpec, RunContext] | None:
         async with self._sm() as s:
             run = await s.get(Run, run_id)
             if run is None or run.status != RunStatus.QUEUED:
@@ -1971,6 +2210,7 @@ class RunManager:
                 return None
             # A wake-up while an assignment is open continues that assignment: its end decides whether
             # the assignment is finished, and its final message is the report then.
+            before.assignment_id, before.task_id = run.assignment_id, run.task_id
             held = await self._held_assignment(s, agent.id, except_run_id=run.id) if run.trigger == RunTrigger.WAKE else None
             if run.trigger == RunTrigger.WAKE and not run.input_text and not await inbox.pending_count(s, agent.id):
                 if held is None or await job_service.running_for_assignment(s, held.id):
@@ -1984,20 +2224,26 @@ class RunManager:
                 # (a job's result, an update) before it took the assignment up.
                 run.assignment_id, run.task_id, run.effort = held.id, held.task_id, run.effort or held.effort
             conv = await agent_service.conversation_for(s, agent.id)
+            before.conversation = {name: getattr(conv, name) for name in ("session_topic", "prompt_sections", "todos_shown")}
             run.status, run.started_at = RunStatus.RUNNING, utcnow()
             await s.commit()
             await s.refresh(run)  # a chat message may have joined until now
+            assignment = await s.get(Assignment, run.assignment_id) if run.assignment_id else None
             if run.trigger == RunTrigger.ASSIGNMENT and run.task_id:
                 # Someone really works on the ticket now. Only this first move waits for the start: a ticket
                 # whose work is queued again (a limit pause) stays in progress.
                 task = await s.get(Task, run.task_id)
                 if task is not None and task.status in (TaskStatus.BACKLOG, TaskStatus.TODO):
+                    before.marks_landing = assignment is not None and assignment.finish_on_landing_at == task.updated_at
                     await board_service.update_task(s, task, TaskUpdate(status="in_progress"))
+                    if before.marks_landing:
+                        assignment.finish_on_landing_at = task.updated_at
 
-            consumed = await inbox.consume_items(s, agent.id)
+            before.inbox = {item_id for item_id, _ in await inbox.unread_since(s, agent.id, 0)}
+            consumed = await inbox.consume_items(s, agent.id, before.inbox)
             updates = [item.text for item in consumed]
+            before.job_news, before.comment_news = agent.id in self._job_news, self._comment_news.pop(agent.id, set())
             self._job_news.discard(agent.id)
-            self._comment_news.pop(agent.id, None)
             files = await board_service.chat_attachments(s, project.id, run.attachment_ids) if run.attachment_ids else []
             if run.input_text or files:
                 text = run.input_text
@@ -2012,7 +2258,8 @@ class RunManager:
                 text = prompts.continue_prompt(held, (await timing_service.ledger(s, held)).text(), interrupted=held.id in self._resumed, order=order)
             else:
                 text = prompts.wake_prompt(agent.is_manager)
-            if held is not None:
+            if held is not None and held.id in self._resumed:
+                before.resumed = held.id
                 self._resumed.discard(held.id)
             meta: dict = {"trigger": run.trigger}
             if run.task_id:
@@ -2028,14 +2275,13 @@ class RunManager:
             if updates:
                 meta["inbox"] = updates
             if files:
-                meta["attachments"] = [{"id": a.id, "filename": a.filename, "content_type": a.content_type, "path": board_service.runner_path(a)} for a in files]
+                meta["attachments"] = [{"id": a.id, "filename": a.filename, "content_type": a.content_type, "size": a.size, "path": board_service.runner_path(a)} for a in files]
             message = Message(conversation_id=conv.id, role="user", kind="text", content=text, meta=meta, run_id=run.id)
             if run.trigger == RunTrigger.CHAT and run.read_at:
                 # A busy agent read it before this turn and may have reacted in the turn it was in: the
                 # chat shows it where it was read, above those replies. Otherwise it is read now.
                 message.created_at = run.read_at
             s.add(message)
-            assignment = await s.get(Assignment, run.assignment_id) if run.assignment_id else None
             if assignment:
                 assignment.status = AssignmentStatus.RUNNING
                 if assignment.limit_wait and not assignment.limit_wait.get("resumed"):
@@ -2061,12 +2307,13 @@ class RunManager:
                 checks = (
                     prompts.in_flight_block(*await board_service.in_flight(s, project.id)),
                     prompts.red_bases_block(await board_service.red_bases(s, project.id)),
-                    prompts.board_check(await board_service.idle_in_progress(s, project.id)),
+                    prompts.board_check(await board_service.idle_in_progress(s, project.id), decision_service.notes(await decision_service.open_optional(s, project.id))),
                     prompts.review_line(await board_service.unmarked_in_review(s, project.id)),
                     prompts.preferred_line(await board_service.preferred_waiting(s, project.id)),
                     prompts.capacity_line(capacity),
                     prompts.team_todos_line(todo_counts),
                     prompts.ideas_line(await idea_service.count_open(s, project.id)),
+                    prompts.signals_line(*await signal_service.turn_counts(s, project.id)),
                     timing_service.waiting_line(await timing_service.cached_overview(s, project.id, 24)),
                     prompts.language_note(project.language),
                 )
@@ -2085,7 +2332,7 @@ class RunManager:
                     earlier = list(await s.scalars(done.order_by(Assignment.id.desc()).limit(3)))
                 facts = timing_service.facts_text(await timing_service.cached_overview(s, project.id, timing_service.FACTS_DAYS * 24))
                 board = prompts.assignment_opening(facts, earlier, fresh)
-                if fresh and assignment.task_id and (hint := await _related_hint(s, project, assignment)):
+                if fresh and assignment.task_id and (hint := await _related_hint(self._sm, project, assignment)):
                     board = f"{board}\n\n{hint}" if board else hint
                 if archived := await scratchpad_service.archived_block(s, assignment):
                     board = f"{board}\n\n{archived}" if board else archived
@@ -2113,8 +2360,13 @@ class RunManager:
                         item.consumed_at = None
                     await s.commit()
                 raise RuntimeError(RESERVED)
+            profile = (conv.session_sections or {}).get("_tools")
+            if profile is None:
+                profile = registry.tool_profile(agent, await _features(s, project), assignment.instructions if assignment else text)
+                conv.session_sections = {**(conv.session_sections or {}), "_tools": profile}
             if account:
                 conv.account_key, run.account_key = account.key, account.key
+            if account or s.is_modified(conv):
                 await s.commit()
             credentials = await permissions.credentials(s, project, values, account_service.fields(account))
             ctx = RunContext(
@@ -2126,8 +2378,8 @@ class RunManager:
                 account_key=account.key if account else None,
                 assignment_id=run.assignment_id,
                 task_id=run.task_id,
+                turn=(full_text, message.id, pad.scratchpad if pad else None),
             )
-            self._tokens[ctx.token] = ctx
             spec = RunSpec(
                 run_id=str(run.id),
                 provider=agent.provider,
@@ -2146,13 +2398,27 @@ class RunManager:
                 ),
                 credentials=credentials,
                 bridge=ToolBridgeSpec(
-                    base_url=get_config().internal_url, run_id=str(run.id), run_token=ctx.token, tools=registry.tool_defs_for(agent, await _features(s, project))
+                    base_url=get_config().internal_url, run_id=str(run.id), run_token=ctx.token, tools=registry.tool_defs_for(agent, profile=profile)
                 ),
                 mcp_servers=await mcp_service.specs_for_agent(s, agent),
                 skills=await skill_service.specs_for_agent(s, agent),
-                env={"PLAINBOARD_AGENT": str(agent.id)},  # what the turn leaves running is found by it (_leftovers)
+                env={"PLAINBOARD_AGENT": str(agent.id), **self.builds.agents.environment(project, agent, f"run:{run.id}")},  # what the turn leaves running is found by it (_leftovers)
             )
             return spec, ctx
+
+    async def _fresh_session(self, spec: RunSpec, ctx: RunContext) -> RunSpec:
+        """The same turn for a new session of the provider, built like after a compression."""
+        text, message_id, scratchpad = ctx.turn or (spec.prompt, 0, None)
+        async with self._sm() as s:
+            project, agent = await s.get(Project, ctx.project_id), await s.get(Agent, ctx.agent_id)
+            conv = await agent_service.conversation_for(s, ctx.agent_id)
+            profile = (conv.session_sections or {}).get("_tools")
+            conv.provider_session_id, conv.context_tokens, conv.session_cost_usd = None, 0, 0.0
+            turn = await self.context.build_turn(s, project=project, agent=agent, conv=conv, text=text, message_id=message_id, scratchpad=scratchpad)
+            if profile is not None:  # the tools the turn was given stay those of the session
+                conv.session_sections = {**(conv.session_sections or {}), "_tools": profile}
+            await s.commit()
+        return spec.model_copy(update={"system_prompt": turn.system_prompt, "prompt": turn.prompt, "resume_session_id": None})
 
     async def _events(self, spec: RunSpec, outcome: Outcome, project_id: int) -> AsyncIterator[RunEvent]:
         """The runner's events of a turn. A stream that breaks ends the turn with that error (``outcome.broken``)."""
@@ -2167,24 +2433,35 @@ class RunManager:
             outcome.error, outcome.broken = (LOST if exc.lost else str(exc)), True
 
     async def _stream(self, spec: RunSpec, ctx: RunContext) -> Outcome:
-        outcome = Outcome(resumed=spec.resume_session_id is not None)
+        outcome = Outcome(resumed=spec.resume_session_id is not None, provider=spec.provider)
+        details = outcome.usage_details = {"provider": spec.provider, "model": spec.model, "resumed": outcome.resumed}
         fresh_session = spec.resume_session_id is None
         async with self._sm() as s:
             conv = await agent_service.conversation_for(s, ctx.agent_id)
+            is_manager = await s.scalar(select(Agent.is_manager).where(Agent.id == ctx.agent_id))
+            named: dict[str, str] = {}  # the manager's @names -> the last text with them
+
+            async def mention(text: str, only: set[str] | None = None) -> None:
+                author = await mention_service.agent_name(s, ctx.agent_id)
+                await mention_service.record(s, ctx.project_id, text, kind="chat", author=author, task_id=ctx.task_id, agent_id=ctx.agent_id, only=only)
+
             base = {"agent_id": ctx.agent_id, "conversation_id": conv.id, "run_id": ctx.run_id}
             async for event in self._events(spec, outcome, ctx.project_id):
                 if event.type == "text_delta":
                     bus.publish(ctx.project_id, "message.delta", {**base, "text": ctx.redact(event.text)})
                 elif event.type == "session":
-                    conv.provider_session_id = event.session_id
-                    await s.commit()
+                    # Not after the agent moved to another provider during the turn (it may do that itself).
+                    if await s.scalar(select(Agent.provider).where(Agent.id == ctx.agent_id)) == spec.provider:
+                        conv.provider_session_id = event.session_id
+                        await s.commit()
                 elif event.type == "assistant_text":
                     outcome.last_text = event.text
                     msg = await self._add_message(s, ctx, conv.id, role="assistant", kind="text", content=ctx.redact(event.text))
-                    if mention_service.usernames(msg.content):
-                        await mention_service.record(
-                            s, ctx.project_id, msg.content, kind="chat", author=await mention_service.agent_name(s, ctx.agent_id), task_id=ctx.task_id, agent_id=ctx.agent_id
-                        )
+                    if names := mention_service.usernames(msg.content):
+                        if is_manager:
+                            named.update(dict.fromkeys(names, msg.content))
+                        else:
+                            await mention(msg.content)
                 elif event.type == "tool_use":
                     meta = {"name": event.name, "tool_use_id": event.id, "input": truncate(ctx.redact(json.dumps(event.input, ensure_ascii=False)), 1500)}
                     if code := tool_code.code_meta(event.name, event.input, ctx.redact):
@@ -2195,13 +2472,18 @@ class RunManager:
                     msg_id = outcome.tool_messages.get(event.tool_use_id)
                     if msg_id and (msg := await s.get(Message, msg_id)):
                         result, cut = tool_code.cap_text(ctx.redact(event.content), tool_code.RESULT_CAP) if msg.content == "Bash" else (ctx.redact(event.content), False)
-                        msg.meta = {**msg.meta, "result": result, "is_error": event.is_error, **({"result_truncated": True} if cut else {})}
+                        msg.meta = {**msg.meta, "output_chars": event.output_chars, "result": result, "is_error": event.is_error, **({"result_truncated": True} if cut else {})}
                         await s.commit()
                         bus.publish(ctx.project_id, "message.updated", MessageOut.model_validate(msg))
                     # A step ended: this is where the agent gets what was sent to it meanwhile (the runner's notices).
                     if told := self._unread.pop(ctx.run_id, None):
                         await self._mark_read(s, ctx.project_id, told)
                 elif event.type == "usage":
+                    if event.context_tokens > 0:
+                        details.setdefault("first_context", event.context_tokens)
+                        details["samples"] = details.get("samples", 0) + 1
+                        details["context_sum"] = details.get("context_sum", 0) + event.context_tokens
+                        details["peak_context"] = max(details.get("peak_context", 0), event.context_tokens)
                     if fresh_session:  # first call of a new session = fixed base context
                         conv.session_base_tokens = event.context_tokens
                         fresh_session = False
@@ -2227,6 +2509,9 @@ class RunManager:
                     outcome.result = event
                 elif event.type == "error":
                     outcome.error, outcome.cancelled = event.message, event.cancelled
+            # Once per person and turn, with the answer rather than the interim message before it (#295).
+            for text in dict.fromkeys(named.values()):
+                await mention(text, {name for name, last in named.items() if last == text})
         return outcome
 
     async def _switch_account(self, spec: RunSpec, ctx: RunContext, outcome: Outcome) -> RunSpec | None:
@@ -2266,6 +2551,8 @@ class RunManager:
             agent = await s.get(Agent, run.agent_id)
             conv = await s.scalar(select(Conversation).where(Conversation.agent_id == run.agent_id))
             res = outcome.result
+            # An agent moved to another provider during its turn starts there in a fresh session (agents.update).
+            same_provider = not outcome.provider or (agent is not None and agent.provider == outcome.provider)
             if outcome.cancelled or run_id in self._cancel_requested:
                 run.status = RunStatus.CANCELLED
                 run.error = "Cancelled"
@@ -2277,12 +2564,13 @@ class RunManager:
                 run.status = RunStatus.SUCCEEDED
             run.result_text = (res.text if res and res.text else None) or outcome.last_text
             run.finished_at = utcnow()
-            run.job_wait_seconds = int(self._job_waits.pop(run_id, 0))
+            run.usage_details = outcome.usage_details or None
+            run.job_wait_seconds = int(self._job_waits.get(run_id, 0))
             if res:
                 run.input_tokens, run.output_tokens = res.input_tokens, res.output_tokens
                 run.cache_read_tokens, run.cache_creation_tokens = res.cache_read_tokens, res.cache_creation_tokens
                 run.cost_usd, run.num_turns, run.context_tokens = res.cost_usd, res.num_turns, res.context_tokens
-                if res.session_cost_usd is not None and conv:
+                if res.session_cost_usd is not None and conv and same_provider:
                     before = conv.session_cost_usd if outcome.resumed else 0.0
                     run.cost_usd = res.session_cost_usd - before if res.session_cost_usd >= before else res.session_cost_usd
                     conv.session_cost_usd = res.session_cost_usd
@@ -2290,9 +2578,9 @@ class RunManager:
                 conv.total_input_tokens += run.input_tokens + run.cache_read_tokens + run.cache_creation_tokens
                 conv.total_output_tokens += run.output_tokens
                 conv.total_cost_usd += run.cost_usd
-                if res and res.session_id:
+                if res and res.session_id and same_provider:
                     conv.provider_session_id = res.session_id
-                if res and res.context_tokens:
+                if res and res.context_tokens and same_provider:
                     conv.context_tokens = res.context_tokens
                 if run.status == RunStatus.FAILED and _session_lost(run.error):
                     conv.provider_session_id = None
@@ -2330,14 +2618,90 @@ class RunManager:
                 await self._after_run(s, run, limit_attempt)
             except Exception:
                 log.exception("Post-run hook failed for run %s", run_id)
+                await s.rollback()  # else the session cannot go on after a broken connection
+                for row in filter(None, (run, agent, conv)):
+                    await s.refresh(row)
             if agent and conv and run.status == RunStatus.SUCCEEDED:
+                await self._compress_later(s, agent, conv, run)
+
+    # ------------------------------------------------------------------ context compression
+
+    async def _compress_later(self, s: AsyncSession, agent: Agent, conv: Conversation, run: Run) -> None:
+        """Check the transcript and summarize in the background: the agent stays
+        free, a turn that starts meanwhile goes on in the old session, and its next turn change takes the
+        summary over (ContextManager.take_summary). Only past the hard limit does its next turn wait for it."""
+        ctx = self.context
+        if agent.id in ctx.summarizing or agent.id in ctx.ready:
+            return
+        early = not should_compress(conv.context_tokens, conv.session_base_tokens, agent.context_limit_tokens)
+        if early and not ctx.consider_early(agent, conv, run):
+            return
+        ctx.summarizing[agent.id] = asyncio.create_task(self._summarize(agent.id, run.id if early else None), name=f"summary-{agent.id}")
+        if conv.context_tokens >= hard_limit(agent.context_limit_tokens):
+            ctx.holding.add(agent.id)
+            await agent_service.publish(s, agent)
+
+    async def _summarize(self, agent_id: int, early_run_id: int | None) -> None:
+        ctx = self.context
+        try:
+            async with self._sm() as s:
+                agent = await s.get(Agent, agent_id)
+                conv = await s.scalar(select(Conversation).where(Conversation.agent_id == agent_id))
+                if agent is None or conv is None:
+                    return
                 try:
-                    await self.context.maybe_compress(s, agent, conv)
+                    if summary := await ctx.summarize(s, agent, conv, early_run_id=early_run_id):
+                        ctx.ready[agent_id] = summary
                 except Exception as exc:
-                    log.exception("Compression failed for agent %s", agent.id)
-                    await self._add_message(
-                        s, RunContext(run.id, run.project_id, run.agent_id, ""), conv.id, role="system", kind="error", content=f"Context compression failed: {exc}"
-                    )
+                    log.exception("Compression failed for agent %s", agent_id)
+                    msg = Message(conversation_id=conv.id, role="system", kind="error", content=f"Context compression failed: {exc}")
+                    s.add(msg)
+                    await s.commit()
+                    bus.publish(agent.project_id, "message.created", MessageOut.model_validate(msg))
+        finally:
+            ctx.summarizing.pop(agent_id, None)
+            held = agent_id in ctx.holding
+            ctx.holding.discard(agent_id)
+            self._wake.set()
+            if agent_id in ctx.ready:
+                self._take_summary_soon(agent_id)
+            elif held:
+                async with self._sm() as s:
+                    await agent_service.publish_by_id(s, agent_id)
+
+    def _take_summary_soon(self, agent_id: int) -> None:
+        """Take over a finished summary while the agent is free, so its chat shows it at once."""
+        if agent_id in self._busy_agents:
+            return  # its turn takes it over when it starts (build_turn)
+        self._busy_agents.add(agent_id)
+        task = asyncio.create_task(self._take_summary(agent_id), name=f"take-summary-{agent_id}")
+        self._summary_tasks.add(task)
+        task.add_done_callback(self._summary_tasks.discard)
+
+    async def _take_summary(self, agent_id: int) -> None:
+        try:
+            async with self._sm() as s:
+                agent = await s.get(Agent, agent_id)
+                conv = await s.scalar(select(Conversation).where(Conversation.agent_id == agent_id))
+                if agent and conv:
+                    await self.context.take_summary(s, agent, conv)
+        except Exception:
+            log.exception("Summary of agent %s not taken over", agent_id)
+        finally:
+            self._busy_agents.discard(agent_id)
+            self._wake.set()
+
+    def waits_for(self, agent: Agent) -> str | None:
+        """Why a queued turn of the agent has not started, if not for another turn of it (shown in its chat)."""
+        if agent.id in self.context.holding:
+            return "summary"
+        if self.paused:
+            return "paused"
+        if not self.runners.ready(agent.project_id):
+            return "runner"
+        if self.runners.updating_for(agent.project_id):
+            return "update"
+        return None
 
     async def _after_run(self, s: AsyncSession, run: Run, limit_attempt: tuple[int, int] | None = None) -> None:
         """Route results: answers to waiting askers, reports to requesters, comments to tickets."""
@@ -2440,6 +2804,15 @@ class RunManager:
             RunStatus.SUCCEEDED: AssignmentStatus.DONE,
             RunStatus.CANCELLED: AssignmentStatus.CANCELLED,
         }.get(run.status, AssignmentStatus.FAILED)  # type: ignore[call-overload]
+        shown = None
+        if assignment.finish_on_landing_at:
+            shown = await agent_service.files_shown(s, assignment.id)
+            report, _, tail = text.rstrip().rpartition(prompts.LANDING_CONFIRMATION)
+            if ok and report.strip() and not tail and not shown and project.auto_wake_manager and get_config().automatic_landing_completion:
+                text = report.rstrip()
+                outcome_text = truncate(text, 2000)
+            else:
+                assignment.finish_on_landing_at = None
         assignment.result = text if ok else run.error
         assignment.finished_at = utcnow()
         await s.commit()
@@ -2475,13 +2848,30 @@ class RunManager:
             todos_note = f" [{agent.name} still has {still_open} open task(s) on its list: check that they are still right.]" if still_open else ""
             # A member shows a file in its own chat, and the user reads the manager's: without this the file is
             # somewhere the user does not look, and the manager cannot say where.
-            shown = await agent_service.files_shown(s, assignment.id)
+            if shown is None:
+                shown = await agent_service.files_shown(s, assignment.id)
             listed = ", ".join(f"{name} (attachment {attachment_id})" for attachment_id, name in shown[:8])
             files_note = f" [{agent.name} showed files in its own chat, which the user may not have open: {listed}. What is for the user, show in your chat: send_files attachment_ids.]" if shown else ""
+            automatic = await board_service.automatic_completion(s, assignment)
+            if automatic:
+                outcome_text += " [Ticket closed automatically.]" if automatic.status == TaskStatus.DONE else " [PlainBoard will close it on successful landing if unchanged.]"
             await inbox.push(
                 s, recipient, f'Assignment #{assignment.id} "{assignment.title}" ({agent.name}{ref}) {assignment.status} after {took}: {outcome_text}{todos_note}{files_note}'
             )
-            await self._maybe_wake(s, project, recipient)
+            if automatic:
+                await self.wake_for_open_work(s, project, recipient)
+            else:
+                await self._maybe_wake(s, project, recipient)
+
+    async def wake_for_open_work(self, s: AsyncSession, project: Project, manager_id: int) -> None:
+        """A routine update stays in the inbox, unless the manager can start other work now."""
+        limit = await project_service.parallel_limit(s, project)
+        capacity = await board_service.capacity(s, project.id, limit, except_run_id=0, waiting=self.waiting_for_job(), backlog=project.continue_with_backlog)
+        columns = (TaskStatus.IN_PROGRESS, TaskStatus.TODO) + ((TaskStatus.BACKLOG,) if project.continue_with_backlog else ())
+        if capacity.free and capacity.open_work and await board_service.untouched(s, project.id, columns):
+            await self.request_wake(s, manager_id)
+        else:
+            await flow_log.record(s, project.id, "manager.update_deferred", agent_id=manager_id, free=capacity.free)
 
     async def _limit_wait(self, s: AsyncSession, run: Run, assignment: Assignment, agent: Agent, tries: int, retries: int) -> None:
         """The assignment waits for a used-up limit or after an overload (#5): it says why, on which subscription
@@ -2567,32 +2957,75 @@ class RunManager:
 
     # ------------------------------------------------------------------ background jobs
 
-    async def start_job(self, s: AsyncSession, project: Project, agent: Agent, command: str, assignment_id: int | None = None) -> Job:
-        """``assignment_id``: the assignment that needs this job's result and stays open until it ends."""
+    async def start_job(
+        self,
+        s: AsyncSession,
+        project: Project,
+        agent: Agent,
+        command: str,
+        assignment_id: int | None = None,
+        env: dict[str, str] | None = None,
+        folder: str = "",
+        action_run_id: int | None = None,
+    ) -> Job:
+        """``assignment_id``: the assignment that needs this job's result and stays open until it ends.
+        ``env``: more environment variables (an action's options); ``folder``: a folder in the workspace to run in;
+        ``action_run_id``: the action run it is (#213)."""
+        key = secrets.token_hex(8)
+        async with self._launched(s, project, agent, command, key, env, folder) as state:
+            # Only now, so that the watcher never looks for a job the runner has not accepted yet.
+            return await job_service.add(s, project.id, agent.id, key, command, state.log_path, assignment_id, action_run_id)
+
+    async def launch(self, s: AsyncSession, project: Project, agent: Agent, command: str, key: str) -> None:
+        """A build of an agent's that no build server takes runs in its workspace (orchestration/builds.py); its job exists."""
+        async with self._launched(s, project, agent, command, key, {"PLAINBOARD_BUILD": key}):  # it has its place: what it starts with pb-build waits for no other
+            pass
+
+    @asynccontextmanager
+    async def _launched(
+        self, s: AsyncSession, project: Project, agent: Agent, command: str, key: str, env: dict[str, str] | None = None, folder: str = ""
+    ) -> AsyncIterator[JobState]:
+        self.require_runner()
         values = await settings_service.get_all(s)
         spec = JobSpec(
-            id=secrets.token_hex(8),
+            id=key,
             command=command,
-            workspace=workspace_path(project, agent),
+            workspace=workspace_path(project, agent) + (f"/{folder}" if folder else ""),
             credentials=await permissions.credentials(s, project, values),
-            env={"PLAINBOARD_AGENT": str(agent.id)},
+            env={**(env or {}), "PLAINBOARD_AGENT": str(agent.id), **self.builds.agents.environment(project, agent, f"job:{key}")},
         )
         if not self.runners.ready(project.id):  # at once, not after the connect timeout
             raise ServiceError("Could not start the job: the runner this project runs on is not connected")
         if not self.runners.accepts(project.id):
             raise ServiceError("Could not start the job: the runner this project runs on is updating itself (a few minutes): start it in a later turn")
-        try:
-            state = await self.runners.of(project.id).start_job(spec)
-        except RunnerError as exc:
-            raise ServiceError(f"Could not start the job: {exc}") from exc
-        # Only now, so that the watcher never looks for a job the runner has not accepted yet.
-        return await job_service.add(s, project.id, agent.id, spec.id, command, state.log_path, assignment_id)
+        async with self.gate.start(workspace_path(project, agent), agent.id, turn=False):
+            try:
+                state = await self.runners.of(project.id).start_job(spec)
+            except RunnerError as exc:
+                raise ServiceError(f"Could not start the job: {exc}") from exc
+            yield state
+
+    async def start_quick_check(self, s: AsyncSession, project: Project, agent: Agent, repo: Repository, head: str, script: str, limit: int, assignment_id: int | None, task_id: int | None) -> Job:
+        """The quick check of a branch that is handed over: on a build server if the project uses them, else ``script`` in
+        the agent's workspace. The job's command is the script either way: what passed is found by it (services/quick_checks.py)."""
+        key = secrets.token_hex(8)
+        state = await self.builds.submit(
+            project, repo, key=key, kind=build_service.QUICK, slot=f"agent-{agent.id}", commit=head, command=repo.quick_check_command.strip(),
+            pack={"workspace": workspace_path(project, agent)}, here={"agent": agent.id, "command": script}, seconds=limit, agent_id=agent.id, task_id=task_id,
+        )  # fmt: skip
+        if state is None:
+            return await self.start_job(s, project, agent, script, assignment_id, {"PLAINBOARD_BUILD": key})  # a pb-build in it only runs what it is given
+        return await job_service.add(s, project.id, agent.id, key, script, state.log_path, assignment_id)
 
     async def stop_job(self, s: AsyncSession, job: Job, *, settle: bool = True, by: str = "") -> bool:
         """``by``: a person stopped it in the UI. Its agent reads that with its next turn, so it does not
         hand out the link of a server that is gone."""
         try:
-            if not await self.runners.of(job.project_id).stop_job(job.runner_id):
+            if job.runner_id in self.builds.keys and (build := await build_service.by_key(s, job.runner_id)) is not None:
+                if build.status == BuildStatus.DONE:
+                    return False
+                await self.builds.cancel(s, build, by, tell_job=False)
+            elif not await self.runners.of(job.project_id).stop_job(job.runner_id):
                 return False  # already over: the watcher reports it
         except RunnerError as exc:
             raise ServiceError(f"Could not stop the job: {exc}") from exc
@@ -2655,6 +3088,8 @@ class RunManager:
 
     async def job_ended(self, s: AsyncSession, job: Job, state: JobState | None) -> None:
         """Record the end of a job and tell the agent that started it. ``state`` None = job lost."""
+        if await action_flow.ended(s, self, job, state):
+            return  # an action's run: nobody's turn waits for it (orchestration/actions.py)
         project = await s.get(Project, job.project_id)
         if state is None:
             await job_service.finish(s, job, JobStatus.LOST)
@@ -2663,7 +3098,19 @@ class RunManager:
             await job_service.finish(s, job, JobStatus.SUCCEEDED if state.exit_code == 0 else JobStatus.FAILED, state.exit_code)
             redact = secret_service.redactor(secret_service.env(await permissions.secrets(s, project)) if project else {})
             took = timing_service.duration((job.finished_at - job.created_at).total_seconds())  # the agent has no clock: say it
-            text = f"{job_service.label(job)} finished with exit code {state.exit_code} after {took}. Log: {job.log_path}\nLast output:\n{redact(state.tail)}"
+            text = f"{job_service.label(job)} finished with exit code {state.exit_code} after {took}. Log: {job.log_path}\nOutput:\n{redact(state.preview or state.tail)}"
+        await self._tell_job_end(s, job, project, text)
+
+    async def build_without_result(self, s: AsyncSession, build: Build) -> None:
+        """A build ended without saying anything about the code (cancelled, over its time limit): its job, if an agent
+        has one, ends too, and is no failure."""
+        job = await s.scalar(select(Job).where(Job.runner_id == build.key, Job.status == JobStatus.RUNNING))
+        if job is None:
+            return
+        await job_service.finish(s, job, JobStatus.STOPPED if build.end == "stopped" else JobStatus.LOST)
+        await self._tell_job_end(s, job, await s.get(Project, job.project_id), f"{job_service.label(job)} ended without a result, which says nothing about your change. {build.reason} Log: {job.log_path}")
+
+    async def _tell_job_end(self, s: AsyncSession, job: Job, project: Project | None, text: str) -> None:
         timing_service.forget_cache()
         waiter = self._job_waiters.pop(job.id, None)
         waiter_run = self._job_waiter_runs.pop(job.id, None)
@@ -2696,7 +3143,15 @@ class RunManager:
             if agent is None or project is None:
                 return ToolCallResult(text="Agent no longer exists", is_error=True)
             tool_ctx = registry.ToolContext(session=s, project=project, agent=agent, run=ctx, runs=self)
-            return await registry.execute(name, tool_ctx, args)
+            if name == "extra_tool" and ctx.tools is None and ctx.doc_chat is None:
+                resolved = registry.resolve_extra(agent, await _features(s, project), args)
+                if isinstance(resolved, ToolCallResult):
+                    return resolved
+                name, args = resolved
+            result = await registry.execute(name, tool_ctx, args)
+            if (ctx.tools is None or ctx.support is not None) and not result.is_error and not result.images:
+                result.text = ctx.outputs.compact(name, result.text, ctx.redact)
+            return result
 
 
 async def _overload_backoff(s: AsyncSession, agent_id: int) -> float | None:
@@ -2730,20 +3185,31 @@ async def _features(s: AsyncSession, project: Project) -> frozenset[str]:
     found = {registry.SEARCH} if await search_service.enabled(s, project) else set()
     if await s.scalar(select(DocSite.id).where(DocSite.project_id == project.id).limit(1)) is not None:
         found.add(registry.DOCS)
+    if await issue_links.linked(s, project.id):
+        found.add(registry.LINKS)
     return frozenset(found)
 
 
-async def _related_hint(s: AsyncSession, project: Project, assignment: Assignment) -> str:
+async def _related_hint(sm: async_sessionmaker[AsyncSession], project: Project, assignment: Assignment) -> str:
     """At most one line, at the start of new work on a ticket: what the project's history has that is
     very close to it. Never more than a short wait, never a failed turn."""
+
+    async def look() -> str:
+        # A session of its own: the time limit cuts off a running query, and with it the session's connection.
+        async with sm() as s:
+            task = await s.get(Task, assignment.task_id)
+            if task is None:
+                return ""
+            text = f"{task.title}. {assignment.title}. {truncate(assignment.instructions, 800)}"
+            who = {"agent_id": assignment.agent_id, "assignment_id": assignment.id, "task_id": task.id}
+            hits = await search_service.related(s, project, text, task.number, who)
+            await s.commit()  # its flow event
+            return prompts.related_hint(search_service.label, hits)
+
     try:
-        task = await s.get(Task, assignment.task_id)
-        if task is None:
-            return ""
-        text = f"{task.title}. {assignment.title}. {truncate(assignment.instructions, 800)}"
-        who = {"agent_id": assignment.agent_id, "assignment_id": assignment.id, "task_id": task.id}
-        return prompts.related_hint(search_service.label, await asyncio.wait_for(search_service.related(s, project, text, task.number, who), 5))
+        return await asyncio.wait_for(look(), HINT_SECONDS)
+    except TimeoutError:
+        log.warning("Assignment %s starts without the hint of related history: it took more than %s s", assignment.id, HINT_SECONDS)
     except Exception:
         log.exception("The hint of related history failed")
-        return ""
-
+    return ""

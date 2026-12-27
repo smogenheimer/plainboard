@@ -21,8 +21,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from websockets.asyncio.client import connect
 
+from ..config import get_config
 from ..models import Project
 from ..services.accounts import Where
+from plainboard_protocol.builds import COMMAND_FEATURE
 from plainboard_protocol.tunnel import CLOSE_REFUSED, CLOSE_REPLACED
 
 from .runner_client import RunnerClient
@@ -95,6 +97,16 @@ class Runners:
         """The runner checks age requirements from DeleteSpec (older runners ignore the field)."""
         return runner_id is None or "build_min_age" in ((self.hello.get(runner_id) or {}).get("features") or [])
 
+    def completion_images(self, project_id: int) -> bool:
+        """A completion on the project's runner sees ``CompletionSpec.images``; the built-in one has the app's version."""
+        runner_id = self.runner_id(project_id)
+        return runner_id is None or "completion_images" in ((self.hello.get(runner_id) or {}).get("features") or [])
+
+    def builds_command(self, project_id: int) -> bool:
+        """Its agents have ``pb-build``; the built-in runner has the app's version."""
+        runner_id = self.runner_id(project_id)
+        return runner_id is None or COMMAND_FEATURE in ((self.hello.get(runner_id) or {}).get("features") or [])
+
     def where(self, project_id: int | None) -> Where:
         """The project's runner, as far as the choice of a subscription goes."""
         runner_id = self.runner_id(project_id)
@@ -102,7 +114,7 @@ class Runners:
 
     def ready(self, project_id: int) -> bool:
         """Turns of the project can start: its runner is there. Else they wait in the queue."""
-        return self.connected(self.runner_id(project_id))
+        return not get_config().runnerless and self.connected(self.runner_id(project_id))
 
     def updating_for(self, project_id: int) -> bool:
         return self.runner_id(project_id) in self.updating

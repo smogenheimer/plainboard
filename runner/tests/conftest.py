@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from plainboard_runner import errors, signins
@@ -20,7 +22,7 @@ def _own_signins(tmp_path_factory, monkeypatch):
 @pytest.fixture(autouse=True)
 def _no_cli_lookups(monkeypatch):
     """No test starts Claude Code for its list of models or installs a Codex CLI (codex_cli) by itself."""
-    from plainboard_runner import codex_cli, gemini_cli
+    from plainboard_runner import claude_cli, codex_cli, gemini_cli
     from plainboard_runner.providers.claude_code import ClaudeCodeProvider
 
     async def nothing(*_args):
@@ -31,4 +33,6 @@ def _no_cli_lookups(monkeypatch):
 
     monkeypatch.setattr(codex_cli, "keep_current", nothing)
     monkeypatch.setattr(gemini_cli, "keep_current", nothing)
+    monkeypatch.setattr(claude_cli, "keep_current", nothing)
+    monkeypatch.setattr(claude_cli, "ROOT", Path("/nonexistent/claude-cli"))
     monkeypatch.setattr(ClaudeCodeProvider, "_cli_models", no_models)

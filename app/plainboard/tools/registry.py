@@ -11,12 +11,13 @@ Add a tool: create a function in one of the modules of this package and decorate
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from plainboard_protocol import ToolCallResult, ToolDef
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import Agent, Project
@@ -32,9 +33,11 @@ WORKER = "worker"
 DOC_AGENT = "doc_agent"  # the agent of a doc site (Agent.doc_site_id): a worker that also writes its site's pages
 SUPERVISOR = "supervisor"  # the installation's supervisor (services/supervisor.py): reads every project, only proposes
 VISITOR = "doc_visitor"  # a doc site's assistant for visitors (orchestration/docs_assistant.py): nothing else, and no agent has it
+SUPPORT = "support"  # a support agent's turn (orchestration/support.py): only with ``RunContext.support``, and no agent has it
 ALL = (MANAGER, WORKER)
 SEARCH = "search"  # a feature: tools of it go only to agents whose project has it (``RunManager`` names them)
 DOCS = "docs"  # the project has a doc site (services/docs.py)
+LINKS = "links"  # the project is linked with another one (services/issue_links.py)
 
 
 @dataclass
@@ -54,7 +57,7 @@ class NoArgs(BaseModel):
     pass
 
 
-Handler = Callable[[ToolContext, Any], Awaitable[str]]
+Handler = Callable[[ToolContext, Any], Awaitable[str | ToolCallResult]]  # a ToolCallResult: with images
 
 
 @dataclass(frozen=True)
@@ -134,8 +137,77 @@ def tools_for(agent: Agent, features: frozenset[str] = frozenset()) -> list[Tool
     return [t for t in _TOOLS.values() if roles & t.roles and (t.feature is None or t.feature in features)]
 
 
-def tool_defs_for(agent: Agent, features: frozenset[str] = frozenset()) -> list[ToolDef]:
-    return [t.definition() for t in tools_for(agent, features)]
+# Keep the common workflow typed. Specialist tools cost their schema only on demand,
+# or when the assignment explicitly calls for them. Runner-local tools must stay direct.
+_DEFER = frozenset("""
+    list_actions save_action delete_action run_action list_schedules create_schedule update_schedule delete_schedule
+    customer_text_todo set_customer_texts list_dashboards get_dashboard save_dashboard test_source get_values
+    manage_doc_site manage_doc_version doc_api_keys doc_assistant_stats order_docs
+    forget_branch hold_branch release_branch return_branch time_report flow_check
+    list_ideas get_idea set_idea_customer_texts take_ideas leave_out_ideas ticket_to_idea
+    list_mcp_servers create_mcp_server update_mcp_server delete_mcp_server member_notes edit_member_note
+    get_project update_project set_parallel_agents share_preview add_repository update_repository remove_repository
+    set_agent_repositories promotion_preview promote_branch list_signals get_signal update_signals close_signals
+    signal_to_ticket signal_keys signal_rules list_issues get_issue issue_to_ticket dismiss_issues reply_issue assign_issue close_issue issue_templates report_bug list_reports comment_report
+    ask_project answer_project list_questions list_skills update_skill remove_skill list_cleanup delete_cleanup
+    list_models subscription_limits get_agent create_agent update_agent delete_agent stop_agent pause_team resume_team
+    sort_tickets color_label list_runs read_chat support_agents
+""".split())
+_MEMBER_DEFER = frozenset({"create_tasks", "list_assignments", "get_board_summary"})
+
+
+class ExtraArgs(BaseModel):
+    name: str = ""
+    arguments: dict[str, Any] | None = None
+
+
+def tool_profile(agent: Agent, features: frozenset[str], task: str) -> dict[str, list[str]]:
+    named = set(re.findall(r"\w+", task))
+    direct, extra = [], []
+    roles = roles_of(agent)
+    for t in _TOOLS.values():
+        if not roles & t.roles:
+            continue
+        # A manager can create the first site mid-session. Its browser tools cannot be
+        # proxied through extra_tool, and both validate access to the site on every call.
+        if t.feature and t.feature not in features and not (agent.is_manager and t.local and t.feature == DOCS):
+            continue
+        defer = t.name in _DEFER or (not agent.is_manager and t.name in _MEMBER_DEFER)
+        (extra if defer and not t.local and t.name not in named else direct).append(t.name)
+    return {"direct": direct, "extra": extra}
+
+
+def tool_defs_for(agent: Agent, features: frozenset[str] = frozenset(), *, profile: dict[str, list[str]] | None = None) -> list[ToolDef]:
+    profile = profile or tool_profile(agent, features, "")
+    roles = roles_of(agent)
+    direct = [t.definition() for name in profile["direct"] if (t := _TOOLS.get(name)) and roles & t.roles]
+    names = [name for name in profile["extra"] if (t := _TOOLS.get(name)) and roles & t.roles]
+    schema = clean_schema(ExtraArgs.model_json_schema())
+    schema["properties"]["name"]["description"] = ", ".join(names)
+    direct.append(
+        ToolDef(
+            name="extra_tool",
+            description="Name alone shows the schema. Pass arguments ({} for none) to run. Omit both for current catalog.",
+            input_schema=schema,
+        )
+    )
+    return direct
+
+
+def resolve_extra(agent: Agent, features: frozenset[str], raw: dict[str, Any]) -> ToolCallResult | tuple[str, dict[str, Any]]:
+    """Resolve before normal validation and output paging. Never proxy a runner-local tool."""
+    try:
+        args = ExtraArgs.model_validate(raw)
+    except ValidationError:
+        return ToolCallResult(text="Use name (string) and optional arguments (object).", is_error=True)
+    available = {t.name: t for t in tools_for(agent, features) if not t.local}
+    if not args.name:
+        return ToolCallResult(text=", ".join(available))
+    if args.name not in available:
+        return ToolCallResult(text=f"Tool {args.name} is not available via extra_tool", is_error=True)
+    if args.arguments is None:
+        return ToolCallResult(text=available[args.name].definition().model_dump_json(exclude={"local"}))
+    return args.name, args.arguments
 
 
 def all_tools() -> list[Tool]:
@@ -147,6 +219,8 @@ async def execute(name: str, ctx: ToolContext, raw_args: dict[str, Any] | None) 
     if tool_ is None or tool_.handler is None:
         return ToolCallResult(text=f"Unknown tool: {name}", is_error=True)
     roles = frozenset((VISITOR,)) if getattr(ctx.run, "doc_chat", None) is not None else roles_of(ctx.agent)
+    if getattr(ctx.run, "support", None) is not None:
+        roles |= {SUPPORT}  # its token allows only the tools of its permissions (``RunContext.tools``)
     if not roles & tool_.roles:
         return ToolCallResult(text=f"Tool {name} is not available to you", is_error=True)
     try:
@@ -155,7 +229,8 @@ async def execute(name: str, ctx: ToolContext, raw_args: dict[str, Any] | None) 
         problems = "; ".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors())
         return ToolCallResult(text=f"Invalid arguments: {problems}", is_error=True)
     try:
-        return ToolCallResult(text=await tool_.handler(ctx, args))
+        result = await tool_.handler(ctx, args)
+        return result if isinstance(result, ToolCallResult) else ToolCallResult(text=result)
     except (ServiceError, ToolError) as exc:
         return ToolCallResult(text=str(exc), is_error=True)
     except Exception as exc:
@@ -164,7 +239,19 @@ async def execute(name: str, ctx: ToolContext, raw_args: dict[str, Any] | None) 
 
 
 def _load_modules() -> None:
-    from . import automation, board, docs, epics, docs_assistant, docs_theme, flow, ideas, integrations, jobs, knowledge, project, repos, search, skills, storage, supervisor, team, todos, scratchpad  # noqa: F401
+    from . import actions, automation, board, customer_texts, dashboards, docs, epics, docs_assistant, docs_theme, flow, ideas, integrations, issues, jobs, knowledge, project, repos, search, signals, skills, storage, supervisor, support, team, todos, scratchpad  # noqa: F401
 
 
 _load_modules()
+
+
+class ReadOutputArgs(BaseModel):
+    id: str
+    find: str = Field(default="", description="Jump to this literal text")
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=4000, ge=1, le=12000)
+
+
+@tool("read_output", "More of a board result by id from this turn. Offset and limit in characters.", ReadOutputArgs)
+async def read_output(ctx: ToolContext, args: ReadOutputArgs) -> str:
+    return ctx.run.outputs.read(args.id, args.offset, args.limit, args.find, lambda name: bool(_TOOLS[name].roles & roles_of(ctx.agent)))

@@ -1,7 +1,9 @@
 from functools import cached_property, lru_cache
 from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -17,10 +19,37 @@ class Config(BaseSettings):
     database: str = ""
     uploads_dir: Path = Path("/uploads")
     static_dir: Path = Path("/app/static")
+    runnerless: bool = False
     runner_url: str = "http://runner:8090"
     # How the runner reaches this app (tool calls from agents).
     internal_url: str = "http://app:8080"
     password: str | None = None
+    oidc_mode: Literal["local", "linked", "native"] = "local"
+    oidc_auto_redirect: bool = False
+    oidc_issuer: str = ""
+    mcp_rate_limit: int = Field(default=120, ge=0)
+    mcp_project_management: bool = False
+    mcp_oauth_resource: str = ""
+    mcp_oauth_simplified: bool = False
+    # How long an approved MCP connection may last, on its own OIDC session (not the browser's).
+    mcp_oauth_max_age_seconds: int = Field(default=2592000, gt=0, le=7776000)
+    # Hosts besides loopback (127.0.0.1, [::1], localhost) an MCP client may send the sign-in back to.
+    mcp_oauth_redirect_hosts: list[str] = Field(default_factory=lambda: ["claude.ai"])
+    oidc_client_id: str = ""
+    oidc_client_secret: SecretStr = SecretStr("")
+    oidc_redirect_uri: str = ""
+    oidc_scopes: list[str] = Field(default_factory=lambda: ["openid", "profile"])
+    oidc_offline_access: bool = False
+    oidc_signing_algorithm: Literal["RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512", "EdDSA"] = "RS256"
+    oidc_group_claim: str = "groups"
+    oidc_login_groups: list[str] = Field(default_factory=list)
+    oidc_admin_groups: list[str] = Field(default_factory=list)
+    oidc_admin_subjects: list[str] = Field(default_factory=list)
+    oidc_admin_group_satisfies_login_requirement: bool = False
+    oidc_local_admin_fallback_users: list[str] = Field(default_factory=list)
+    oidc_provision_users: bool = True
+    oidc_refresh_interval_seconds: int = Field(default=300, gt=0)
+    oidc_session_max_age_seconds: int = Field(default=86400, gt=0, le=2592000)
     max_upload_mb: int = 50
     max_import_mb: int = 4096  # a project file (services/transfer.py), compressed; what it unpacks to is capped there
     # Security (api/guard.py). A separate address for previews, e.g. https://preview.example.com: agents'
@@ -29,7 +58,12 @@ class Config(BaseSettings):
     preview_sandbox: bool = False  # without preview_origin, opt-in: the CSP sandbox (no access to PlainBoard, but a private preview loads nothing)
     secure_cookies: str = ""  # true | false; empty: Secure when the request came over HTTPS (also X-Forwarded-Proto)
     hsts: bool = True  # Strict-Transport-Security, only on responses over HTTPS
+    # Proxies (addresses or networks, comma separated) whose CF-Connecting-IP / X-Forwarded-For name the client
+    # (api/clients.py): rate limits of the login and of doc sites. Empty: this host and private networks.
+    trusted_proxies: str = ""
     allowed_origins: str = ""  # further origins (comma separated) whose pages may use the signed-in API and sockets
+    adaptive_compression: bool = True
+    automatic_landing_completion: bool = True
     scheduler_interval_seconds: float = 20.0
     job_watch_interval_seconds: float = 10.0
     telegram_interval_seconds: float = 60.0  # the Telegram status and pushes (orchestration/telegram.py): at most this often
@@ -39,9 +73,12 @@ class Config(BaseSettings):
     tidy_interval_seconds: float = 600.0  # how often it is looked whether a repository is due for removing merged branches
     cleanup_interval_seconds: float = 3600.0  # how often disk and memory are looked at for an automatic cleanup (statvfs: cheap)
     docs_interval_seconds: float = 300.0  # how often the docs watcher looks for landed changes that concern doc pages (orchestration/docs_watcher.py)
+    dashboard_interval_seconds: float = 15.0  # how often the dashboard watcher looks for sources due (orchestration/dashboards.py)
     search_interval_seconds: float = 30.0  # how often the semantic search index looks for changes (orchestration/search_indexer.py)
     # Threads that embed for semantic search, at lowered priority (services/search/embedding.py). 0: up to 8, two cores left free.
     search_threads: int = 0
+    signal_interval_seconds: float = 30.0  # how often new signals are looked for, to tell managers (orchestration/signals.py)
+    issue_interval_seconds: float = 30.0  # how often issue sources are kept in step (orchestration/issues.py)
     standstill_interval_seconds: float = 120.0  # how often the boards are looked at for ready work next to free slots
     # A train waits this long for further branches after the first one is ready: members often
     # finish within minutes of each other, and whoever misses a train waits a whole check run.
@@ -65,6 +102,28 @@ class Config(BaseSettings):
     # Workspaces as seen by the runner container.
     workspaces_root: str = "/workspaces"
     runner_uploads_dir: str = "/uploads"
+
+    @model_validator(mode="after")
+    def _valid_oidc_configuration(self) -> "Config":
+        if self.mcp_oauth_resource:
+            resource = urlsplit(self.mcp_oauth_resource)
+            if (self.oidc_mode == "local" or resource.scheme != "https" or not resource.hostname
+                    or resource.username is not None or resource.path != "/mcp" or resource.query or resource.fragment):
+                raise ValueError("MCP OAuth requires OIDC and an absolute HTTPS resource URL ending in /mcp")
+            callback = urlsplit(self.oidc_redirect_uri)
+            if (resource.scheme, resource.hostname, resource.port or 443) != (callback.scheme, callback.hostname, callback.port or 443):
+                raise ValueError("MCP OAuth and the OIDC callback must use the same origin")
+        if self.oidc_mode == "local":
+            return self
+        if not self.oidc_client_id or not self.oidc_client_secret.get_secret_value():
+            raise ValueError("OIDC requires a client ID and secret")
+        for setting in (self.oidc_issuer, self.oidc_redirect_uri):
+            url = urlsplit(setting)
+            if url.scheme != "https" or not url.hostname or url.username or url.query or url.fragment:
+                raise ValueError("OIDC issuer and redirect URI must be absolute HTTPS URLs")
+        if "openid" not in self.oidc_scopes or "offline_access" in self.oidc_scopes:
+            raise ValueError("OIDC scopes must include openid; configure offline_access separately")
+        return self
 
     @property
     def auto(self) -> bool:

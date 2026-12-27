@@ -7,6 +7,7 @@ import json
 import time
 
 import httpx
+import uvicorn
 from fastapi import FastAPI, Request
 from plainboard_protocol.tunnel import DATA, pack, unpack
 
@@ -236,3 +237,92 @@ def test_after_a_refusal_the_runner_comes_back_slowly():
     assert connect.backoff_after(CLOSE_PROTOCOL, 2.0) == connect.REFUSED_BACKOFF
     assert connect.backoff_after(1006, 2.0) == 2.0  # a break: soon again
     assert len(connect.INSTANCE) == 32
+
+
+# --- packs of several GB, build servers --------------------------------------------------------------
+
+
+async def test_a_stream_with_a_window_never_piles_up_and_others_go_on():
+    """The slow end takes 64 KB at a time; the fast one waits for it, both ways, and other requests pass."""
+    from fastapi.responses import StreamingResponse
+    from plainboard_protocol.tunnel import CHUNK, WINDOW
+
+    local, gate, taken = _local(), asyncio.Event(), 0
+    total = WINDOW * 3
+
+    @local.put("/builds/1/source")
+    async def source(request: Request) -> dict:
+        nonlocal taken
+        async for chunk in request.stream():
+            await gate.wait()
+            taken += len(chunk)
+        return {"taken": taken}
+
+    @local.post("/builds/pack")
+    async def pack_code() -> StreamingResponse:
+        async def chunks():
+            for _ in range(total // CHUNK):
+                yield b"x" * CHUNK
+
+        return StreamingResponse(chunks())
+
+    ws = FakeSocket()
+    server = uvicorn.Server(uvicorn.Config(local, host="127.0.0.1", port=0, log_level="warning"))
+    serving = asyncio.create_task(server.serve())
+    await _until(lambda: server.started)
+    session = connect.Session(ws, own_port=server.servers[0].sockets[0].getsockname()[1])
+    running = asyncio.create_task(session.run())
+
+    def acked(stream_id: int) -> int:
+        return sum(m["bytes"] for m in ws.messages(stream_id) if isinstance(m, dict) and m["t"] == "ack")
+
+    ws.incoming.put_nowait(json.dumps({"t": "req", "id": 1, "method": "PUT", "port": None, "path": "/builds/1/source", "headers": [], "window": WINDOW}))
+    for _ in range(WINDOW // CHUNK):
+        ws.incoming.put_nowait(pack(1, DATA, b"y" * CHUNK))
+    ws.incoming.put_nowait(json.dumps({"t": "req", "id": 2, "method": "GET", "port": None, "path": "/health", "headers": []}))
+    ws.incoming.put_nowait(json.dumps({"t": "end", "id": 2}))
+    await _until(lambda: any(isinstance(m, dict) and m["t"] == "end" for m in ws.messages(2)))
+    assert acked(1) < WINDOW  # nothing more may be sent yet
+    gate.set()
+    await _until(lambda: acked(1) == WINDOW)
+    ws.incoming.put_nowait(json.dumps({"t": "end", "id": 1}))
+    await _until(lambda: any(isinstance(m, bytes) for m in ws.messages(1)))
+    assert json.loads(next(m for m in ws.messages(1) if isinstance(m, bytes))) == {"taken": WINDOW}
+
+    ws.incoming.put_nowait(json.dumps({"t": "req", "id": 3, "method": "POST", "port": None, "path": "/builds/pack", "headers": [], "window": WINDOW}))
+    ws.incoming.put_nowait(json.dumps({"t": "end", "id": 3}))
+    received = lambda: sum(len(m) for m in ws.messages(3) if isinstance(m, bytes))  # noqa: E731
+    await _until(lambda: received() >= WINDOW)
+    await asyncio.sleep(0.1)
+    assert received() < WINDOW + 2 * CHUNK
+    while received() < total:
+        before = received()
+        ws.incoming.put_nowait(json.dumps({"t": "ack", "id": 3, "bytes": WINDOW // 2}))
+        await _until(lambda: received() > before)
+    await _until(lambda: any(isinstance(m, dict) and m["t"] == "end" for m in ws.messages(3)))
+    ws.incoming.put_nowait(END)
+    await asyncio.wait_for(running, 5)
+    server.should_exit = True
+    await serving
+
+
+async def test_a_build_server_answers_only_with_its_own_routes():
+    ws = FakeSocket()
+    session = connect.Session(ws, own_port=8090, client=httpx.AsyncClient(transport=httpx.ASGITransport(app=_local())), role="builder", features=["flow"])
+    running = asyncio.create_task(session.run())
+    await _until(lambda: ws.sent)
+    hello = json.loads(ws.sent[0])
+    assert (hello["role"], hello["features"]) == ("builder", ["flow"])
+    ws.incoming.put_nowait(json.dumps({"t": "req", "id": 1, "method": "GET", "port": 22, "path": "/health", "headers": []}))
+    ws.incoming.put_nowait(json.dumps({"t": "ws", "id": 2, "port": None, "path": "/browser/x", "headers": [], "subprotocols": []}))
+    ws.incoming.put_nowait(json.dumps({"t": "req", "id": 3, "method": "GET", "port": None, "path": "/health", "headers": []}))
+    ws.incoming.put_nowait(json.dumps({"t": "end", "id": 3}))
+    await _until(lambda: ws.messages(1) and ws.messages(2) and len(ws.messages(3)) > 1)
+    assert [ws.messages(n)[0]["t"] for n in (1, 2, 3)] == ["error", "error", "res"]
+    ws.incoming.put_nowait(END)
+    await asyncio.wait_for(running, 5)
+
+    from plainboard_runner.builder.main import app
+
+    paths = set(app.openapi()["paths"])
+    assert "/builds/{build_id}/start" in paths and "/update" in paths and not {"/runs", "/jobs", "/providers"} & paths

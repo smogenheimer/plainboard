@@ -18,6 +18,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 
 WORKERS = max(2, min(12, os.cpu_count() or 2))
 SPLIT_DEPTH = 3
@@ -29,14 +30,14 @@ def _bytes(st: os.stat_result) -> int:
     return st.st_blocks * 512 or st.st_size  # on disk, as du counts
 
 
-def _du(paths: list[str], deadline: float) -> dict[str, tuple[int, float]] | None:
+def _du(paths: list[str], deadline: float, urgent: bool = False) -> dict[str, tuple[int, float]] | None:
     """Bytes and newest change of each path, from one du; None when it did not finish in time."""
     cmd = ["du", "-skx", "--time", "--time-style=+%s", "--", *paths]
-    if shutil.which("ionice"):
+    if not urgent and shutil.which("ionice"):
         cmd = ["ionice", "-c3", *cmd]
-    if shutil.which("nice"):
+    if not urgent and shutil.which("nice"):
         cmd = ["nice", "-n19", *cmd]
-    with _slots:
+    with nullcontext() if urgent else _slots:
         left = deadline - time.monotonic()
         if left <= 0:
             return None
@@ -128,9 +129,10 @@ def _sum(node: _Node, measured: dict[str, tuple[int, float]], out: dict[str, tup
     return got
 
 
-def sizes(paths: list[str], timeout: float = 3600, children: bool = False) -> dict[str, tuple[int, float]]:
+def sizes(paths: list[str], timeout: float = 3600, children: bool = False, urgent: bool = False) -> dict[str, tuple[int, float]]:
     """Bytes on disk and newest change (unix time) of each path and, with ``children``, of each entry right in it,
-    on the path's own file system. A path not measured completely by the timeout is left out."""
+    on the path's own file system. A path not measured completely by the timeout is left out. ``urgent``: ahead of
+    the other measurements, not behind them."""
     deadline = time.monotonic() + timeout
     leaves: list[_Node] = []
     seen: set[tuple[int, int]] = set()
@@ -149,7 +151,7 @@ def sizes(paths: list[str], timeout: float = 3600, children: bool = False) -> di
         size = max(1, min(BATCH, len(names) // (WORKERS * 4)))
         batches = [names[i : i + size] for i in range(0, len(names), size)]
         with ThreadPoolExecutor(WORKERS) as pool:
-            for batch, got in zip(batches, pool.map(lambda b: _du(b, deadline), batches)):
+            for batch, got in zip(batches, pool.map(lambda b: _du(b, deadline, urgent), batches)):
                 if got is not None:
                     measured.update(got)
                     measured.update({p: (0, 0.0) for p in batch if p not in got})  # gone meanwhile

@@ -1094,7 +1094,7 @@ def test_a_member_suggests_ideas_from_its_work_marked_with_its_name_and_ticket(c
     # Every member is told when to suggest one, and how to drive a UI with scripts instead of screenshots (#39).
     prompt = next(s.system_prompt for s in reversed(client.app_ref.state.runner.specs) if s.system_prompt.startswith("You are Dev,"))
     assert "suggest_idea puts it into the project's Ideas" in prompt and "the user hands ideas over" in prompt
-    assert "script in your scratch folder (ui-scripts/)" in prompt and "Read text,\n  not pixels" in prompt
+    assert "scratch ui-scripts/" in prompt and "Read text,\nnot pixels" in prompt
 
 
 def test_a_persons_answer_is_worked_in_over_the_plain_budget_but_not_into_the_reserve(client, project):
@@ -1124,3 +1124,92 @@ def test_a_persons_answer_is_worked_in_over_the_plain_budget_but_not_into_the_re
     resp = client.post(f"/api/projects/{pid}/ideas/{second['id']}/answer", json={"option_index": 0})
     assert resp.status_code == 200, resp.text
     assert asked["intent"] == [] and "95 %" in resp.json()["error"]
+
+
+def test_ideas_resume_sorting_when_a_member_gives_the_project_a_personal_subscription(client, project):
+    pid = project["id"]
+    member = new_user(client, "max")
+    assert client.put(f"/api/projects/{pid}/members/{member['id']}", json={"role": "member"}).status_code == 200
+    codex = client.post("/api/accounts", json={"provider": "codex", "label": "Team", "auth_mode": "api_key", "secret": "sk-o"}).json()
+    assert client.put(f"/api/projects/{pid}/accounts", json={"account_ids": [codex["id"]]}).status_code == 200
+    client.patch(f"/api/projects/{pid}", json={"idea_provider": "claude_code", "idea_model": "claude-haiku-5-5"})
+    sign_in(client, "max", "max-password")
+    own = client.post("/api/accounts", json={"provider": "claude_code", "label": "Mine", "auth_mode": "oauth_token", "secret": "tok-max"}).json()
+    asked = answer(client, sort=[sort_all])
+    add(client, pid, "Dark mode")
+    assert settled(client, pid)["model_blocked"]["provider"] == "claude_code"
+    assert not asked["sort"]
+
+    assert client.put(f"/api/projects/{pid}/given-accounts/{own['id']}", json={"given": True}).status_code == 200
+    assert ideas_of(client, pid)["model_blocked"] is None
+    wait_for(lambda: ideas_of(client, pid)["ideas"][0]["sort_state"] == "sorted")
+    (spec,) = asked["sort"]
+    assert (spec.provider, spec.model, spec.credentials.claude_oauth_token) == ("claude_code", "claude-haiku-5-5", "tok-max")
+
+
+def test_ideas_get_customer_texts_public_while_open_and_their_ticket_takes_them_over(client, project):
+    """#220: customer texts on ideas, served by GET /api/public/ideas in the customer languages like tickets'. Taken
+    ideas show as their ticket (which gets the texts if it has none), left out ones not at all."""
+    pid = project["id"]
+    answer(client)
+    client.patch(f"/api/projects/{pid}", json={"customer_languages": ["en", "de"]})
+    dark = add(client, pid, "Dark mode for the night")
+    fonts = add(client, pid, "Bigger fonts")
+    pay = add(client, pid, "Pay by card")
+    add(client, pid, "Internal refactoring")  # no customer title: never public
+    settled(client, pid)
+    patched = client.patch(f"/api/projects/{pid}/ideas/{dark['id']}", json={"customer_title": "Dark mode", "customer_description": "Easier on the eyes.", "customer_texts": {"de": {"title": "Dunkelmodus"}}, "votes": 3})
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["customer_texts"] == {"de": {"title": "Dunkelmodus", "description": ""}} and patched.json()["sort_state"] != "pending"  # no new sorting
+    assert client.patch(f"/api/projects/{pid}/ideas/{dark['id']}", json={"customer_texts": {"fr": {"title": "x"}}}).status_code == 400
+    client.patch(f"/api/projects/{pid}/ideas/{fonts['id']}", json={"customer_title": "Bigger fonts"})
+    client.patch(f"/api/projects/{pid}/ideas/{pay['id']}", json={"customer_title": "Pay by card", "customer_texts": {"de": {"title": "Mit Karte zahlen", "description": "Visa und Mastercard."}}})
+    assert client.get(f"/api/projects/{pid}/customer-texts").json() == {"en": 3, "de": 2}
+
+    key = client.post(f"/api/projects/{pid}/public-api-keys", json={"label": "Web"}).json()["key"]
+    headers = {"Authorization": f"Bearer {key}"}
+
+    def public(lang=None):
+        resp = client.get("/api/public/ideas", params={"lang": lang} if lang else {}, headers=headers)
+        assert resp.status_code == 200, resp.text
+        assert resp.headers["access-control-allow-origin"] == "*" and "max-age=60" in resp.headers["cache-control"]
+        return resp.json()
+
+    data = public()
+    assert data["languages"] == ["en", "de"] and data["default_language"] == "en"
+    assert [(i["id"], i["lang"], i["title"], i["votes"]) for i in data["ideas"]] == [(dark["id"], "en", "Dark mode", 3), (pay["id"], "en", "Pay by card", 0), (fonts["id"], "en", "Bigger fonts", 0)]
+    assert set(data["ideas"][0]) == {"id", "lang", "title", "description", "votes", "created_at", "updated_at"}  # nothing internal
+    assert [(i["lang"], i["title"], i["description"]) for i in public("de")["ideas"]] == [("de", "Dunkelmodus", ""), ("de", "Mit Karte zahlen", "Visa und Mastercard."), ("en", "Bigger fonts", "")]
+    assert client.get("/api/public/ideas", headers={"Authorization": "Bearer pb_wrong"}).status_code == 401
+    assert client.get("/api/public/ideas").status_code == 401
+    assert client.options("/api/public/ideas").status_code == 204
+
+    # Taken by a person: the new ticket carries the texts, the idea is no longer public.
+    ticket = client.post(f"/api/projects/{pid}/ideas/{dark['id']}/ticket", json={"status": "backlog"}).json()["ticket"]
+    on_ticket = client.get(f"/api/tasks/{ticket['id']}").json()
+    assert (on_ticket["customer_title"], on_ticket["customer_description"], on_ticket["customer_texts"]["de"]["title"]) == ("Dark mode", "Easier on the eyes.", "Dunkelmodus")
+    # Taken by the manager into a ticket with texts of its own: those stay. Its tool sets an idea's texts.
+    manager = agents_by_slug(client, pid)["manager"]
+    own = client.post(f"/api/projects/{pid}/tasks", json={"title": "Payments", "customer_title": "Payments"}).json()
+    lines = [
+        "TOOL set_idea_customer_texts " + json.dumps({"idea": fonts["id"], "customer_title": "Larger text", "customer_texts": {"de": {"title": "Größere Schrift"}}}),
+        "TOOL take_ideas " + json.dumps({"ticket": own["number"], "ideas": [pay["id"]]}),
+        "TOOL get_idea " + json.dumps({"idea": fonts["id"]}),
+    ]
+    chat(client, manager["id"], "Ideas\n" + "\n".join(lines))
+    wait_for(lambda: idle(client, pid))
+    saved, taken, detail = tool_results(client, manager["id"])[-3:]
+    assert saved == f"i{fonts['id']} customer texts saved." and taken == "1 idea(s) taken into #" + str(own["number"]) + "."
+    assert "For customers (public while open): Larger text; de: Größere Schrift" in detail
+    assert client.get(f"/api/tasks/{own['id']}").json()["customer_title"] == "Payments"
+    assert [(i["id"], i["title"]) for i in public("de")["ideas"]] == [(fonts["id"], "Größere Schrift")]
+
+    # A new default language moves the ideas' texts like the tickets'.
+    client.patch(f"/api/projects/{pid}", json={"customer_languages": ["de", "en"]})
+    moved = by_id(ideas_of(client, pid))[fonts["id"]]
+    assert moved["customer_title"] == "Größere Schrift" and moved["customer_texts"] == {"en": {"title": "Larger text", "description": ""}}
+
+    # Back from the ticket: the texts go with it to the idea, so they show once.
+    back = client.post(f"/api/tasks/{ticket['id']}/to-idea").json()
+    assert back[0]["id"] == dark["id"] and back[0]["customer_title"] == "Dunkelmodus"
+    assert client.get(f"/api/tasks/{ticket['id']}").json()["customer_title"] == ""

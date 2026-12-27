@@ -156,7 +156,7 @@ def _scores(hit: Hit) -> dict:
 async def related(s: AsyncSession, project: Project, text: str, ticket_number: int | None, who: dict | None = None) -> list[Hit]:
     """What is very close in meaning to a new piece of work, apart from its own ticket: above the model's
     own threshold (``ModelCard.hint_similarity``, calibrated on real tickets). Nothing while the model is not ready.
-    The nearest ones and their similarity go into a flow event ``search.hint``, written with the turn."""
+    The nearest ones and their similarity go into a flow event ``search.hint``, written with the caller's commit."""
     if not text.strip() or not await enabled(s, project):
         return []
     model = await embedder(s)
@@ -348,7 +348,7 @@ def snippet(body: str, query: str, size: int = 240) -> str:
 def label(hit: Hit, now: datetime | None = None, state: str = "") -> str:
     """A hit in one line: its reference and kind, when it was made and last changed (with its age), where it stands now, its title."""
     now = now or utcnow()
-    where = f" on #{hit.ticket_number}" if hit.ticket_number and hit.kind in ("report", FILE) else ""
+    where = f" on #{hit.ticket_number}" if hit.ticket_number and hit.kind in ("report", FILE, COMMIT) else ""
     if hit.kind == FILE and hit.paths:  # the file to read
         where += f" ({hit.paths[0]})"
     repo = f" in {hit.repo}" if hit.repo else ""

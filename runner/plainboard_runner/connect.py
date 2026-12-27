@@ -22,7 +22,8 @@ import uuid
 from pathlib import Path
 
 import httpx
-from plainboard_protocol.tunnel import BYTES, CLOSE_PROTOCOL, CLOSE_REFUSED, CLOSE_REPLACED, DATA, DEAD_SECONDS, HOP_HEADERS, PING_SECONDS, PROTOCOL, TEXT, pack, unpack
+from plainboard_protocol.builds import COMMAND_FEATURE, MIRROR_FEATURE
+from plainboard_protocol.tunnel import ACK_EVERY, BYTES, CLOSE_PROTOCOL, CLOSE_REFUSED, CLOSE_REPLACED, DATA, DEAD_SECONDS, FLOW_FEATURE, HOP_HEADERS, PING_SECONDS, PROTOCOL, TEXT, Credit, pack, unpack
 from websockets.asyncio.client import ClientConnection, connect
 
 from . import selfupdate
@@ -40,16 +41,16 @@ MAX_BACKOFF = 60.0
 REFUSED_BACKOFF = 300.0
 REPLACED_BACKOFF = 600.0
 INSTANCE = uuid.uuid4().hex  # new with every start: PlainBoard tells a restart from a reconnect by it
-FEATURES = ["signins", "notice_keys", "build_min_age"]  # what PlainBoard may send here: "signins": kept sign-ins (Credentials.login_files, signins.py); "notice_keys": notices whose reading the turn reports (notices.py)
+FEATURES = ["signins", "notice_keys", "build_min_age", MIRROR_FEATURE, FLOW_FEATURE, COMMAND_FEATURE, "completion_images"]  # what PlainBoard may send here: "signins": kept sign-ins (Credentials.login_files, signins.py); "notice_keys": notices whose reading the turn reports (notices.py); "build_min_age": DeleteSpec.min_age_seconds is checked here (cleanup.py); "builds": packs code and mirrors builds (build_source.py, jobs.py); "flow": windows (tunnel.py); "build_command": agents have pb-build (build_command.py); "completion_images": CompletionSpec.images
 
 
 def enabled() -> bool:
     return bool(APP_URL and TOKEN)
 
 
-def socket_url(app_url: str) -> str:
+def socket_url(app_url: str, path: str = "/api/runners/connect") -> str:
     scheme, _, rest = app_url.partition("://")
-    return f"{'wss' if scheme == 'https' else 'ws'}://{rest}/api/runners/connect"
+    return f"{'wss' if scheme == 'https' else 'ws'}://{rest}{path}"
 
 
 def commit() -> str:
@@ -64,13 +65,16 @@ def commit() -> str:
 class Session:
     """One connection: the requests and sockets the app opened through it."""
 
-    def __init__(self, ws: ClientConnection, own_port: int = OWN_PORT, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(self, ws: ClientConnection, own_port: int = OWN_PORT, client: httpx.AsyncClient | None = None, role: str = "", features: list[str] | None = None) -> None:
         self._ws = ws
         self._own_port = own_port
         self._client = client or httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10), follow_redirects=False)
         self._lock = asyncio.Lock()
         self._tasks: dict[int, asyncio.Task] = {}
         self._inbox: dict[int, asyncio.Queue] = {}  # request bodies and socket messages from the app
+        self._credit: dict[int, Credit] = {}  # streams with a window: what may still be sent
+        self._role = role  # "builder": only its own API can be reached through the line, no other port and no socket
+        self._features = FEATURES if features is None else features
         self.heard = time.monotonic()
         self.dead_seconds = DEAD_SECONDS
 
@@ -85,7 +89,8 @@ class Session:
         return self._own_port if port is None else int(port)
 
     async def run(self) -> None:
-        await self._json({"t": "hello", "version": commit(), "protocol": PROTOCOL, "instance": INSTANCE, "update": selfupdate.status(), "features": FEATURES})
+        hello = {"t": "hello", "version": commit(), "protocol": PROTOCOL, "instance": INSTANCE, "update": selfupdate.status(), "features": self._features}
+        await self._json({**hello, "role": self._role} if self._role else hello)
         pinger = asyncio.create_task(self._ping())
         reader = asyncio.create_task(self._read())
         try:
@@ -124,7 +129,12 @@ class Session:
             return
         message = json.loads(frame)
         t, stream_id = message.get("t"), message.get("id")
-        if t in ("req", "ws"):
+        if t == "ack":
+            if (credit := self._credit.get(stream_id)) is not None:
+                credit.give(int(message.get("bytes") or 0))
+        elif t in ("req", "ws"):
+            if t == "req" and message.get("window"):
+                self._credit[stream_id] = Credit(int(message["window"]))
             self._inbox[stream_id] = asyncio.Queue()
             handler = self._request if t == "req" else self._socket
             self._tasks[stream_id] = asyncio.create_task(handler(stream_id, message))
@@ -138,22 +148,38 @@ class Session:
     def _done(self, stream_id: int) -> None:
         self._tasks.pop(stream_id, None)
         self._inbox.pop(stream_id, None)
+        self._credit.pop(stream_id, None)
+
+    async def _refused(self, stream_id: int, message: dict) -> bool:
+        if not self._role or (message.get("t") == "req" and message.get("port") is None):
+            return False
+        self._done(stream_id)
+        await self._json({"t": "error", "id": stream_id, "message": "Not available on a build server", "connect": True})
+        return True
 
     async def _request(self, stream_id: int, message: dict) -> None:
+        if await self._refused(stream_id, message):
+            return
         queue = self._inbox[stream_id]
+        credit = self._credit.get(stream_id)
 
         async def body():
+            taken = 0
             while True:
                 kind, payload = await queue.get()
                 if kind != DATA:
                     return
                 yield payload
+                taken += len(payload)
+                if credit is not None and taken >= ACK_EVERY:
+                    await self._json({"t": "ack", "id": stream_id, "bytes": taken})
+                    taken = 0
 
         headers = [(k, v) for k, v in message.get("headers", []) if k.lower() not in HOP_HEADERS]
         url = f"http://127.0.0.1:{self._port(message.get('port'))}{message.get('path') or '/'}"
         try:
             # A body of a known length is passed on as it comes; one without (nearly always none) is read first.
-            if any(k.lower() == "content-length" for k, _ in headers):
+            if credit is not None or any(k.lower() == "content-length" for k, _ in headers):
                 content = body()
             else:
                 content = b"".join([chunk async for chunk in body()])
@@ -166,6 +192,8 @@ class Session:
             try:
                 await self._json({"t": "res", "id": stream_id, "status": response.status_code, "headers": response.headers.multi_items()})
                 async for chunk in response.aiter_raw():
+                    if credit is not None:
+                        await credit.take(len(chunk))
                     await self._send(pack(stream_id, DATA, chunk))
                 await self._json({"t": "end", "id": stream_id})
             finally:
@@ -183,6 +211,8 @@ class Session:
             self._done(stream_id)
 
     async def _socket(self, stream_id: int, message: dict) -> None:
+        if await self._refused(stream_id, message):
+            return
         queue = self._inbox[stream_id]
         port = self._port(message.get("port"))
         headers = [(k, v) for k, v in message.get("headers", []) if k.lower() != "origin"]
@@ -249,9 +279,9 @@ def backoff_after(code: int | None, backoff: float) -> float:
     return backoff
 
 
-async def serve(app_url: str = APP_URL, token: str = TOKEN, own_port: int = OWN_PORT) -> None:
+async def serve(app_url: str = APP_URL, token: str = TOKEN, own_port: int = OWN_PORT, *, path: str = "/api/runners/connect", role: str = "", features: list[str] | None = None) -> None:
     """Stay connected to PlainBoard, for ever: again after every break, waiting longer each time (with jitter)."""
-    url = socket_url(app_url)
+    url = socket_url(app_url, path)
     backoff = 1.0
     while True:
         wait = backoff
@@ -259,7 +289,7 @@ async def serve(app_url: str = APP_URL, token: str = TOKEN, own_port: int = OWN_
             async with connect(url, additional_headers=[("Authorization", f"Bearer {token}")], max_size=None, open_timeout=20, ping_interval=20, ping_timeout=20, compression=None) as ws:
                 log.info("Connected to %s", app_url)
                 backoff = wait = 1.0
-                await Session(ws, own_port).run()
+                await Session(ws, own_port, role=role, features=features).run()
             log.info("Connection to %s ended (%s)", app_url, ws.close_code)
             wait = backoff_after(ws.close_code, wait)
         except asyncio.CancelledError:

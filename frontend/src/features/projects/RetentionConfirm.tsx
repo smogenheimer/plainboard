@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import type { RetentionPreview } from "../../api/types";
 import { Button, ErrorText, Modal } from "../../components/ui";
@@ -65,7 +66,7 @@ export function RetentionConfirm({
 
 /** "never", or "after N days in done, files from M MB". */
 export function retentionText(
-  t: (key: string, options?: Record<string, unknown>) => string,
+  t: TFunction,
   days: number,
   minMb: number,
 ): string {

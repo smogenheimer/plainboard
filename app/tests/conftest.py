@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
+import gc
 import inspect
 import json
 import re
@@ -52,7 +54,7 @@ from plainboard_protocol import (
     UsageEvent,
 )
 
-from plainboard.orchestration.runner_client import RunnerError, RunnerStreamBroken, RunnerUnavailable
+from plainboard.orchestration.runner_client import RunnerError, RunnerRefused, RunnerStreamBroken, RunnerUnavailable
 
 
 # Transactions with a write that is not committed yet, and the task that wrote. Looked at when the
@@ -91,7 +93,7 @@ def writing() -> bool:
 
 class FakeRunner:
     """Stands in for the runner service. Understands the same directives as the mock provider:
-    ``TOOL <name> <json>`` and ``SAY <text>``; ``CONTEXT <n>`` sets the reported context size,
+    ``TOOL <name> <json>`` and ``SAY <text>``; ``INTERIM <text>`` is written at once, ``CONTEXT <n>`` sets the reported context size,
     ``COMPACT <n>`` reports a compaction by the provider."""
 
     app = None  # set by fixture; used to execute tools through the real RunManager
@@ -110,6 +112,7 @@ class FakeRunner:
         self.specs: list[RunSpec] = []
         self.sign_in_outbox = {}
         self.completions: list[CompletionSpec] = []
+        self.completion_texts: list[str] = []  # given by the next completions before "SUMMARY #n"
         self.notices: list[tuple[int, str]] = []
         self.notice_keys: list[tuple[int, str]] = []  # notices whose reading a turn reports (READ)
         self.limit_windows: list[LimitWindow] = []
@@ -122,6 +125,12 @@ class FakeRunner:
         self.active: set[int] = set()  # turns streaming right now
         self.forgotten: set[int] = set()  # turns the runner lost although the app still waits for them
         self.jobs: dict[str, JobState] = {}
+        self.mirrors: dict[str, bytes] = {}  # jobs that only show a build -> their log
+        self.packs: list = []
+        self.pack_error = ""
+        self.build_code: dict = {}  # BuildDescription: what the clone has beside the commit
+        self.outputs: dict[str, str] = {}  # job id -> its output (job_output)
+        self.scripts: dict[str, tuple[int, str]] = {}  # a dashboard script -> its exit code and stdout: its job ends at once
         self.strays: list = []  # Leftover: what agents left running outside their jobs; ``leftovers`` with stop takes them away
         self.leftover_specs: list = []
         self.job_specs: list[JobSpec] = []
@@ -129,6 +138,7 @@ class FakeRunner:
         self.listening: dict[str, list[int]] = {}  # job id -> further ports it listens on (no web server)
         self.reachable = True
         self.released = False
+        self.summary_hold = False  # summaries wait until it is False again
         # Landing: what the git host would say.
         self.branches: dict[str, str] = {}  # branch -> head commit on the remote
         self.conflicting: set[str] = set()  # branches that cannot be merged onto the base
@@ -214,6 +224,8 @@ class FakeRunner:
                 said.append(result.text)
             elif line.startswith("SAY "):
                 said.append(line[4:])
+            elif line.startswith("INTERIM "):
+                yield AssistantTextEvent(text=line[8:])
             elif line.startswith("CONTEXT "):
                 context = int(line.split()[1])
             elif line == "HOLD":
@@ -228,6 +240,9 @@ class FakeRunner:
                     yield LimitsEvent(windows=[LimitWindow(name=name, utilization=1.0, resets_at=int(time.time()) + int(resets_in), status="rejected")])
                     yield ResultEvent(session_id=session_id, is_error=True, error="You've hit your limit")
                     return
+            elif line == "LOST_SESSION" and spec.resume_session_id:  # the provider no longer has the session
+                yield ResultEvent(session_id=session_id, is_error=True, error=f"No conversation found with session ID: {session_id}")
+                return
             elif line == "READ":  # the agent got the notices with a key sent to this turn so far
                 keys = [key for run_id, key in self.notice_keys if run_id == int(spec.run_id)]
                 self.notice_keys = [(run_id, key) for run_id, key in self.notice_keys if run_id != int(spec.run_id)]
@@ -260,7 +275,10 @@ class FakeRunner:
 
     async def complete(self, spec: CompletionSpec) -> CompletionResult:
         self.completions.append(spec)
-        return CompletionResult(text=f"SUMMARY #{len(self.completions)}", input_tokens=100, output_tokens=10, cost_usd=0.0001)
+        while self.summary_hold:
+            await asyncio.sleep(0.01)
+        text = self.completion_texts.pop(0) if self.completion_texts else f"SUMMARY #{len(self.completions)}"
+        return CompletionResult(text=text, input_tokens=100, output_tokens=10, cost_usd=0.0001)
 
     async def cancel(self, run_id: int) -> None:
         pass
@@ -293,7 +311,57 @@ class FakeRunner:
     async def start_job(self, spec: JobSpec) -> JobState:
         self.job_specs.append(spec)
         self.jobs[spec.id] = JobState(running=True, log_path=f"/jobs/{spec.id}.log")
+        script = spec.env.get("PLAINBOARD_DASHBOARD_SCRIPT")
+        if script in self.scripts:
+            code, out = self.scripts[script]
+            self.jobs[spec.id] = JobState(running=False, exit_code=code, log_path=f"/jobs/{spec.id}.log", tail=out[-1000:])
+            self.outputs[spec.id] = f"{out}\x1e{len(out.encode())}\x1e"
         return self.jobs[spec.id]
+
+    # Builds on build servers (#299): a job without a process shows each, and the code comes from here.
+    async def mirror_job(self, key: str) -> JobState:
+        self.database_free("mirror_job")
+        if not self.reachable:
+            raise RunnerError("Runner unreachable")
+        self.mirrors.setdefault(key, b"")
+        self.jobs[key] = JobState(running=True, log_path=f"/jobs/{key}.log")
+        return self.jobs[key]
+
+    async def append_mirror(self, key: str, offset: int, data: bytes) -> int:
+        self.database_free("append_mirror")
+        if key not in self.jobs or key not in self.mirrors:
+            raise RunnerRefused("unknown job", 404)
+        if not self.jobs[key].running:
+            raise RunnerRefused("ended", 409)
+        if offset <= len(self.mirrors[key]):
+            self.mirrors[key] = self.mirrors[key][:offset] + data
+        return len(self.mirrors[key])
+
+    async def end_mirror(self, key: str, exit_code: int) -> None:
+        self.database_free("end_mirror")
+        if key not in self.jobs or key not in self.mirrors:
+            raise RunnerRefused("unknown job", 404)
+        tail = self.mirrors[key].decode()[-1000:]
+        self.jobs[key] = self.jobs[key].model_copy(update={"running": False, "exit_code": exit_code, "tail": tail, "preview": tail})
+
+    async def describe_build(self, spec):
+        from plainboard_protocol.builds import BuildDescription
+
+        self.database_free("describe_build")
+        return BuildDescription(commit=spec.commit, **self.build_code)
+
+    @contextlib.asynccontextmanager
+    async def pack_build(self, spec):
+        self.database_free("pack_build")
+        self.packs.append(spec)
+        if self.pack_error:
+            raise RunnerRefused(self.pack_error, 409)
+
+        async def chunks():
+            yield b"PACK"
+            yield spec.commit.encode()
+
+        yield chunks()
 
     async def job_status(self, ids: list[str]) -> dict[str, JobState]:
         if not self.reachable:
@@ -320,6 +388,12 @@ class FakeRunner:
     async def stop_job(self, runner_id: str) -> bool:
         job = self.jobs.get(runner_id)
         return bool(job and job.running)
+
+    async def job_output(self, runner_id: str, limit: int | None = None) -> str | None:
+        return self.outputs.get(runner_id) if runner_id in self.jobs else None
+
+    async def forget_job(self, runner_id: str) -> None:
+        self.jobs.pop(runner_id, None)
 
     async def leftovers(self, spec):
         from plainboard_protocol import LeftoverResult
@@ -586,13 +660,19 @@ class FakeRunner:
     async def tidy_branches(self, spec):
         self.tidy_specs = getattr(self, "tidy_specs", []) + [spec]
         removed = [TidyBranch(name=b, sha=f"{i + 1:040x}", how="squashed") for i, b in enumerate(getattr(self, "merged_branches", [])) if b not in spec.keep]
-        return TidyResult(deleted=[b.name for b in removed], removed=removed, unmerged=getattr(self, "stale_branches", []))
+        return TidyResult(deleted=[b.name for b in removed], removed=removed, unmerged=getattr(self, "stale_branches", []), complete=getattr(self, "tidy_complete", True))
 
     async def remove_files(self, spec):
         self.removed = getattr(self, "removed", []) + [spec]
         while getattr(self, "remove_holds", False):  # large folders: it takes a while
             await asyncio.sleep(0.01)
         return CheckResult(ok=not getattr(self, "remove_fails", False), detail="2 folders removed" if not getattr(self, "remove_fails", False) else "Permission denied")
+
+    async def move_files(self, spec):
+        self.moves = getattr(self, "moves", []) + [spec]
+        if getattr(self, "move_fails", None):
+            return CheckResult(ok=False, detail=self.move_fails)
+        return CheckResult(ok=True, detail=f"{len(spec.moves)} folders moved")
 
     async def check_github(self, credentials, repos=None):
         return CheckResult(ok=bool(credentials.github_token), detail="fake")
@@ -605,6 +685,8 @@ class FakeRunner:
 
     async def clean_up(self, spec):
         self.cleanups = [*getattr(self, "cleanups", []), spec]
+        if spec.urgent and hasattr(self, "urgent"):
+            return await self.urgent(spec)
         return getattr(self, "cleanup_result", None) or CleanupResult()
 
     async def cleanup_candidates(self, spec):
@@ -628,7 +710,7 @@ class FakeRunner:
             c = found.get(path)
             if c is None:
                 result.skipped.append(f"{path}: gone already")
-            elif c.safety == "keep" or (spec.unused and not (c.what == "build" and c.unused)) or (c.safety != "safe" and not spec.force and not spec.unused):
+            elif c.safety == "keep" or c.locked or (spec.unused and not (c.what == "build" and c.unused)) or (c.safety != "safe" and not spec.force and not spec.unused):
                 result.skipped.append(f"{path}: {c.safety}")
             else:
                 result.items.append(CleanedItem(path=path, what=c.what, bytes=c.bytes))
@@ -709,6 +791,14 @@ def pytest_collection_modifyitems(config, items) -> None:  # noqa: ANN001
     index, count = (int(part) for part in shard.split("/"))
     config.hook.pytest_deselected(items=[item for i, item in enumerate(items) if i % count != index - 1])
     items[:] = [item for i, item in enumerate(items) if i % count == index - 1]
+
+
+def pytest_collection_finish(session) -> None:  # noqa: ANN001
+    """Python's garbage collector took more than a tenth of the suite's time: it went through every module
+    imported until here again and again. These are left out now, and it looks less often."""
+    gc.collect()
+    gc.freeze()
+    gc.set_threshold(20_000, 20, 20)
 
 
 def pytest_configure(config) -> None:  # noqa: ANN001
@@ -853,6 +943,25 @@ def lands_on_red(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def fresh_sign_in_brake(monkeypatch):
+    """Wrong passwords of earlier tests (all from the test client's address) don't slow later ones."""
+    from plainboard.services import users
+
+    monkeypatch.setattr(users, "_brake", users.SignInBrake())
+
+
+@pytest.fixture(autouse=True)
+def fresh_mcp_oauth_limits(monkeypatch):
+    """Registrations and sign-ins of earlier tests (all from the test client's address) don't count for later ones."""
+    from plainboard.api import mcp_consent
+    from plainboard.services.personal_tokens import RateLimit
+
+    for name in ("registrations", "registrations_total", "sign_ins"):
+        limit = getattr(mcp_consent, name)
+        monkeypatch.setattr(mcp_consent, name, RateLimit(limit.rate, limit.window))
+
+
+@pytest.fixture(autouse=True)
 def no_regular_cleanup(request, monkeypatch):
     """The daily cleanup would run at the first look at the disk: only the tests about it ("regular" in their name) have it."""
     if "regular" not in request.node.name:
@@ -878,6 +987,9 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("PLAINBOARD_DOCS_INTERVAL_SECONDS", "3600")  # tests look with app.state.docs_watcher.tick
     monkeypatch.setenv("PLAINBOARD_LIMIT_PAUSE_INTERVAL_SECONDS", "3600")  # tests look with app.state.limit_pause.tick
     monkeypatch.setenv("PLAINBOARD_TELEGRAM_INTERVAL_SECONDS", "3600")  # tests look with app.state.telegram.tick
+    monkeypatch.setenv("PLAINBOARD_DASHBOARD_INTERVAL_SECONDS", "3600")  # tests look with app.state.dashboards.tick
+    monkeypatch.setenv("PLAINBOARD_SIGNAL_INTERVAL_SECONDS", "3600")  # tests look with app.state.signals.tick
+    monkeypatch.setenv("PLAINBOARD_ISSUE_INTERVAL_SECONDS", "3600")  # tests look with app.state.issues.tick
     for var in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN", "PLAINBOARD_PASSWORD"):
         monkeypatch.delenv(var, raising=False)
     from plainboard import config, main

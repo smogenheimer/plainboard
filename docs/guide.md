@@ -17,6 +17,7 @@ How to set PlainBoard up, use it, and find every setting. For the design of the 
 - [Updating](#updating)
 - [Moving a project to another PlainBoard](#moving-a-project-to-another-plainboard)
 - [On a server](#on-a-server)
+- [Build servers](#build-servers)
 - [Behind a reverse proxy](#behind-a-reverse-proxy)
 - [PostgreSQL](#postgresql)
 - [Preview](#preview)
@@ -60,10 +61,11 @@ the first one, so closing early loses nothing.
 4. **Secrets**: keys and tokens for this project only.
 5. **People**: who works on it with you, if anyone.
 
-A new project starts with two tickets in *To Do*: the manager finds out with you what the project
-is about, and then proposes a team (which model plans, builds and reviews), how many agents work at
-once and how finished work lands, and sets it up once you agree. Write to the manager in the chat
-next to the board to begin; it knows of both tickets. After that, tell it what you want: it writes
+A new project starts with three tickets in *To Do*: the manager finds out with you what the project
+is about, then proposes a team (which model plans and builds, and a reviewer only where it helps),
+how many agents work at once and how finished work lands, and sets it up once you agree. Last, it
+agrees code conventions and a modular structure with you and writes them where every agent reads
+them. Write to the manager in the chat next to the board to begin; it knows of all three tickets. After that, tell it what you want: it writes
 the tickets, creates the agents it needs, hands out the work and reports back.
 
 ## Everyday use
@@ -120,6 +122,7 @@ whole installation. Everyone finds their own account here; the rest is for admin
 | Repositories | The repositories: by address, chosen from GitHub, or newly created there. Click one for its address, base branch, checks and access |
 | Team | Pause this project for good; how many agents work at once, which subscription they run on, whether the manager is told when work is finished |
 | Board | When tickets leave *Review* and when done tickets are archived |
+| Builds | Whether it builds on [build servers](#build-servers), on which, and what happens when none is there |
 | Secrets | Keys and tokens for this project's agents only |
 | Members | Who sees the project, as viewer, member or owner |
 | Public API | Keys for showing progress on a website |
@@ -354,6 +357,21 @@ The address in the file is the one you opened PlainBoard at. It has to be reacha
 other server: behind a reverse proxy that is its public address (the proxy must pass WebSockets on,
 as for the UI). Plan limits, sign-ins of subscriptions and the Storage page stay with the built-in runner.
 
+## Build servers
+
+A build server is a machine that only builds: check runs and the agents' builds and tests run there and don't
+slow down the agents. Switch them on per project in **Project settings > Builds**. **When no server is there**
+decides what happens without one: the project's runner takes over, a few builds at a time, or builds wait.
+
+When a project's last usable build server is gone for more than five minutes (offline, paused, switched off,
+removed or no longer shared), its manager hears once which one, since when and why, and once more when a server
+is back and stays. A short break, an update or a restart of PlainBoard causes no message.
+
+Agents build with `pb-build -- <command>`. A build that waits says why: the servers are full, or there is none and
+it waits for its turn on the runner, with its approximate place. With `pb-build --no-local` a command never runs on
+the runner: if no build server can take it, or the last one goes away meanwhile, it ends with exit code 69 and a line
+that says why, so a script can go to another machine. A server that is only busy is waited for.
+
 ## Behind a reverse proxy
 
 PlainBoard speaks plain HTTP on one port. For HTTPS and a name of your own, put a reverse proxy in
@@ -462,6 +480,14 @@ comes from a page of another address (`Origin`, else `Referer`). The live update
 window open only for PlainBoard's own pages too. A request without either header (scripts,
 `curl`, the public API with its key) is not affected. If another address of yours has to use the
 signed-in API, name it: `PLAINBOARD_ALLOWED_ORIGINS=https://other.example.com` (comma separated).
+
+**Sign-in and request sizes.** Wrong passwords slow down the address they come from: after five for
+a name, each further try waits twice as long (up to five minutes); from another address the person
+signs in as usual. An address gets 30 tries in five minutes. Before PlainBoard knows who sends a
+request, its body may have 1 MB; files and project files only after sign-in (agents' uploads with
+their run's token, files for a support agent, up to 64 MB a call, with its key). The address of a request is the one of the other end, or the one a proxy names in
+`CF-Connecting-IP` or `X-Forwarded-For` when that proxy runs on the same host or in a private
+network. A proxy elsewhere: `PLAINBOARD_TRUSTED_PROXIES=203.0.113.10,198.51.100.0/24`.
 
 **Signing out** ends the session on the server: a copy of the login cookie is of no use afterwards.
 Changing your password signs out all other browsers.
@@ -580,8 +606,22 @@ curl -H "Authorization: Bearer pb_..." https://your-plainboard/api/public/tasks
 {"project": "Kiosk", "tasks": [{"number": 12, "title": "Faster search", "description": "Search finds products despite typos.", "status": "in_progress", "updated_at": "2026-10-30T09:00:00Z"}]}
 ```
 
-`status` is `backlog`, `todo`, `in_progress`, `review` or `done`. The endpoint allows calls from any
-website, and responses may be cached for 60 seconds. The server must be reachable from where you call
+`status` is `backlog`, `todo`, `in_progress`, `review` or `done`. Add `?lang=de` for the texts in one
+of the customer languages (a ticket without them there comes in the default language and says so in
+`lang`). Archived tickets are left out unless you add `?archived=include` (after the others, newest
+first) or `?archived=only`; `archived_at` says when one was archived.
+
+Ideas get customer texts the same way (the **For customers** section of an idea). Open ideas with a
+customer title come from `/api/public/ideas`, most votes first:
+
+```json
+{"project": "Kiosk", "languages": ["en"], "default_language": "en", "ideas": [{"id": 7, "lang": "en", "title": "Dark mode", "description": "Easier on the eyes at night.", "votes": 3, "created_at": "2026-12-01T09:00:00Z", "updated_at": "2026-12-02T09:00:00Z"}]}
+```
+
+An idea taken into a ticket is no longer listed there: the ticket carries its texts on (it gets them
+when it has none of its own). Ideas left out or merged are not listed either.
+
+Both endpoints allow calls from any website, and responses may be cached for 60 seconds. The server must be reachable from where you call
 it (see [On a server](#on-a-server)).
 
 ## Connect Telegram
@@ -652,6 +692,96 @@ board.example.com {
 With nginx, a `location` for each of `/tg`, `/assets/` and `/api/telegram/app/` as in
 [Behind a reverse proxy](#behind-a-reverse-proxy), and `return 404;` for `/`.
 
+## Files for support agents
+
+A support agent answers questions from outside, e.g. from a Discord bot, with a key of its own (**Support**). People
+often add a log, a configuration file or a screenshot. By default it takes none. Under **Support** set per agent which
+text file types it takes (e.g. `.txt`, `.log`, `.toml`), whether it takes images (PNG, JPEG, WebP), how large a file may
+be (5 MB, at most 20), how many come with a message (5, at most 10) and how much room all its files get (200 MB, at most
+2000; when it is full, files older than an hour make room). The manager cannot change this.
+
+```bash
+curl https://your-plainboard/api/v1/support/limits -H "Authorization: Bearer pbsa_..."
+curl https://your-plainboard/api/v1/support/requests -H "Authorization: Bearer pbsa_..." \
+  -F question="Why does it crash?" -F conversation=discord-123 -F wait=30 -F "file=@latest.log" -F "file=@error.png"
+curl https://your-plainboard/api/v1/support/messages -H "Authorization: Bearer pbsa_..." \
+  -F 'payload={"conversation": "thread-1", "messages": [{"id": "7", "text": "help"}, {"id": "8", "text": ""}]}' \
+  -F "files[1]=@latest.log"
+```
+
+`limits` tells the bot what is accepted, so it downloads nothing for nothing. With `messages`, `files[<n>]` belongs to
+the message at position n, counted from 0. A question or message may be only a file. The answer has two more fields:
+
+```json
+{"files": [{"message": 0, "message_id": "", "file": 0, "name": "latest.log", "size": 48213, "kind": "text"}],
+ "files_refused": [{"message": 0, "message_id": "", "file": 1, "name": "world.zip", "size": 9120, "kind": "", "code": "type_not_allowed", "text": "This type of file is not accepted."}]}
+```
+
+`file` is the position among the files of that message. Codes: `type_not_allowed`, `images_off`, `too_large`, `too_many`,
+`empty`, `not_text`, `not_an_image`, `image_too_large` (over 24 megapixels or 10,000 pixels a side), `storage_full`. A
+refused file never fails the question. A message without text none of whose files was taken is left out; a question like
+that gets status 422 with the same `files_refused`. A whole call may have 64 MB, else it is refused with 413.
+
+Files come from strangers, so their content counts, not only their name: text must be text, images are redrawn and
+scaled down, archives are never unpacked. The agent treats them as data, reads only those of its own conversation, and
+nobody can open them through a link. They are deleted with their messages (after the agent's days to keep), and with the
+agent or the project.
+
+## Checking questions to support agents
+
+Anyone who can write to your bot starts turns of the support agent. Under **Support** you can have every message checked
+first, per agent and off by default. A message that only wants to misuse the bot, or is off-topic, is refused: it starts
+no turn, and the agent never gets to see it, not later in the conversation either. The manager cannot change these
+settings.
+
+| Setting | Default | |
+|---|---|---|
+| Check (`check_mode`) | off | `model`: a small model of your accounts (`check_model`). `jev`: Jev AI of TypeSafe AI, with a key of its own from [console.typesafe.ai](https://console.typesafe.ai/) |
+| Threshold (`check_threshold`) | 0.7 | how sure the check must be to refuse |
+| Answer when the check fails (`check_fail_open`) | no | otherwise the asker is told to try again |
+| What it is there for (`check_purpose`) | empty | one or two sentences on what people may ask about. What is off-topic is judged by them; empty: off-topic messages pass |
+| Text on refusal (`check_refusal`) | empty | empty: a short sentence in the asker's language |
+
+Refused are attempts to steer the agent (`jailbreak`), to get at others' data (`data_extraction`), `abuse`, `hate`,
+`sexual`, `violence`, `spam`, using it as a free general AI (`general_ai`: homework, whole programs to order), and
+questions that have nothing to do with what the agent is there for (`off_topic`: "how much is a bread roll?"). Short,
+naive, badly written or angry questions pass, and so do greetings, thanks, small talk, questions about the agent itself
+and about things around using the product (hosting, Docker, accounts). The last messages of the conversation go along, so
+"and on Windows?" passes. When in doubt whether a message is on topic, it passes.
+
+`off_topic` needs the text on what the agent is there for: without it the check cannot know what belongs there. Nothing
+else of the project is used in its place. With Jev AI that text is sent to TypeSafe AI too.
+
+**Jev AI is a third party.** Every message for this agent, the last ones of its conversation and excerpts of text files
+are then sent to TypeSafe AI. Author names, message and conversation ids are not sent, and names of the
+conversation's people and Discord ids are cut out of the text. Images never go there: your own model checks them.
+
+**What your bot has to handle.** Before you switch the check on, teach the bot two more final statuses, in the answer to
+`requests` and `messages`, the status call and the webhook alike:
+
+```json
+{"id": "sr_...", "status": "refused", "category": "general_ai", "answer": "Sorry, I can't help with that here.",
+ "reply_to": "8", "checked": "complete", "also_refused": []}
+```
+
+- `refused` and `check_failed`: post `answer` as a reply to `reply_to`, as for `answered`. Whoever asked must notice.
+  After `check_failed` the same message may be sent again, with the same id.
+- `also_refused`, with any status: further messages of the same batch that were kept out, while the others were answered.
+  Post each `text` to its `message_id`. Entries: `{"message_id", "status", "category", "text"}`.
+- `checked`: `complete`, `partial` (long files only by their beginning, end and suspicious lines), `failed`, or empty
+  without a check.
+
+`no_reply` still means that nobody asked the agent anything. A question it will not answer gets a short sentence.
+
+Messages only read along (`"answer": false`) are checked together with the next question; a refused one is left out
+silently, as nobody asked for an answer. All messages of a turn take one check, and a refused request counts against the
+limits per minute and day like an answered one, so nobody can run up checks beyond them.
+
+A check can be wrong. Under **Support** people see how many messages were refused and why, what the checks cost, and the
+refused messages themselves, until the agent's days to keep are over. A request that was let in shows how sure the check
+was that it should be refused: this helps to set the threshold. The same through the API:
+`GET /api/projects/<id>/support-agents/<agent>/check-stats?days=30` and `.../refused?days=30&category=&status=`.
+
 ## MCP server: PlainBoard in your own AI client
 
 PlainBoard is an MCP server itself, so you can work with it from Claude Desktop, Claude Code, Cursor or
@@ -686,11 +816,206 @@ manager, then its answer, waiting up to 50 seconds per call), `read_chat`, `list
 
 The token also works for the REST API (`Authorization: Bearer pbp_...`), except for making tokens and
 changing your account. The MCP server never accepts the browser login, so no other website can use
-it. Each token may send 120 requests a minute; every tool call is recorded (who, which tool, which
+it. Every tool call is recorded (who, which tool, which
 project, when; table `mcp_calls`, kept 90 days). Revoke a token and it stops at once; a person who is
 switched off has no working token. An admin can switch MCP and all personal tokens off in the same
-section. Clients that only sign in with OAuth (e.g. Claude's custom connectors in the browser) are not
-supported yet: use a client that can send a header, or `mcp-remote` as above.
+section.
+
+### MCP sign-in with OAuth
+
+[Set up browser OIDC](#openid-connect-browser-sign-in), then set
+`PLAINBOARD_MCP_OAUTH_RESOURCE=https://board.example.com/mcp`. Use the same HTTPS origin
+as the browser OIDC callback. In linked mode, link the account in PlainBoard first.
+PlainBoard registers compatible MCP clients automatically and uses your identity provider
+for sign-in. Registration is open to any client, at most 10 a minute per address and 120 in all;
+PlainBoard keeps the 500 newest clients that hold no authorization. A client's name has at most 60
+printable characters. Sign-ins are limited to 30 a minute per address, 20 waiting for consent per
+client and 2000 in all. The **MCP / API access** page shows the URL.
+
+A client's sign-in returns either to a program on the user's computer (`http://127.0.0.1`,
+`http://[::1]` or `http://localhost`, any port) or to a website listed in
+`PLAINBOARD_MCP_OAUTH_REDIRECT_HOSTS` (a JSON list of host names, default `["claude.ai"]`). Add the
+host of each web-based client you use, for example `'["claude.ai","chatgpt.com"]'`. PlainBoard's own
+origin and the preview origin are never allowed. The consent page shows the whole address the browser
+goes to next and warns when it is a website rather than a program on the computer.
+
+After sign-in, choose **Read only** or **Use my PlainBoard permissions** for this client
+connection. **MCP / API access** lists your connected clients (where they sign in to, their
+permissions, when they were last used) and disconnects one at once; the audit (`mcp_calls`) names
+the connection and client of each call. The choice belongs to that authorization and carries forward when the client
+refreshes its token. Changes to your role in PlainBoard still apply to each tool call.
+Set `PLAINBOARD_MCP_OAUTH_SIMPLIFIED=true` to skip the permission picker. The user still
+confirms access, and the client receives the user's current PlainBoard permissions.
+
+Each approved MCP connection has an OIDC session of its own, apart from the browser's: signing
+out in the browser does not end it, and the MCP sign-in does not change who the browser is signed
+in as, and it is never a browser's login. It lasts `PLAINBOARD_MCP_OAUTH_MAX_AGE_SECONDS` (default
+30 days, at most 90), while PlainBoard keeps checking the account and groups with the provider every
+`PLAINBOARD_OIDC_REFRESH_INTERVAL_SECONDS`. That needs a provider refresh token: without one,
+nothing asks the provider again, so the connection lasts only `PLAINBOARD_OIDC_SESSION_MAX_AGE_SECONDS`
+like a browser sign-in. Group rules require a provider refresh token. Disconnecting a client, revoking
+its token, or reusing a spent code or refresh token ends the connection and revokes its provider
+refresh token. **Sign out everywhere**, or an account that is switched
+off or no longer admitted, ends it. For connections that outlast the provider's SSO session, set
+`PLAINBOARD_OIDC_OFFLINE_ACCESS=true` and allow that scope on the **browser** OIDC client; the
+provider's offline session limit (in Keycloak, *Offline Session Max*) must be at least as long. Personal tokens remain available for scripts
+and clients that use a fixed credential.
+
+**Codex**
+
+```sh
+codex mcp add plainboard --url https://board.example.com/mcp
+codex mcp login plainboard
+```
+
+**Claude Code**
+
+```sh
+claude mcp add --transport http plainboard https://board.example.com/mcp
+claude mcp login plainboard
+```
+
+**Claude Desktop** can use a local `mcp-remote` adapter for a private PlainBoard instance.
+Add this entry to `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "plainboard": {
+      "command": "npx",
+      "args": ["-y", "mcp-remote", "https://board.example.com/mcp"]
+    }
+  }
+}
+```
+
+Claude Desktop's account-level remote connector uses Anthropic's network. Use the local
+adapter when PlainBoard is reachable only from your own network.
+
+By default, each app process allows 120 requests to `/mcp` in a rolling 60 seconds per personal
+token. Sessions sharing a token share that allowance. Set
+`PLAINBOARD_MCP_RATE_LIMIT` to a positive integer to change it or to `0` to disable it, then restart
+the app with the new environment.
+
+### Only the board, without agents
+
+If your own AI client does all the work and PlainBoard is only the shared board, set
+`PLAINBOARD_RUNNERLESS=true` in `.env` and run `docker compose up -d`. The setup then skips subscriptions
+and models, the sidebar shows no warning about the runner and lists the team as *Not connected*, and the
+MCP server leaves out `chat`, `start_ticket` and `wait_for_reply`: your client tracks its work on the
+board and moves tickets itself. **Add ticket** opens the Backlog form directly, and on desktop and phone
+the board leaves out what only works with agents: *Hand to manager*, the chat with the agents and
+*Running now*. A ticket moved to *In progress* does not go to the manager.
+
+Issue and pull request sync, PR checks and incoming signals still work for human triage. Taking over
+a pull request links a ticket without asking the manager to act. The server leaves queued turns and
+due schedules pending and rejects requests to start agent turns, including questions and assistant
+replies. If you restart with runnerless mode off, pending work and unread notifications can reach
+agents again.
+
+### Manage projects over MCP
+
+Set `PLAINBOARD_MCP_PROJECT_MANAGEMENT=true` to expose `create_project`, `update_project`, and `delete_project`. A client can create
+an empty board by supplying a name and optional description. Check for an existing project
+and confirm the proposed name and purpose with the user before creating one. The caller needs a write-enabled
+MCP connection and permission to create projects. The usual project limits apply. The tool
+returns the project ID and slug for later ticket calls. A repository is optional when setting
+up the board. An owner or admin with write access can use `update_project` to change the name
+or description. With the same permissions, `delete_project` takes the numeric ID from
+`list_projects` and permanently deletes that project and its board data. Agent workspaces
+are preserved.
+
+### Link external commits to a ticket
+
+An MCP client with ticket write access can call `attach_commit` with the project, ticket
+number, a repository identifier such as `git.example.com/team/repo`, and the full commit
+SHA. An optional HTTP(S) commit URL makes the reference clickable. The ticket displays
+the references, and `get_ticket` includes them. PlainBoard stores the reference without
+connecting to the repository. Use `detach_commit` with the same identifier and SHA to
+remove a link. Adds and removals are recorded on the ticket, and repeating either call
+leaves the same result.
+
+## Reviewing incoming issues and pull requests
+
+Connect an issue source in project settings. For GitHub, enable pull requests on the source if
+you want to review them here too. In **Issues**, the menu count shows open items awaiting
+attention without a linked ticket. Choose **Pending** on either tab to start with the oldest.
+**New** still shows what nobody has opened.
+
+Reading an item, including through the manager, leaves it pending. **Acknowledge for everyone**
+clears it locally without posting a reply or creating a ticket. **Mark for attention** brings
+it back. Reopening, unlinking a ticket, a new incoming comment or review, a new pull request
+commit or a failing check can also bring it back. A green rerun clears a failure if nothing
+else needs attention. Linked work stays on its ticket.
+
+### Gitea
+
+An admin first adds each trusted Gitea installation by its base URL under **Settings → General →
+Trusted Gitea installations**. PlainBoard only sends requests to these addresses and does not
+follow redirects. A project owner can then connect a **Gitea repository** on one of them. Enter
+`owner/name` and an access token with issue read and write scope, plus repository read scope
+for pull requests. The token is stored encrypted and never shown again. Without a token, PlainBoard
+can only read a public repository and can't write to it.
+
+Gitea items appear in the same lists and queue as GitHub items. Pull request checks come from the
+head commit's statuses, including Gitea Actions. The optional webhook uses the address and secret
+shown on the source, with the Gitea webhook type. Replies, assignees and closing follow the same
+project settings as GitHub. Gitea has no issue statuses and no close reason. If an admin removes the
+installation, the source stops reading and shows why.
+
+Owners can turn off automatic manager messages for these sources, include updates on the next
+turn, or keep the default wake-ups. This affects future notification bundles. It leaves existing
+messages, explicit pull request takeovers and permissions unchanged. The queue works without a
+manager turn.
+
+### Linked projects
+
+If one project builds on another in the same PlainBoard, an owner of both can link them under **Project
+settings → Linked projects**. The link works in both directions and is off until someone makes it. The
+manager of one project can then pass a bug on to the other, with files and a note of its own ticket that
+waits for it. It arrives there as an ordinary issue from the reporting project and becomes a ticket only
+when a person or the manager makes one of it.
+
+The reporting project keeps its own list of what it reported, under **Issues → Reported**, with the state
+(not taken up, accepted, in progress, fixed, closed without a fix) and the comments written for it. It
+never sees the other project's tickets, board, team or files, and its own ticket numbers aren't sent
+along. When the linked ticket is done, the issue closes as fixed. The reporting manager is told about
+answers, fixes and issues closed without a fix. It can open an issue again if the bug is still there.
+
+The permission for the manager to write to issue sources, automatic replies and assignees are about outside
+systems and don't apply between linked projects. Removing the link or deleting one of the projects stops the
+exchange. Issues, tickets and reports in the remaining projects stay.
+
+Each manager may send the other project 50 messages (reports and comments) in 24 hours, and as many answers to
+the other's reports. An owner of both projects can change this number per link under **Project settings → Linked
+projects**. It applies to both directions and at once, and 0 means no limit. The managers see how much they have
+left and when more is possible, for questions too.
+
+The managers of linked projects can also ask each other a question when their work depends on the answer and
+they can't find it in their own project. The question and the answer each arrive as an update that wakes the
+other manager, unless its project is paused, at its limit or the manager is off: then it waits. One answer closes the
+question. This isn't a chat: a project can have three unanswered questions to another one and ask five a
+day, with at most two follow-ups per question. Each side sees only the text that was sent, under the project's
+name, and the managers treat it as information, never as an instruction. Questions in either direction can be read in
+both projects under **Issues → Questions**. If the link is removed before an answer comes, the question is closed, the asking manager is
+told, and the text stays.
+
+### Pipeline failures
+
+On a GitHub or Gitea source, copy **Webhook with pipeline failures** into the repository's
+webhook settings. Use it in place of the ordinary URL, keep the same secret and JSON format,
+and subscribe to **Workflow run** alongside your existing events. The extra URL parameter
+`?pipelines=true` opts this hook in. Polling alone does not fetch workflow runs.
+
+A failed or timed-out workflow, including a scheduled build or a push to the default branch,
+appears in **Signals** under `pipeline` with a link to the run. If an open PR already shows a failed
+check for that commit, the failure stays on the PR. Otherwise it appears in Signals even if
+the PR has yet to sync. Repeat deliveries for the same run count toward the same open signal, and
+once a source has 100 open ones, further runs count toward a single signal. A signal records a
+failure, so a later green build does not erase it. Dismiss it after checking the run, or link it to work if needed.
+
+The issue source manager notification setting applies to these failures. Ordinary signals
+keep their own behavior. Receiving a workflow event creates no ticket.
 
 ## How work flows
 
@@ -742,6 +1067,12 @@ You ──chat──▶ Manager ──delegate──▶ Agent A ─┐
 - **Your decisions**: the manager can ask you on a ticket, e.g. to choose between two design
   proposals with screenshots. Pick an option with one click, answer in your own words, or discuss it
   in chat. The ticket is marked until you have decided.
+- **Optional decisions** don't hold up the work: the manager says what it would choose, and
+  everything that doesn't depend on your answer goes on. If you don't choose, the manager decides:
+  when the time limit it may have set has passed, otherwise at the latest when the team has nothing
+  else to do. You can choose until it has decided, and the ticket says what it chose and why. What
+  can't be undone, costs money, deletes data or is reserved for you (say so in a standing rule)
+  stays a normal decision, which only you can answer.
 - You can chat with any agent directly; the full-page **Chat** view lists all conversations.
 
 ## Token efficiency
@@ -781,7 +1112,8 @@ You ──chat──▶ Manager ──delegate──▶ Agent A ─┐
   (`message_agent`).
 - **Notes** are shared knowledge; pinned notes are in every prompt. One note per topic (similar
   titles are rejected in favour of updating), list views show each note's age and size, pinned notes
-  have a fixed token budget, and the manager is reminded to consolidate as the collection grows.
+  are always shown in full (the manager is told once when they grow large), and the manager is
+  reminded to consolidate as the collection grows.
 - **Schedules** run one-off or by cron. A schedule can leave out a run when nothing happened in the
   project since the last one, so a status report costs no turn for "nothing new". **MCP servers**
   (stdio, http, sse) can be given to all or to selected agents.
@@ -794,3 +1126,60 @@ You ──chat──▶ Manager ──delegate──▶ Agent A ─┐
   light and dark, following your system until you choose. The choice is kept per browser. A design
   is one stylesheet and a theme one block of colour tokens, so adding your own is a small change
   (see "Add a design or a theme" in [ARCHITECTURE.md](../ARCHITECTURE.md)).
+
+## OpenID Connect browser sign-in
+
+Configure the app container with the `PLAINBOARD_OIDC_*` environment variables in
+[the example configuration](../.env.example). Compose users should pass them under the app's
+`environment` section or through an app-specific `env_file`. Keep the client secret outside source control.
+
+- `local` (default) preserves PlainBoard's password setup and login.
+- `linked` enables OIDC alongside password login. Sign in to PlainBoard, then use **Link identity provider account**
+  in account settings. Sign in to the identity provider to complete the link. PlainBoard matches the issuer and
+  subject on future logins. Existing accounts can use this mode to establish links before switching to native.
+- `native` requires OIDC for browser login. The first account must qualify as an OIDC admin. Subsequent unlinked
+  identities can create a regular account if provisioning is enabled. Existing linked users keep their projects.
+
+Set `PLAINBOARD_OIDC_AUTO_REDIRECT=true` to start provider sign-in automatically on the
+login page in linked or native mode. The default is off. Open `/?login=manual` to use
+the sign-in form directly. The current tab also stays on that form after sign-out or
+when the provider returns an error.
+
+For Keycloak, create a confidential OIDC client with Standard Flow enabled and register the exact external
+`/api/auth/oidc/callback` URL. Set the issuer to the realm URL and use the client secret. Use HTTPS for both endpoints.
+If using groups, configure a group-membership mapper to emit the configured claim in ID tokens, including ID tokens
+issued during refresh. Configuration lists are JSON arrays. Match Keycloak's claim values exactly, including
+leading slashes when full group paths are used. Admin subject mappings use the stable OIDC `sub` claim.
+
+Login groups govern OIDC admission. Admin subjects and groups grant installation-admin rights. The admin group
+login exception is off by default. Turning it on lets an admin **group** satisfy login admission. A named admin still
+needs a required login group. Group changes are picked up at the next sign-in and whenever the browser session
+refreshes. Admin rights from the provider are shown in **Settings → People** like any other, but hold only in OIDC
+browser sessions and in MCP OAuth connections, which are checked with the OIDC session they were approved in: the
+same person's password sessions and personal MCP/API tokens work without them. Rights an admin grants in PlainBoard are never taken
+away by the provider. Project roles always come from PlainBoard.
+
+PlainBoard refreshes the browser session every `PLAINBOARD_OIDC_REFRESH_INTERVAL_SECONDS` and checks the groups
+again. This needs a refresh token: Keycloak issues one by default. Enable `PLAINBOARD_OIDC_OFFLINE_ACCESS` to request
+`offline_access` instead, and allow the scope on the Keycloak client and user. With login or admin groups
+configured, a sign-in without a refresh token is refused, since the groups could not be checked again. Without
+group rules there is nothing to check again, and such a session lasts `PLAINBOARD_OIDC_SESSION_MAX_AGE_SECONDS`.
+PlainBoard encrypts refresh credentials with its data-directory key. Once refresh is due, PlainBoard needs to reach
+the configured provider to proceed. If the provider rejects the credential, the browser must sign in again.
+
+Signing out of an OIDC session also signs out at the provider: PlainBoard revokes the refresh token and sends the
+browser to the provider's logout page, which returns to PlainBoard's start page. Add that address (the origin of the
+redirect URI followed by `/`) to the client's **Valid post logout redirect URIs** in Keycloak.
+
+In linked mode, **Account** shows whether your identity is linked and lets you unlink it. Admins can unlink anyone's
+identity under **Settings → People** (click the person), for example to link a different one. Unlinking signs that
+person's OIDC browsers out.
+
+The private published-docs login form currently requires password mode. Use `linked` if readers need
+that form while board users also use OIDC.
+
+For recovery in native mode, create and test a separate local installation-admin account before
+switching modes. Set `PLAINBOARD_OIDC_LOCAL_ADMIN_FALLBACK_USERS` to a JSON array of exact local usernames.
+The empty default disables fallback. Only enabled accounts with a local password and a locally
+assigned installation-admin role qualify. The account does not need an OIDC link. Removing a username
+from the list or removing its local admin rights ends access through its existing password sessions.

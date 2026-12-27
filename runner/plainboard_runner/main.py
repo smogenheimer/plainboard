@@ -9,19 +9,25 @@ import asyncio
 import logging
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import Response, StreamingResponse
-from plainboard_protocol import ACCOUNT_KEY_PATTERN, DEFAULT_ACCOUNT, BranchRef, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CommitRef, CompletionResult, CompletionSpec, Credentials, DeleteSpec, ErrorEvent, NoticesReadEvent, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, JobPort, JobTiming, JobSpec, JobState, LeftoverResult, LeftoverSpec, LimitsEvent, MachineUsage, ProjectFiles, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, files_digest, PullRequestCheck, PullRequestComment, PullRequestRef, PullRequestState, RepoSpec, RerunRef, RunSpec, SkillFetch, TidyResult, TidySpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamRef, UpstreamState
+from plainboard_protocol import ACCOUNT_KEY_PATTERN, DEFAULT_ACCOUNT, BranchRef, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CommitRef, CompletionResult, CompletionSpec, Credentials, DeleteSpec, ErrorEvent, FolderMoves, NoticesReadEvent, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, JobPort, JobTiming, JobSpec, JobState, LeftoverResult, LeftoverSpec, LimitsEvent, MachineUsage, ProjectFiles, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, files_digest, PullRequestCheck, PullRequestComment, PullRequestRef, PullRequestState, RepoSpec, RerunRef, RunSpec, SkillFetch, TidyResult, TidySpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamRef, UpstreamState
+from plainboard_protocol.builds import BuildDescription, BuildPackSpec, BuildPlace, MirrorJobEnd, MirrorJobLength, MirrorJobSpec
 from pydantic import BaseModel, Field
 
+from . import build_command
+from . import build_source
 from . import cleanup
-from . import codex_cli, gemini_cli, opencode_cli
+from . import claude_cli, codex_cli, gemini_cli, opencode_cli
 from . import config
 from . import connect
+from . import deletions
 from . import errors
 from . import github
 from .browser import browsers
@@ -30,18 +36,18 @@ from . import leftovers
 from . import notices
 from . import ports
 from . import promote
-from . import selfupdate
 from . import signins
 from . import skills
 from . import snapshots
 from . import trains
 from . import translate
+from . import updates
 from . import usage
 from .providers import get_provider, list_providers
 from .runlog import Gone, RunLog
 from .signins import SIGN_INS
 from .tool_bridge import ToolBridge
-from .workspace import WorkspaceError, config_args, git_env, prepare_workspace, project_folder, remove_folder, run_cmd
+from .workspace import WorkspaceError, config_args, git_env, move_folders, prepare_workspace, project_folder, remove_folder, resolve_workspace, run_cmd
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("plainboard.runner")
@@ -52,11 +58,16 @@ _background: set[asyncio.Task[None]] = set()
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     signins.remove(signins.ROOT)  # private sign-in folders a former process left (killed mid-run): nothing uses them now
+    try:
+        build_command.install()
+    except OSError:
+        log.warning("Could not put %s on the agents' PATH", build_command.NAME, exc_info=True)
     _background.add(asyncio.create_task(usage.keep_measured()))
     _background.add(asyncio.create_task(usage.keep_sampling()))
     _background.add(asyncio.create_task(codex_cli.keep_current()))  # a newer Codex CLI, for new models
     _background.add(asyncio.create_task(gemini_cli.keep_current()))  # and Gemini CLI
     _background.add(asyncio.create_task(opencode_cli.keep_current()))  # and OpenCode CLI
+    _background.add(asyncio.create_task(claude_cli.keep_current()))  # and Claude Code
     # An external runner connects out to PlainBoard (connect.py); the built-in one is called by the app.
     tasks = [asyncio.create_task(connect.serve(), name="connect"), asyncio.create_task(_tend_logs(), name="run-logs")] if connect.enabled() else []
     try:
@@ -68,6 +79,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="PlainBoard Runner", lifespan=lifespan)
+app.include_router(updates.router)
 app.include_router(translate.router)  # for the harness of a turn on a model server that speaks Chat Completions
 _active: dict[str, asyncio.Task[None]] = {}
 
@@ -97,15 +109,19 @@ async def measure_usage_now() -> MachineUsage:
 
 
 _cleaning = asyncio.Lock()
+_urgent = ThreadPoolExecutor(8, thread_name_prefix="cleanup-urgent")  # nearly full: never behind other slow work in threads
 
 
 @app.post("/cleanup", response_model=CleanupResult)
 async def clean_up(body: CleanupSpec) -> CleanupResult:
-    """Free room with what can be made again (see cleanup.py); one cleanup at a time."""
+    """Free room with what can be made again (see cleanup.py); one cleanup at a time, but an urgent one waits for none."""
+    asked = time.monotonic()
+    if body.urgent:
+        return await asyncio.get_running_loop().run_in_executor(_urgent, partial(cleanup.run, body, asked=asked))
     if _cleaning.locked():
-        return CleanupResult(skipped=["a cleanup runs already"])
+        return CleanupResult(skipped=[cleanup.BUSY])
     async with _cleaning:
-        result = await asyncio.to_thread(cleanup.run, body)
+        result = await asyncio.to_thread(cleanup.run, body, asked=asked)
     if result.freed:
         usage.measure_soon(force=True)  # the sizes shown are out of date now
     return result
@@ -114,7 +130,10 @@ async def clean_up(body: CleanupSpec) -> CleanupResult:
 @app.post("/cleanup/candidates", response_model=list[CleanupCandidate])
 async def cleanup_candidates(body: CandidatesSpec) -> list[CleanupCandidate]:
     """What the manager may delete, with sizes and how safe that is (see cleanup.py)."""
-    return await asyncio.to_thread(cleanup.candidates, body)
+    try:
+        return await asyncio.to_thread(cleanup.candidates, body)
+    except cleanup.StillLooking as exc:
+        raise HTTPException(503, str(exc)) from exc
 
 
 @app.post("/workspaces/unpushed", response_model=list[UnpushedWork])
@@ -126,10 +145,13 @@ async def workspaces_unpushed(body: UnpushedSpec) -> list[UnpushedWork]:
 @app.post("/cleanup/trim", response_model=CleanupResult)
 async def cleanup_trim(body: TrimSpec) -> CleanupResult:
     """Shrink the big shared tool caches, oldest files first (see cleanup.py)."""
+    if body.urgent:
+        return await asyncio.get_running_loop().run_in_executor(_urgent, cleanup.trim, body)
+    sizes = await asyncio.to_thread(cleanup.tool_cache_sizes)
     if _cleaning.locked():
-        return CleanupResult(skipped=["a cleanup runs already"])
+        return CleanupResult(skipped=[cleanup.BUSY])
     async with _cleaning:
-        result = await asyncio.to_thread(cleanup.trim, body)
+        result = await asyncio.to_thread(cleanup.trim, body, sizes)
     if result.freed:
         usage.measure_soon(force=True)
     return result
@@ -138,8 +160,9 @@ async def cleanup_trim(body: TrimSpec) -> CleanupResult:
 @app.post("/cleanup/delete", response_model=CleanupResult)
 async def cleanup_delete(body: DeleteSpec) -> CleanupResult:
     """Delete candidates the manager chose; each is looked at again first."""
+    asked = time.monotonic()
     async with _cleaning:
-        result = await asyncio.to_thread(cleanup.delete, body)
+        result = await asyncio.to_thread(cleanup.delete, body, asked=asked)
     if result.freed:
         usage.measure_soon(force=True)
     return result
@@ -247,13 +270,20 @@ async def sign_ins_ack(body: list[SignInAck]) -> None:
     SIGN_INS.ack(body)
 
 
+def _builds_env(env: dict[str, str]) -> dict[str, str]:
+    return build_command.environment(env, connect.APP_URL if connect.enabled() else "")
+
+
 async def _execute(spec: RunSpec, queue: asyncio.Queue[str | None]) -> None:
     bridge: ToolBridge | None = None
     spec = spec.model_copy(update={"env": {**spec.env, "PLAINBOARD_RUN": spec.run_id}})  # what it leaves running is found by it (leftovers.py)
     try:
         provider = get_provider(spec.provider)
+        if spec.toolset != "read":
+            await deletions.starting(resolve_workspace(spec.workspace))
         workspace, problems = await prepare_workspace(spec.workspace, spec.credentials)
         bridge = ToolBridge(spec.bridge, workspace)
+        spec = spec.model_copy(update={"env": _builds_env(spec.env)})
         await _snapshot(spec, workspace)
         if (folder := provider.skills_folder(spec, workspace)) is not None:
             problems += await skills.sync(folder, spec.skills, bridge.skill_archive)
@@ -414,33 +444,6 @@ async def put_upload(name: str, request: Request) -> dict[str, bool]:
     return {"ok": True}
 
 
-@app.post("/update")
-async def stage_update(request: Request) -> dict[str, bool]:
-    """An external runner's self-update (selfupdate.py): the app's code, checked and unpacked; started with /update/restart.
-    409: this runner can't take it (a new image is needed); 400: it did not arrive whole."""
-    data = await request.body()
-    try:
-        await asyncio.to_thread(selfupdate.stage, data, request.headers.get("x-plainboard-sha256", ""), request.headers.get("x-plainboard-commit", ""))
-    except selfupdate.Refused as exc:
-        raise HTTPException(409, str(exc)) from exc
-    except selfupdate.Broken as exc:
-        raise HTTPException(400, str(exc)) from exc
-    return {"staged": True}
-
-
-class UpdateRestart(BaseModel):
-    commit: str
-
-
-@app.post("/update/restart")
-async def restart_for_update(body: UpdateRestart) -> dict[str, bool]:
-    try:
-        selfupdate.restart(body.commit)
-    except selfupdate.Broken as exc:
-        raise HTTPException(409, str(exc)) from exc
-    return {"restarting": True}
-
-
 @app.get("/runs")
 async def active_runs() -> list[str]:
     """The turns running here: one the app still waits for but that is not listed was lost."""
@@ -459,7 +462,7 @@ async def cancel_run(run_id: str) -> dict[str, bool]:
 @app.post("/jobs", response_model=JobState)
 async def start_job(spec: JobSpec) -> JobState:
     try:
-        return await jobs.start(spec)
+        return await jobs.start(spec.model_copy(update={"env": _builds_env(spec.env)}))
     except (ValueError, WorkspaceError, OSError) as exc:
         raise HTTPException(400, str(exc)[:500]) from exc
 
@@ -487,9 +490,75 @@ async def find_leftovers(spec: LeftoverSpec) -> LeftoverResult:
     return await leftovers.leftovers(spec, set(_active))
 
 
+@app.post("/jobs/{job_id}/output")
+async def job_output(job_id: str, limit: int = 65536) -> dict[str, str | None]:
+    """The end of a running or recent job's output, for watching it live (actions, #213)."""
+    return {"text": jobs.output(job_id, max(1, min(limit, 1048576)))}
+
+
+@app.post("/jobs/{job_id}/forget")
+async def forget_job(job_id: str) -> dict[str, bool]:
+    """An ended job and its log go now (a dashboard's script, #217): they would pile up until the retention."""
+    return {"forgot": jobs.forget(job_id)}
+
+
 @app.post("/jobs/{job_id}/stop")
 async def stop_job(job_id: str) -> dict[str, bool]:
     return {"stopped": jobs.stop(job_id)}
+
+
+@app.post("/jobs/mirror", response_model=JobState)
+async def mirror_job(body: MirrorJobSpec) -> JobState:
+    """A job without a process: it shows a build that runs on a build server (jobs.py)."""
+    try:
+        return jobs.mirror(body.id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+def _no_mirror(exc: Exception) -> HTTPException:
+    return HTTPException(404, "Unknown job") if isinstance(exc, KeyError) else HTTPException(409, str(exc))
+
+
+@app.put("/jobs/{job_id}/mirror", response_model=MirrorJobLength)
+async def mirror_output(job_id: str, request: Request, offset: int = Query(ge=0)) -> MirrorJobLength:
+    data = await request.body()
+    try:
+        return MirrorJobLength(length=await asyncio.to_thread(jobs.mirror_output, job_id, offset, data))
+    except (KeyError, ValueError) as exc:
+        raise _no_mirror(exc) from exc
+    except OSError as exc:
+        raise HTTPException(507, f"The output could not be written: {exc.strerror}") from exc
+
+
+@app.post("/jobs/{job_id}/mirror/end", response_model=JobState)
+async def end_mirror(job_id: str, body: MirrorJobEnd) -> JobState:
+    try:
+        return await jobs.end_mirror(job_id, body.exit_code, body.hide)
+    except (KeyError, ValueError) as exc:
+        raise _no_mirror(exc) from exc
+
+
+@app.post("/builds/describe", response_model=BuildDescription)
+async def describe_build_source(body: BuildPlace) -> BuildDescription:
+    """The branches, tags and submodules a build of this commit has to find on a build server (build_source.py)."""
+    try:
+        return await build_source.describe(body)
+    except build_source.NoCommit as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (WorkspaceError, OSError) as exc:
+        raise HTTPException(422, str(exc)[:500]) from exc
+
+
+@app.post("/builds/pack")
+async def pack_build_source(body: BuildPackSpec) -> StreamingResponse:
+    """A commit of a clone here as a git pack, for a build server (build_source.py)."""
+    try:
+        return StreamingResponse(await build_source.pack(body), media_type="application/x-git-packed-objects")
+    except build_source.NoCommit as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (WorkspaceError, OSError) as exc:
+        raise HTTPException(422, str(exc)[:500]) from exc
 
 
 class RunNotice(BaseModel):
@@ -537,7 +606,10 @@ async def provider_models(name: str, credentials: Credentials) -> list[str]:
 @app.post("/complete", response_model=CompletionResult)
 async def complete(spec: CompletionSpec) -> CompletionResult:
     try:
-        return await get_provider(spec.provider).complete(spec)
+        provider = get_provider(spec.provider)
+        if spec.images and not provider.sees_images:
+            raise ValueError(f"{spec.provider} takes no images in a completion")
+        return await provider.complete(spec)
     except Exception as exc:
         raise HTTPException(502, str(exc)[:2000]) from exc
 
@@ -674,7 +746,10 @@ async def github_merge(ref: MergeRequest) -> CheckResult:
             if ref.branch and await github.merged_soon(ref.credentials, ref.repo, ref.number):
                 await trains.delete_branches(ref.credentials, ref.remote, ref.key, {ref.branch: ref.head_sha})
             return CheckResult(ok=True, detail="fast-forward")
-    result = await github.merge(ref.credentials, ref.repo, ref.number, ref.methods, ref.head_sha)
+    subject = ""
+    if ref.delete_branches and ref.key and ref.remote:  # a train: named by what its branches change, not by their names
+        subject = trains.merge_message(await trains.subjects(ref.credentials, ref.remote, ref.key, list(ref.delete_branches.values())))
+    result = await github.merge(ref.credentials, ref.repo, ref.number, ref.methods, ref.head_sha, subject=subject)
     if result.ok and ref.key and ref.remote and ref.delete_branches:
         await trains.delete_branches(ref.credentials, ref.remote, ref.key, ref.delete_branches)
     if result.ok and result.detail == "squash" and ref.key and ref.remote and ref.base and ref.head_sha and ref.restack:
@@ -702,9 +777,31 @@ async def assemble_train(spec: TrainSpec) -> TrainResult:
     train also gets a pull request, whose checks are that run."""
     try:
         result = await trains.assemble(spec)
-        if spec.github and result.merged:
-            title = spec.title or f"Land {len(result.merged)} branches"
-            result.number, result.url = await github.open_pull_request(spec.credentials, spec.github, result.base, spec.branch, title, spec.body, draft=spec.draft)
+        if spec.github and result.merged and not result.needs_quick_check:
+            await _open_train(spec, result)
+        return result
+    except (WorkspaceError, ValueError, OSError) as exc:
+        raise HTTPException(502, str(exc)[:600]) from exc
+
+
+async def _open_train(spec: TrainSpec, result: TrainResult) -> None:
+    assert spec.github
+    heads = await trains.subjects(spec.credentials, spec.remote, spec.key, list(result.merged.values()))
+    title = spec.title or trains.merge_message(heads)
+    body = spec.body or "\n".join(f"- {subject}" for subject in heads if subject)
+    result.number, result.url = await github.open_pull_request(spec.credentials, spec.github, result.base, spec.branch, title, body, draft=spec.draft)
+
+
+@app.post("/trains/publish", response_model=TrainResult)
+async def publish_train(spec: TrainSpec, result: TrainResult) -> TrainResult:
+    """Publish exactly the locally checked commit, even if a member branch has moved since."""
+    if not spec.github:
+        raise HTTPException(400, "Missing GitHub repository")
+    try:
+        pushed = await trains.land(TrainLandSpec(credentials=spec.credentials, key=spec.key, remote=spec.remote, base=spec.branch, head_sha=result.head_sha))
+        if not pushed.ok:
+            raise WorkspaceError(pushed.detail)
+        await _open_train(spec, result)
         return result
     except (WorkspaceError, ValueError, OSError) as exc:
         raise HTTPException(502, str(exc)[:600]) from exc
@@ -812,6 +909,16 @@ async def remove_files(body: ProjectFiles) -> CheckResult:
     except (WorkspaceError, OSError) as exc:
         return CheckResult(ok=False, detail=str(exc)[:400])
     return CheckResult(ok=True, detail=f"{removed} folder{'' if removed == 1 else 's'} removed")
+
+
+@app.post("/files/move", response_model=CheckResult)
+async def move_files(body: FolderMoves) -> CheckResult:
+    """Folders of a renamed project or repository get their new names: all of them, or none."""
+    try:
+        moved = await asyncio.to_thread(move_folders, body.moves)
+    except (WorkspaceError, OSError) as exc:
+        return CheckResult(ok=False, detail=str(exc)[:400])
+    return CheckResult(ok=True, detail=f"{moved} folder{'' if moved == 1 else 's'} moved")
 
 
 class GitHubCheck(BaseModel):

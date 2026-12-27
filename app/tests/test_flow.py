@@ -10,7 +10,7 @@ from datetime import timedelta
 import pytest
 
 from conftest import FakeRunner, agents_by_slug, idle, runs_of, wait_for
-from plainboard_protocol import JobState, PullRequestCheck, PullRequestState
+from plainboard_protocol import JobState, PromotePlan, PullRequestCheck, PullRequestState
 
 
 def chat(client, agent_id: int, text: str) -> None:
@@ -137,6 +137,8 @@ def test_an_assignment_turn_ended_for_a_question_stays_open_and_goes_on_after_th
     """#150: told that a teammate (or the user) waits for an answer, the agent ended its turn to answer first.
     That turn's text was taken as the report and the assignment counted as done, with its work still open."""
     monkeypatch.setattr("plainboard.orchestration.run_manager.ASK_BUSY_TIMEOUT_SECONDS", 0.05)
+    if by == "chat":  # a runner that does not say when the agent got a notice: the chat message keeps its own turn (#219)
+        monkeypatch.setattr("plainboard.orchestration.runners.Runners.notice_keys", lambda self, runner_id: False)
     pid = project["id"]
     dev = make_member(client, pid)
     manager = manager_of(client, pid)
@@ -459,11 +461,193 @@ def test_between_ticks_a_train_leaves_and_its_check_is_read_within_seconds(clien
     assert len(fake.land_specs) == 1 and not watcher._due
 
 
+def test_a_slow_repository_holds_up_no_other_and_is_looked_at_again_right_after(client, project, monkeypatch):
+    pid = project["id"]
+    watcher = client.app_ref.state.landing
+    fake = team_with_branches(client, pid, ["feat-a"])
+    assert client.post(f"/api/projects/{pid}/repositories", json={"url": "https://gitlab.com/acme/web.git", "check_command": "./web.sh"}).status_code == 201
+    slow, other = (r["id"] for r in client.get(f"/api/projects/{pid}/repositories").json())
+    member = make_member(client, pid, "Web")
+    fake.branches["feat-w"] = "sha-feat-w"
+    chat(client, member["id"], "TOOL merge_when_green " + json.dumps({"repository": "web", "branch": "feat-w"}))
+    wait_for(lambda: idle(client, pid))
+    assemble, asked = fake.assemble_train, []
+
+    async def held_up(spec):
+        asked.append(spec.key)
+        while spec.key == f"p{pid}-r{slow}" and not getattr(fake, "go", False):
+            await asyncio.sleep(0.01)
+        return await assemble(spec)
+
+    monkeypatch.setattr(fake, "assemble_train", held_up)
+
+    async def start() -> None:
+        await watcher._start_tick()
+
+    client.portal.call(start)
+    wait_for(lambda: [c.command for c in fake.check_specs] == ["./web.sh"] and other not in watcher._looks)
+    fake.jobs[fake.check_specs[0].id] = JobState(running=False, exit_code=0, log_path="/jobs/check.log", tail="all passed")
+    client.portal.call(start)
+    wait_for(lambda: [s.key for s in fake.land_specs] == [f"p{pid}-r{other}"] and other not in watcher._looks)
+    assert set(watcher._looks) == {slow} and asked.count(f"p{pid}-r{slow}") == 1  # one look at a repository at a time
+
+    # Something gets due while it is being looked at: not lost, looked at again when that look is over.
+    watcher.quick = 5
+    client.portal.call(watcher.wake, slow)
+    client.portal.call(watcher.look)
+    wait_for(lambda: slow in watcher._missed)
+    watcher._due.clear()
+    watcher.quick = 0  # the look itself asks for nothing
+    client.portal.call(watcher._task.cancel)
+    fake.go = True
+    wait_for(lambda: not watcher._looks)
+    assert set(watcher._due) == {slow} and [c.command for c in fake.check_specs] == ["./web.sh", "./ci.sh"]
+
+
 def hand_over(client, pid: int, fake: FakeRunner, name: str, branch: str) -> None:
     member = make_member(client, pid, name)
     fake.branches[branch] = f"sha-{branch}"
     chat(client, member["id"], "TOOL merge_when_green " + json.dumps({"repository": "api", "branch": branch}))
     wait_for(lambda: idle(client, pid))
+
+
+@pytest.mark.parametrize("land_first", [False, True])
+def test_a_failed_combined_quick_check_orders_one_repair_before_ci(client, project, land_first, monkeypatch):
+    pid = project["id"]
+    fake = team_with_branches(client, pid, ["feat-a", "feat-b"], land_first=land_first)
+    repo = client.get(f"/api/projects/{pid}/repositories").json()[0]
+    assert client.patch(f"/api/repositories/{repo['id']}", json={"quick_check_command": "./quick.sh"}).status_code == 200
+    assemble = fake.assemble_train
+
+    async def new_tree(spec):
+        result = await assemble(spec)
+        result.needs_quick_check = spec.checked_heads is not None
+        return result
+
+    monkeypatch.setattr(fake, "assemble_train", new_tree)
+    land_tick(client)
+    finish_check(client, fake, every=True)
+    assert [c.command for c in fake.check_specs] == ["./quick.sh"] and not fake.land_specs
+    (repair,) = assignments(client, pid)
+    assert repair["title"] == "Make 2 branches of api pass together"
+    assert any("combined quick check" in s.prompt and "FAILED test_login" in s.prompt for s in fake.specs)
+    fake.branches["feat-b"] = "fixed"
+    land_tick(client)
+    finish_check(client, fake)
+    assert [c.command for c in fake.check_specs] == ["./quick.sh", "./quick.sh", "./ci.sh"]
+    assert bool(fake.land_specs) == land_first
+
+
+def quick_checked(client, pid, monkeypatch, branches, land_first=False):
+    """A repository whose trains get a combined quick check; the jobs PlainBoard stopped."""
+    fake = team_with_branches(client, pid, branches, land_first=land_first)
+    repo = client.get(f"/api/projects/{pid}/repositories").json()[0]
+    assert client.patch(f"/api/repositories/{repo['id']}", json={"quick_check_command": "./quick.sh"}).status_code == 200
+    client.portal.call(client.app_ref.state.landing.stop)
+    assemble, stop, stopped = fake.assemble_train, fake.stop_job, []
+
+    async def new_tree(spec):
+        result = await assemble(spec)
+        result.needs_quick_check = spec.checked_heads is not None
+        return result
+
+    async def stop_job(job_id):
+        stopped.append(job_id)
+        return await stop(job_id)
+
+    monkeypatch.setattr(fake, "assemble_train", new_tree)
+    monkeypatch.setattr(fake, "stop_job", stop_job)
+    return fake, stopped
+
+
+@pytest.mark.parametrize("land_first", [False, True])
+def test_a_checks_time_counts_from_its_start_not_from_the_look_that_ordered_it(client, project, monkeypatch, land_first):
+    from plainboard.models import utcnow
+    from plainboard.orchestration import landing
+
+    pid = project["id"]
+    fake, stopped = quick_checked(client, pid, monkeypatch, ["feat-a"], land_first)
+    monotonic, assemble, check, slow = landing.monotonic, fake.assemble_train, fake.check_train, 0
+
+    async def slow_assemble(spec):
+        nonlocal slow
+        slow += 478
+        return await assemble(spec)
+
+    async def slow_start(spec):
+        nonlocal slow
+        slow += 100
+        return await check(spec)
+
+    monkeypatch.setattr(landing, "monotonic", lambda: monotonic() + slow)
+    monkeypatch.setattr(fake, "assemble_train", slow_assemble)
+    monkeypatch.setattr(fake, "check_train", slow_start)
+    now = utcnow()
+    land_tick_at(client, now)  # the quick check starts 578 s after this look began
+    assert [c.command for c in fake.check_specs] == ["./quick.sh"]
+    land_tick_at(client, now + timedelta(seconds=578 + 590))
+    assert stopped == []
+
+    fake.jobs[fake.check_specs[-1].id] = JobState(running=False, exit_code=0, log_path="/jobs/check.log", tail="ok")
+    land_tick_at(client, now + timedelta(seconds=1200))
+    assert [c.command for c in fake.check_specs] == ["./quick.sh", "./ci.sh"]  # started 100 s after its look
+    fake.jobs[fake.check_specs[-1].id] = JobState(running=False, exit_code=0, log_path="/jobs/check.log", tail="ok")
+    land_tick_at(client, now + timedelta(seconds=1360))
+    (train,) = client.get(f"/api/projects/{pid}/work-report?days=1").json()["trains"]
+    assert train["status"] == "landed" and 50 <= train["check_seconds"] <= 60
+
+
+def test_a_quick_check_stopped_at_its_limit_is_no_failure_and_the_manager_decides_after_the_second(client, project, monkeypatch):
+    from plainboard.models import utcnow
+
+    pid = project["id"]
+    fake, stopped = quick_checked(client, pid, monkeypatch, ["feat-a", "feat-b"])
+    now = utcnow()
+
+    def run_into_the_limit():
+        nonlocal now
+        job = fake.check_specs[-1].id
+        now += timedelta(seconds=605)
+        land_tick_at(client, now)
+        assert stopped[-1] == job
+        fake.jobs[job] = JobState(running=False, exit_code=-15, log_path="/jobs/check.log", tail="stopped in test_slow")
+        now += timedelta(seconds=5)
+        land_tick_at(client, now)
+        wait_for(lambda: idle(client, pid))
+
+    land_tick_at(client, now)
+    run_into_the_limit()
+    assert len(fake.check_specs) == 2 and fake.train_specs[-1].members == ["feat-a", "feat-b"]  # once more by itself
+    assert fake.train_specs[-1].skip_unchanged == {} and assignments(client, pid) == []
+    assert not any("exceeds its limit" in s.prompt for s in fake.specs)
+
+    run_into_the_limit()
+    assert len(fake.check_specs) == 2 and assignments(client, pid) == []  # no loop, and no repair
+    assert sum("exceeds its limit of 10 min" in s.prompt for s in fake.specs) == 1
+    told = last_update(fake)
+    assert "feat-a" in told and "feat-b" in told and "stopped in test_slow" in told
+    land_tick_at(client, now + timedelta(seconds=60))
+    assert len(fake.check_specs) == 2 and not any(e["kind"] == "train.failed" for e in flow_events(client, pid))
+
+    # Its author may hand over the same commit again: it never failed.
+    dev = agents_by_slug(client, pid)["dev1"]
+    chat(client, dev["id"], "TOOL merge_when_green " + json.dumps({"repository": "api", "branch": "feat-a"}))
+    wait_for(lambda: idle(client, pid))
+    land_tick_at(client, now + timedelta(seconds=90))
+    assert len(fake.check_specs) == 3
+
+
+def test_a_quick_check_that_fails_by_itself_after_a_long_time_stays_a_failure(client, project, monkeypatch):
+    from plainboard.models import utcnow
+
+    pid = project["id"]
+    fake, stopped = quick_checked(client, pid, monkeypatch, ["feat-a"])
+    land_tick(client)
+    fake.jobs[fake.check_specs[-1].id] = JobState(running=False, exit_code=1, log_path="/jobs/check.log", tail="FAILED test_login")
+    land_tick_at(client, utcnow() + timedelta(seconds=700))
+    wait_for(lambda: idle(client, pid))
+    (repair,) = assignments(client, pid)
+    assert stopped == [] and repair["title"] == "Repair branch feat-a"
 
 
 def test_a_failed_train_goes_to_one_member_who_makes_its_branches_pass_together(client, project):
@@ -622,7 +806,8 @@ def test_on_github_a_pull_request_for_the_whole_train_is_checked_and_merged(clie
     fake = team_with_branches(client, pid, ["feat-a", "feat-b"], url="https://github.com/acme/api.git", check_command="")
     land_tick(client)
     (train,) = fake.train_specs
-    assert train.github == "acme/api" and train.branch.startswith("plainboard/train-") and "feat-a" in train.body and not fake.check_specs
+    assert train.github == "acme/api" and train.branch.startswith("plainboard/train-") and not fake.check_specs
+    assert (train.title, train.body) == ("", "")  # the runner names it by its commits: no branch names, tickets or agents in a merge message
     number = fake.train_results[-1].number
     before = len(fake.specs)
     land_tick(client)  # its checks are still running
@@ -788,12 +973,13 @@ def test_the_quick_check_runs_at_hand_over_and_a_failure_never_reaches_a_train(c
     # PlainBoard runs it in the member's clone, on exactly the commit that is handed over.
     result = hand_over_and_end_with(1, "Diff in src/home.rs at line 12")
     # On exactly the commit that is handed over: where the member has it checked out (its clone or a worktree
-    # of its own, with a warm build cache), else in a worktree that is thrown away afterwards.
+    # of its own, with a warm build cache), else in a worktree of its own for the quick check that stays, so its build stays warm too.
     command = fake.job_specs[-1].command
-    assert command.startswith("# PlainBoard quick check: api" + chr(10) + "cd api || exit 97" + chr(10) + "where=$(git worktree list --porcelain") and '= "abc1234def" ] && git -C "$tree" diff --quiet HEAD' in command
+    assert command.startswith("# PlainBoard quick check: api" + chr(10) + 'kept="$PWD/".quick-check/api' + chr(10) + "cd api || exit 97" + chr(10) + "where=$(git worktree list --porcelain")
+    assert '= "abc1234def" ] && git -C "$tree" diff --quiet HEAD' in command
     assert '(' + chr(10) + 'cd "$where" || exit 97' + chr(10) + 'cargo fmt --check' + chr(10) + ')' in command
-    assert 'git worktree add -q --detach "$tmp/tree" abc1234def || exit 97' in command and '(' + chr(10) + 'cd "$tmp/tree" || exit 97' + chr(10) + 'cargo fmt --check' + chr(10) + ')' in command
-    assert "git fetch -q origin feat-a" in command and command.endswith('git worktree remove --force "$tmp/tree" >/dev/null 2>&1; rm -rf "$tmp"' + chr(10) + 'exit $rc')
+    assert 'git -C "$kept" checkout -q -f --detach abc1234def' in command and 'git worktree add -q -f --detach "$kept" abc1234def || exit 97' in command
+    assert "git fetch -q origin feat-a" in command and command.endswith('(' + chr(10) + 'cd "$kept" || exit 97' + chr(10) + 'cargo fmt --check' + chr(10) + ')' + chr(10) + 'exit $?')
     assert "Not handed over: the quick check of api failed" in result and "Diff in src/home.rs at line 12" in result
     land_tick(client)
     assert not fake.train_specs  # the member fixes it in the same turn; no check run was spent on it
@@ -806,6 +992,7 @@ def test_the_quick_check_runs_at_hand_over_and_a_failure_never_reaches_a_train(c
     assert "is with PlainBoard now. The quick check passed." in result
     land_tick(client)
     assert [t.members for t in fake.train_specs] == [["feat-a"]]
+    assert fake.train_specs[0].checked_heads == ["abc1234def"]
     events = [(e["kind"], e["data"].get("why") or e["data"].get("quick_check")) for e in flow_events(client, pid) if e["kind"].startswith("landing.")]
     assert events == [("landing.quick_check_failed", "failed"), ("landing.quick_check_failed", "not_as_pushed"), ("landing.handed_over", "The quick check passed.")]
 
@@ -815,6 +1002,43 @@ def test_the_quick_check_runs_at_hand_over_and_a_failure_never_reaches_a_train(c
     chat(client, manager_of(client, pid)["id"], "TOOL merge_when_green " + json.dumps({"repository": "api", "branch": "feat-b"}))
     wait_for(lambda: idle(client, pid))
     assert len(fake.job_specs) == jobs and "is with PlainBoard now" in tool_results(client, manager_of(client, pid)["id"])[-1]
+
+
+def test_a_message_ends_only_the_wait_for_the_quick_check_never_the_check_or_the_hand_over(client, project):
+    pid = project["id"]
+    body = {"url": "https://gitlab.com/acme/api.git", "check_command": "./ci.sh", "quick_check_command": "cargo clippy"}
+    assert client.post(f"/api/projects/{pid}/repositories", json=body).status_code == 201
+    fake = runner(client)
+    dev = make_member(client, pid)
+    fake.branches["feat-a"] = "abc1234def"
+    waiting = lambda: bool(client.app_ref.state.runs._job_waiters)  # noqa: E731
+
+    def hand_over_and_get_a_message(text: str) -> str:
+        chat(client, dev["id"], handed("feat-a"))
+        wait_for(lambda: len(fake.job_specs) == 1 and waiting())
+        chat(client, manager_of(client, pid)["id"], message("dev", text))
+        wait_for(lambda: idle(client, pid))
+        return tool_results(client, dev["id"])[-1]
+
+    result = hand_over_and_get_a_message("For #7: which endpoint?")
+    assert "Not handed over yet, and nothing failed" in result and "goes on as job #" in result and "For #7: which endpoint?" in result
+    (spec,) = fake.job_specs
+    assert fake.jobs[spec.id].running  # not stopped
+    # Handed over again while it runs: the same check, waited for again, not started anew; another message ends only that wait.
+    assert "goes on as job #" in hand_over_and_get_a_message("And the docs?")
+    land_tick(client)
+    assert not fake.train_specs and fake.jobs[spec.id].running
+    # It ends while nobody waits; the next hand-over takes its result.
+    fake.jobs[spec.id] = JobState(running=False, exit_code=0, log_path="/jobs/quick.log", tail="ok")
+    job_tick(client)
+    wait_for(lambda: idle(client, pid))
+    chat(client, dev["id"], handed("feat-a"))
+    wait_for(lambda: idle(client, pid))
+    assert "is with PlainBoard now. The quick check passed." in tool_results(client, dev["id"])[-1] and len(fake.job_specs) == 1
+    land_tick(client)
+    assert [t.members for t in fake.train_specs] == [["feat-a"]]
+    kinds = [e["kind"] for e in flow_events(client, pid) if e["kind"].startswith("landing.")]
+    assert kinds == ["landing.quick_check_goes_on", "landing.quick_check_goes_on", "landing.handed_over"]
 
 
 def test_branches_can_only_be_handed_over_where_plainboard_can_check_them(client, project):
@@ -856,6 +1080,45 @@ def test_a_ticket_stays_in_flight_until_its_branch_has_landed(client, project):
     assert "Landed on main in api: feat-a (Dev, ticket #1)" in last_update(fake)
     comments = client.get(f"/api/tasks/{ticket['id']}").json()["comments"]
     assert any("Branch feat-a is on main (one check run" in c["body"] for c in comments)
+
+
+@pytest.mark.parametrize("case", ["whole", "question", "parallel", "decision", "changed", "next", "disabled"])
+def test_only_confirmed_whole_tickets_close_on_landing(client, project, monkeypatch, case):
+    from plainboard.config import get_config
+
+    monkeypatch.setattr(get_config(), "automatic_landing_completion", case != "disabled")
+    pid = project["id"]
+    manager = manager_of(client, pid)["id"]
+    make_member(client, pid)
+    assert client.post(f"/api/projects/{pid}/repositories", json={"url": "https://gitlab.com/acme/api.git", "check_command": "./ci.sh"}).status_code == 201
+    tasks = f"/api/projects/{pid}/tasks"
+    ticket = client.post(tasks, json={"title": "Feature", "status": "todo"}).json()
+    if case == "next":
+        client.post(tasks, json={"title": "Next", "status": "todo"})
+    fake = runner(client)
+    fake.branches["feat"] = "a1"
+    report = "Which version?" if case == "question" else "Finished [complete-on-landing]"
+    instructions = 'TOOL merge_when_green {"repository":"api","branch":"feat"}\nSAY ' + report
+    chat(client, manager, delegate("dev", "Add it", instructions, ticket_number=1, finish_on_landing=True, parallel=case == "parallel"))
+    expected = 2 if case in ("whole", "changed", "decision") else 3
+    wait_for(lambda: idle(client, pid) and len(fake.specs) >= expected)
+    assert len(fake.specs) == expected
+    if case == "decision":
+        chat(client, manager, 'TOOL request_decision {"task_number":1,"question":"Release now?","no_evidence_reason":"A question of timing"}')
+        wait_for(lambda: idle(client, pid))
+    path = f"/api/tasks/{ticket['id']}"
+    if case == "changed":
+        assert client.patch(path, json={"user_action": "Try it"}).status_code == 200
+    land_tick(client)
+    finish_check(client, fake)
+    assert client.get(path).json()["status"] == ("done" if case in ("whole", "next") else "in_progress")
+    if case == "whole":
+        assert len(fake.specs) == 2
+        chat(client, manager, "SAY next")
+        wait_for(lambda: idle(client, pid))
+        assert "Finished" in last_update(fake) and "PlainBoard closed #1" in last_update(fake)
+    else:
+        assert "Landed on main" in last_update(fake)
 
 
 def test_checks_count_only_when_all_have_finished():
@@ -1005,6 +1268,7 @@ def test_the_repair_goes_to_an_author_who_is_free(client, project):
     # (A turn's end is stored before its assignment is done: the project is idle a moment before that.)
     (repair,) = repairs(client, pid)
     assert repair["agent_id"] == dev2["id"]
+    # Its run ends first; the assignment is closed right after it (RunManager._after_run).
     wait_for(lambda: repairs(client, pid)[0]["status"] == "done")
 
 
@@ -1171,7 +1435,7 @@ def test_a_manager_is_told_once_when_ready_work_stands_next_to_free_slots(client
     wait_for(lambda: idle(client, pid) and "- #2 Fix the login (todo)" in fake.specs[-1].prompt)
     # And then never again, however long nothing changes: a project with nothing to start costs nothing.
     assert stand_tick(client, 200) == 0 and stand_tick(client, 2000) == 0
-    assert "set its user_action to what the user has to do" in fake.specs[-1].prompt  # how a waiting ticket leaves this list
+    assert "set its user_action to what only the user can do" in fake.specs[-1].prompt  # how a waiting ticket leaves this list
 
     # No ready work, no question: a ticket that waits for the user, members switched off by the limit, everything paused.
     client.post(f"/api/projects/{pid}/tasks", json={"title": "Third", "status": "todo"})
@@ -1561,6 +1825,123 @@ def test_land_first_with_a_check_command_and_without_any_checks(client, project,
     wait_for(lambda: idle(client, pid) and "feat-z (Late). This repository has no checks." in last_update(fake))
 
 
+# --- a minimum interval between check runs where branches land first -----------------------------
+
+
+def with_interval(client, pid: int, *, land_first: bool = True) -> tuple[FakeRunner, dict, object]:
+    """feat-a has gone out and its check run has passed; then the manager sets 30 minutes. Returns the runner, the repository
+    and ``at(minutes)``: a look of a watcher that knows nothing from before (as after a restart), so long after that run began."""
+    from plainboard.models import utcnow
+
+    fake = team_with_branches(client, pid, ["feat-a"], land_first=land_first)
+    began = utcnow()
+    land_tick(client)
+    finish_check(client, fake)
+    chat(client, manager_of(client, pid)["id"], "TOOL update_repository " + json.dumps({"repository": "api", "check_interval_minutes": 30}))
+    wait_for(lambda: idle(client, pid))
+    (repo,) = client.get(f"/api/projects/{pid}/repositories").json()
+    assert repo["check_interval_minutes"] == 30 and len(fake.check_specs) == 1
+
+    def at(minutes: float) -> None:
+        watcher = client.app_ref.state.landing
+        watcher._due.clear(), watcher._looked.clear(), watcher._held.clear()
+        client.portal.call(watcher.tick, began + timedelta(minutes=minutes))
+        wait_for(lambda: idle(client, pid))
+
+    return fake, repo, at
+
+
+def trains_now(client, pid: int) -> list[tuple[str, int]]:
+    return [(t["status"], t["size"]) for t in client.get(f"/api/projects/{pid}/flow").json()["trains"]]
+
+
+def test_what_lands_within_the_minimum_interval_is_checked_by_one_run_on_the_newest_base(client, project):
+    pid = project["id"]
+    fake, repo, at = with_interval(client, pid)
+    hand_over(client, pid, fake, "Dev2", "feat-b")
+    at(5)
+    assert "feat-b (Dev2). Its checks run on main in 25 min (at most one check run every 30 min)" in last_update(fake)
+    hand_over(client, pid, fake, "Dev3", "feat-c")
+    at(12)
+    assert [sorted(x.delete_branches) for x in fake.land_specs] == [["feat-a"], ["feat-b"], ["feat-c"]]  # landing waits for nothing
+    assert len(fake.check_specs) == 1 and trains_now(client, pid) == [("waiting", 2)]
+    (train,) = client.get(f"/api/projects/{pid}/flow").json()["trains"]
+    assert train["starts_at"]
+    chat(client, manager_of(client, pid)["id"], "SAY ok")
+    wait_for(lambda: idle(client, pid))
+    assert "Check run of main in api for 2 landed branches: waits on purpose (at most one every 30 min), starts in " in last_update(fake)
+    assert client.get(f"/api/projects/{pid}/flow-check").json() == []
+
+    at(29)
+    assert len(fake.check_specs) == 1
+    at(31)  # the newest state of the base branch, fetched for it, and one run for both
+    assert fake.train_specs[-1].members == [] and fake.train_specs[-1].base == "main"
+    assert len(fake.check_specs) == 2 and trains_now(client, pid) == [("checking", 2)]
+    fake.jobs[fake.check_specs[-1].id] = JobState(running=False, exit_code=1, log_path="/jobs/check.log", tail="FAILED test_x")
+    at(40)
+    order = next(s.prompt for s in fake.specs if "Nothing is taken back" in s.prompt)
+    assert "feat-b (Dev2" in order and "feat-c (Dev3" in order and "feat-a" not in order
+    (failed,) = [i["train"] for i in client.get(f"/api/projects/{pid}/flow/history").json()["items"] if i["train"] and i["train"]["status"] == "failed"]
+    assert sorted(failed["branches"]) == ["feat-b", "feat-c"]
+
+
+def test_a_red_base_its_repair_and_a_promotion_do_not_wait_for_the_interval(client, project, lands_on_red):
+    from plainboard.db import sessionmaker
+    from plainboard.models import Landing
+    from sqlalchemy import update
+
+    pid = project["id"]
+    fake, repo, at = with_interval(client, pid)
+    hand_over(client, pid, fake, "Dev2", "feat-b")
+    at(31)
+    fake.jobs[fake.check_specs[-1].id] = JobState(running=False, exit_code=1, log_path="/jobs/check.log", tail="FAILED test_x")
+    at(32)
+    (repair,) = repairs(client, pid)
+    hand_over(client, pid, fake, "Dev3", "feat-c")
+    at(33)
+    assert len(fake.check_specs) == 3 and trains_now(client, pid) == [("checking", 1)]  # red: checked at once
+    fake.jobs[fake.check_specs[-1].id] = JobState(running=False, exit_code=0, log_path="/jobs/check.log", tail="ok")
+    at(34)
+
+    # Green again: what lands waits, until a repair of the base branch lands too.
+    hand_over(client, pid, fake, "Dev4", "feat-d")
+    at(35)
+    assert trains_now(client, pid) == [("waiting", 1)]
+    hand_over(client, pid, fake, "Dev5", "fix-main")
+
+    async def as_repair() -> None:
+        async with sessionmaker()() as s:
+            await s.execute(update(Landing).where(Landing.branch == "fix-main").values(assignment_id=repair["id"]))
+            await s.commit()
+
+    client.portal.call(as_repair)
+    at(36)
+    assert len(fake.check_specs) == 4 and trains_now(client, pid) == [("checking", 2)]
+    fake.jobs[fake.check_specs[-1].id] = JobState(running=False, exit_code=0, log_path="/jobs/check.log", tail="ok")
+    at(37)
+
+    hand_over(client, pid, fake, "Dev6", "feat-e")
+    at(38)
+    assert trains_now(client, pid) == [("waiting", 1)] and len(fake.check_specs) == 4
+    assert client.patch(f"/api/repositories/{repo['id']}", json={"release_branch": "stable"}).status_code == 200
+    fake.promote_plan = PromotePlan(base="main", release="stable", sha="c0ffee" * 6 + "abcd", total=1)
+    assert client.post(f"/api/repositories/{repo['id']}/promotion", json={}).status_code == 201
+    assert len(fake.check_specs) == 5
+    # Without an interval the waiting run goes at once.
+    assert client.patch(f"/api/repositories/{repo['id']}", json={"check_interval_minutes": 1441}).status_code == 422
+    assert client.patch(f"/api/repositories/{repo['id']}", json={"check_interval_minutes": 0}).status_code == 200
+    at(39)
+    assert len(fake.check_specs) == 6 and trains_now(client, pid) == [("checking", 1)]
+
+
+def test_the_interval_changes_nothing_where_branches_land_after_their_checks(client, project):
+    pid = project["id"]
+    fake, _repo, at = with_interval(client, pid, land_first=False)
+    hand_over(client, pid, fake, "Dev2", "feat-b")
+    at(1)
+    assert len(fake.check_specs) == 2 and trains_now(client, pid) == [("checking", 1)] and len(fake.land_specs) == 1
+
+
 # --- what the second night showed (2026-11-17) -------------------------------------------------
 
 
@@ -1657,11 +2038,16 @@ def test_branches_whose_content_is_on_the_base_branch_are_removed_every_hour_and
     tick(now + timedelta(minutes=61))
     assert len(fake.tidy_specs) == 2
     assert len([t for t in inbox(client, pid) if "parked" in t]) == 1
+    fake.tidy_complete, fake.stale_branches, stale = False, [], fake.stale_branches  # out of time before it got to that branch
+    tick(now + timedelta(minutes=122))
+    fake.tidy_complete, fake.stale_branches = True, stale
+    tick(now + timedelta(minutes=183))
+    assert len(fake.tidy_specs) == 4 and len([t for t in inbox(client, pid) if "parked" in t]) == 1
 
     # Switched off: nothing is looked at.
     assert client.patch(f"/api/repositories/{repo['id']}", json={"tidy_branches": False}).json()["tidy_branches"] is False
-    tick(now + timedelta(hours=3))
-    assert len(fake.tidy_specs) == 2
+    tick(now + timedelta(hours=5))
+    assert len(fake.tidy_specs) == 4
 
 
 def test_a_file_a_member_shows_in_its_own_chat_is_named_to_the_manager(client, project):

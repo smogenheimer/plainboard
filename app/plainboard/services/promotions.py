@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import Landing, LandingStatus, Project, Promotion, PromotionStatus, Repository, Task, Train, TrainStatus, utcnow
 from ..schemas import PromotionCommit, PromotionOut, PromotionPreview, PromotionTicket
+from . import builds as build_service
 from . import flow_log
 from . import landings as landing_service
 from . import permissions
@@ -154,7 +155,12 @@ async def start(session: AsyncSession, runs, repo: Repository, *, by: str, tag: 
         credentials = await permissions.credentials(session, project)
         await session.commit()
         try:
-            await _runner(runs, repo.project_id).check_train(TrainCheckSpec(credentials=credentials, key=key(repo), id=promotion.job_id or "", command=command))
+            build = await runs.builds.submit(
+                project, repo, key=promotion.job_id or "", kind=build_service.PROMOTION, slot="release", commit=plan.sha, command=command,
+                pack={"train": key(repo)}, here={"train": key(repo)},
+            )  # fmt: skip
+            if build is None:
+                await _runner(runs, repo.project_id).check_train(TrainCheckSpec(credentials=credentials, key=key(repo), id=promotion.job_id or "", command=command))
         except Exception as exc:
             promotion.status, promotion.finished_at, promotion.detail = PromotionStatus.FAILED, utcnow(), f"The check could not be started: {str(exc)[:300]}"
             await session.commit()

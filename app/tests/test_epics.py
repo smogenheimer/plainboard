@@ -227,7 +227,7 @@ def test_a_bulk_change_checks_each_epic_once_after_all_tickets_are_written(clien
     numbers = [client.post(f"/api/projects/{pid}/tasks", json={"title": t, "epic_id": epic}).json()["number"] for t in ("a", "b")]
 
     async def finish(s):
-        await board.update_tasks(s, pid, numbers, TaskUpdate(status="done"))
+        await board.update_tasks(s, pid, dict.fromkeys(numbers, TaskUpdate(status="done")))
 
     db(finish)
     (notice,) = told(client, manager["id"])  # one notice for the epic, not one per ticket

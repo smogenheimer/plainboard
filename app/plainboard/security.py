@@ -17,10 +17,11 @@ SESSION_MAX_AGE = 60 * 60 * 24 * 30
 _fernet: Fernet | None = None
 _signer: URLSafeTimedSerializer | None = None
 _key: str | None = None
+_builds: URLSafeTimedSerializer | None = None
 
 
 def init_security(data_dir: Path) -> None:
-    global _fernet, _signer, _key
+    global _fernet, _signer, _key, _builds
     key_file = data_dir / "secret.key"
     if not key_file.exists():
         key_file.write_bytes(Fernet.generate_key())
@@ -29,6 +30,7 @@ def init_security(data_dir: Path) -> None:
     _fernet = Fernet(key)
     _key = key.decode()
     _signer = URLSafeTimedSerializer(key.decode(), salt="plainboard-session")
+    _builds = URLSafeTimedSerializer(key.decode(), salt="plainboard-builds")
 
 
 def encrypt(value: str | None) -> str | None:
@@ -46,6 +48,21 @@ def decrypt(value: str | None) -> str | None:
         return _fernet.decrypt(value.encode()).decode()
     except InvalidToken:
         return None
+
+
+def sign_builds_token(owner: str, agent_id: int) -> str:
+    """For an agent's builds only (orchestration/agent_builds.py): good for nothing else of the API."""
+    assert _builds is not None
+    return _builds.dumps([owner, agent_id])
+
+
+def read_builds_token(token: str) -> tuple[str, int] | None:
+    assert _builds is not None
+    try:
+        owner, agent_id = _builds.loads(token)
+    except (BadSignature, ValueError, TypeError):
+        return None
+    return str(owner), int(agent_id)
 
 
 def password_matches(given: str, expected: str) -> bool:

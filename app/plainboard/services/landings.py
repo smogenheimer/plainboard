@@ -9,7 +9,8 @@ The watcher (orchestration/landing.py) does this without any model.
 A repository can also land first and check after (``repository.land_first``): everything that is
 ready is merged into the base branch at once, the checks run on the base branch afterwards, and a
 failure is repaired there by one assignment. Nothing waits for a check run then, and a failure
-takes nothing back; the price is a base branch that is red for a while. While it is red, only its
+takes nothing back; the price is a base branch that is red for a while. With a minimum interval
+(``repository.check_interval_minutes``) the run waits as a train of its own (``TrainStatus.WAITING``). While it is red, only its
 repair lands (``red_base``), for a limited time.
 
 Every repository whose base branch has checks PlainBoard can read is also watched where nothing lands
@@ -237,6 +238,33 @@ async def running_train(session: AsyncSession, repository_id: int, direct: bool 
     if direct is not None:
         q = q.where(Train.direct.is_(direct))
     return await session.scalar(q.order_by(Train.id.desc()).limit(1))
+
+
+async def waiting_run(session: AsyncSession, repository_id: int) -> Train | None:
+    """What landed first and waits for its check run (``check_due``). At most one per repository: what lands meanwhile joins it."""
+    q = select(Train).where(Train.repository_id == repository_id, Train.status == TrainStatus.WAITING)
+    return await session.scalar(q.order_by(Train.id.desc()).limit(1))
+
+
+async def check_due(session: AsyncSession, repo: Repository, assignment_ids: set[int | None]) -> datetime | None:
+    """The earliest start of the check run for what landed first (handed over in these assignments): the start of the last
+    one plus the repository's minimum interval. None: at once, because it has no interval, its base branch is
+    red, or a repair of the base branch is among what landed. Read anew each time, so a changed setting counts at once."""
+    if not repo.land_first or not repo.check_interval_minutes or mode(repo) != COMMAND:
+        return None
+    ran = (Train.repository_id == repo.id, Train.direct, Train.mode == COMMAND, Train.status != TrainStatus.WAITING)
+    last = await session.scalar(select(func.max(Train.created_at)).where(*ran))
+    if last is None or await red_now(session, repo.id) is not None:
+        return None
+    repairs = select(Assignment.id).join(Train, Train.id == Assignment.train_id).where(Assignment.id.in_([a for a in assignment_ids if a]), Train.direct)
+    if await session.scalar(repairs.limit(1)):
+        return None
+    return last + timedelta(minutes=repo.check_interval_minutes)
+
+
+async def waiting_due(session: AsyncSession, repo: Repository, train: Train) -> datetime | None:
+    """``check_due`` for a run that waits, with everything that landed for it."""
+    return await check_due(session, repo, set(await session.scalars(select(Landing.assignment_id).where(Landing.train_id == train.id))))
 
 
 def is_guard(train: Train) -> bool:

@@ -21,7 +21,7 @@ import {
   type TextareaHTMLAttributes,
 } from "react";
 import { createPortal } from "react-dom";
-import { useAutoGrow, useOptimistic } from "../lib/hooks";
+import { useAutoGrow, useDismiss, useInView, useOptimistic } from "../lib/hooks";
 
 type Variant = "primary" | "secondary" | "ghost" | "danger";
 
@@ -409,7 +409,7 @@ export function SwitchTrack({ checked }: { checked: boolean }) {
 
 /** An on/off switch. An `onChange` that saves returns its promise: the switch flips at once, and flips back
  * with the error shown when the save fails (#188). */
-export function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => unknown; label: ReactNode }) {
+export function Toggle({ checked, onChange, label, disabled }: { checked: boolean; onChange: (v: boolean) => unknown; label: ReactNode; disabled?: boolean }) {
   const [shown, change] = useOptimistic(checked);
   const [error, setError] = useState<unknown>(null);
   const flip = () => {
@@ -418,8 +418,8 @@ export function Toggle({ checked, onChange, label }: { checked: boolean; onChang
   };
   return (
     <>
-      <label className="flex cursor-pointer items-center gap-2 select-none">
-        <button type="button" role="switch" aria-checked={shown} onClick={flip} className="flex shrink-0">
+      <label className={clsx("flex items-center gap-2 select-none", disabled ? "cursor-not-allowed" : "cursor-pointer")}>
+        <button type="button" role="switch" aria-checked={shown} disabled={disabled} onClick={flip} className="flex shrink-0 disabled:opacity-50">
           <SwitchTrack checked={shown} />
         </button>
         {/* Trim the text box to cap height and baseline so the letters, not the line box, are centred on the switch in every design's font. */}
@@ -559,7 +559,7 @@ export function PageHead({ title, children }: { title: ReactNode; children?: Rea
   );
 }
 
-/** A choice between a few options, as one joined control; the chosen one is the plate. */
+/** A choice between a few options, as one pill on a sunk track; the chosen one is the plate. */
 export function Segmented<T extends string | number>({
   value,
   onChange,
@@ -582,14 +582,14 @@ export function Segmented<T extends string | number>({
   };
   return (
     <>
-      <div role="group" aria-label={ariaLabel} className={clsx("inline-flex shrink-0 rounded-sm ring-1 ring-line-2 ring-inset", className)}>
+      <div role="group" aria-label={ariaLabel} data-part="segmented" className={clsx("inline-flex shrink-0 rounded-2xl bg-sunk p-0.5 touch:rounded-[1.375rem]", className)}>
         {options.map((option) => (
           <button
             key={String(option.value)}
             type="button"
             aria-pressed={option.value === shown}
             onClick={() => choose(option.value)}
-            className={clsx("h-8 rounded-sm px-2.5 whitespace-nowrap transition-colors touch:h-11", option.value === shown ? "plate" : "text-fg-2 hover:bg-sunk hover:text-fg")}
+            className={clsx("h-7 rounded-full px-3 whitespace-nowrap transition-colors touch:h-10", option.value === shown ? "plate font-bold shadow-sm" : "text-fg-2 hover:text-fg")}
           >
             {option.label}
           </button>
@@ -597,5 +597,64 @@ export function Segmented<T extends string | number>({
       </div>
       <ErrorText error={error} />
     </>
+  );
+}
+
+export interface MenuItem {
+  key: string;
+  label: ReactNode;
+  icon?: ReactNode;
+  run: () => void;
+  /** A rule above this item. */
+  divided?: boolean;
+}
+
+/** A button that opens a short list of commands (rename, delete, ...). */
+export function MenuButton({ label, icon, items, align = "right" }: { label: string; icon: ReactNode; items: MenuItem[]; align?: "left" | "right" }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  const [menuRef, inView] = useInView<HTMLDivElement>(open);
+  useDismiss(ref, open, () => setOpen(false));
+  return (
+    <div
+      ref={ref}
+      className="relative"
+      onKeyDown={(e) => {
+        if (e.key !== "Escape" || !open) return;
+        e.stopPropagation(); // only the menu closes, not the dialog around it
+        setOpen(false);
+      }}
+    >
+      <IconButton label={label} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)} className={clsx(open && "bg-sunk text-fg")}>
+        {icon}
+      </IconButton>
+      {open && (
+        <div
+          ref={menuRef}
+          role="menu"
+          data-part="menu"
+          style={inView}
+          className={clsx("absolute top-full z-40 mt-1 flex w-60 max-w-[calc(100vw-1rem)] flex-col rounded-sm bg-bg p-1 shadow-lg ring-1 ring-line-2", align === "left" ? "left-0" : "right-0")}
+        >
+          {items.map((it) => (
+            <div key={it.key}>
+              {it.divided && <div className="my-1 border-t border-line" />}
+              <button
+                type="button"
+                role="menuitem"
+                className="flex w-full items-center gap-2.5 rounded-sm px-2 py-1.5 text-left outline-none hover:bg-sunk focus-visible:bg-sunk touch:py-3"
+                onClick={() => {
+                  setOpen(false);
+                  it.run();
+                }}
+              >
+                {it.icon}
+                <span className="flex-1">{it.label}</span>
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }

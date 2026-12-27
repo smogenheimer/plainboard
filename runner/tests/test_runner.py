@@ -1,6 +1,7 @@
 import asyncio
 import collections
 import json
+import os
 
 import httpx
 import pytest
@@ -363,7 +364,7 @@ def test_external_mcp_config():
 
 def test_run_accepts_messages_with_large_screenshots(workspaces):
     spec = RunSpec(**{**run_spec(workspaces, "hi"), "credentials": {"claude_auth_mode": "runner_login"}})
-    options = ClaudeCodeProvider()._options(spec, ToolBridge(spec.bridge, workspaces), collections.deque())
+    options = ClaudeCodeProvider()._options(spec, ToolBridge(spec.bridge, workspaces), collections.deque(), system_prompt_file="/tmp/prompt.md")
     assert options.max_buffer_size > 10 * 1024 * 1024
 
 
@@ -372,7 +373,7 @@ def test_plainboards_own_tools_are_in_the_prompt_and_the_users_mcp_servers_stay_
 
     external = [{"name": "docs", "transport": "http", "url": "https://x/mcp"}]
     spec = RunSpec(**{**run_spec(workspaces, "hi"), "credentials": {"claude_auth_mode": "runner_login"}, "mcp_servers": external})
-    options = ClaudeCodeProvider()._options(spec, ToolBridge(spec.bridge, workspaces), collections.deque())
+    options = ClaudeCodeProvider()._options(spec, ToolBridge(spec.bridge, workspaces), collections.deque(), system_prompt_file="/tmp/prompt.md")
     assert options.mcp_servers["plainboard"]["alwaysLoad"] is True and "alwaysLoad" not in options.mcp_servers["docs"]
     # It reaches Claude Code: the SDK passes the server's settings on, without the server object itself.
     transport = SubprocessCLITransport(prompt="hi", options=options)
@@ -380,6 +381,27 @@ def test_plainboards_own_tools_are_in_the_prompt_and_the_users_mcp_servers_stay_
     command = transport._build_command()
     config = json.loads(command[command.index("--mcp-config") + 1])["mcpServers"]
     assert config["plainboard"] == {"type": "sdk", "name": "plainboard", "alwaysLoad": True} and config["docs"]["url"] == "https://x/mcp"
+
+
+@pytest.mark.parametrize("toolset", ["full", "board"])
+def test_a_system_prompt_over_128_kib_reaches_claude_code_as_a_file(workspaces, toolset):
+    from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+
+    from plainboard_runner.providers.claude_code import prompt_file
+
+    long_prompt = "Rule. " * 40_000  # 240 KB: as one argument, Linux refuses the start (MAX_ARG_STRLEN 128 KiB)
+    spec = RunSpec(**{**run_spec(workspaces, "hi"), "system_prompt": long_prompt, "toolset": toolset, "credentials": {"claude_auth_mode": "runner_login"}})
+    with prompt_file(spec.system_prompt) as path:
+        options = ClaudeCodeProvider()._options(spec, ToolBridge(spec.bridge, workspaces), collections.deque(), system_prompt_file=path)
+        transport = SubprocessCLITransport(prompt="hi", options=options)
+        transport._cli_path = "claude"
+        command = transport._build_command()
+        assert max(len(arg.encode()) for arg in command) < 128 * 1024
+        flag = "--append-system-prompt-file" if toolset == "full" else "--system-prompt-file"
+        given = [arg for arg in command if arg.startswith(flag)]
+        assert given and open(path, encoding="utf-8").read() == long_prompt
+        assert not any(arg.startswith(("--append-system-prompt=", "--system-prompt=")) for arg in command)
+    assert not os.path.exists(path)
 
 
 def job_spec(workspaces, job_id: str, command: str) -> JobSpec:
@@ -431,6 +453,34 @@ async def test_stopping_a_job_reaches_its_children(workspaces, jobs_root):
     assert (await ended("a3")).exit_code != 0
     await asyncio.sleep(1.2)
     assert not marker.exists()
+
+
+async def test_a_stopped_job_lets_its_children_finish_their_last_words(workspaces, jobs_root):
+    child = """trap 'sleep 0.5; echo "stopped in test_slow"; exit 1' TERM; echo ready; while :; do sleep 0.1; done"""
+    await jobs.start(job_spec(workspaces, "a6", f"bash -c '{child.replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'; true"))
+    while "ready" not in (jobs.output("a6", 100) or ""):
+        await asyncio.sleep(0.05)
+    assert jobs.stop("a6") and jobs.stop("a6")  # asked again meanwhile: no second signal
+    state = await ended("a6")
+    assert state.exit_code == -15 and "stopped in test_slow" in state.tail and "stopped in test_slow" in state.preview
+
+
+async def test_stopping_kills_what_ignores_the_signal_and_waits_for_nothing_else(workspaces, jobs_root, monkeypatch):
+    monkeypatch.setattr(jobs, "STOP_GRACE_SECONDS", 1)
+    await jobs.start(job_spec(workspaces, "a7", "(trap '' TERM; echo ready; while :; do sleep 0.1; done) & wait"))
+    while "ready" not in (jobs.output("a7", 100) or ""):
+        await asyncio.sleep(0.05)
+    group = jobs._jobs["a7"].proc.pid
+    assert jobs.stop("a7")
+    await ended("a7")
+    await asyncio.sleep(0.1)
+    assert not jobs._group_runs(group)
+
+    monkeypatch.setattr(jobs, "STOP_GRACE_SECONDS", 60)
+    await jobs.start(job_spec(workspaces, "a8", "sleep 30 & sleep 30"))
+    await asyncio.sleep(0.2)
+    assert jobs.stop("a8")
+    await asyncio.wait_for(ended("a8"), 2)
 
 
 async def test_job_outside_workspaces_is_rejected(workspaces, jobs_root):
@@ -774,20 +824,6 @@ async def test_send_files_uploads_workspace_files_and_forwards_attachment_ids(tm
     assert b'filename="shot.png"' in seen["body"] and b"4,5" in seen["body"]
     assert not (await bridge.call("send_files", {"attachment_ids": [4]})).is_error
     assert (await bridge.call("send_files", {"paths": ["missing.png"]})).is_error
-
-
-def test_a_long_system_prompt_goes_to_claude_code_as_a_file():
-    # Production 2026-11-28: a manager's prompt over 128 KiB failed every start with "[Errno 7] Argument list too long".
-    from plainboard_runner.providers.claude_code import INLINE_PROMPT_BYTES, system_prompt_option
-
-    short = "You are the manager."
-    assert system_prompt_option(short, preset=False) == (short, {})
-    assert system_prompt_option(short, preset=True) == ({"type": "preset", "preset": "claude_code", "append": short}, {})
-    long = "x" * (INLINE_PROMPT_BYTES + 1)
-    option, extra = system_prompt_option(long, preset=False)
-    assert option["type"] == "file" and extra == {} and open(option["path"], encoding="utf-8").read() == long
-    option, extra = system_prompt_option(long, preset=True)
-    assert option == {"type": "preset", "preset": "claude_code"} and open(extra["append-system-prompt-file"], encoding="utf-8").read() == long
 
 
 def test_claude_asks_for_the_long_cache_lifetime():
@@ -1507,3 +1543,27 @@ def test_the_error_log_keeps_only_the_last_errors(tmp_path, monkeypatch):
         errors.record(f"Run {i}", ValueError("x" * 50))
     text = (tmp_path / "runner-errors.log").read_text()
     assert len(text) < 3500 and text.startswith("=== ") and "Run 39: ValueError" in text
+
+
+def test_renamed_folders_move_in_place_all_or_none(tmp_path, monkeypatch):
+    from plainboard_protocol import FolderMove
+
+    from plainboard_runner import workspace
+
+    monkeypatch.setattr(workspace, "WORKSPACES_ROOT", tmp_path)
+    (tmp_path / "old" / "dev" / "app" / ".git").mkdir(parents=True)
+    (tmp_path / "old" / "dev" / "app" / "work.txt").write_text("not committed")
+    (tmp_path / "taken").mkdir()
+
+    def move(*pairs):
+        return workspace.move_folders([FolderMove(source=str(tmp_path / a), target=str(tmp_path / b)) for a, b in pairs])
+
+    with pytest.raises(workspace.WorkspaceError, match="exists already"):
+        move(("old/dev/app", "old/dev/api"), ("old", "taken"))
+    assert (tmp_path / "old" / "dev" / "app" / "work.txt").exists() and not (tmp_path / "old" / "dev" / "api").exists()
+    for outside in (("old", "../elsewhere"), ("old", "")):
+        with pytest.raises(workspace.WorkspaceError):
+            workspace.move_folders([FolderMove(source=str(tmp_path / outside[0]), target=str(tmp_path / outside[1]) if outside[1] else str(tmp_path))])
+    assert move(("old/dev/app", "old/dev/api"), ("old/qa/app", "old/qa/api")) == 1  # a folder that is not there is left out
+    assert move(("old", "new")) == 1
+    assert (tmp_path / "new" / "dev" / "api" / "work.txt").read_text() == "not committed" and not (tmp_path / "old").exists()

@@ -1,11 +1,11 @@
 import { useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
-import { ArrowUp, ChevronDown, CircleHelp, Eye, EyeOff, Loader2, Maximize2, MoreHorizontal, Paperclip, Square, Trash2, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronDown, CircleHelp, Eye, EyeOff, Loader2, Maximize2, MoreHorizontal, Paperclip, Square, Trash2, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { api, errorMessage } from "../../api/client";
 import { useCopying, useStreamingText } from "../../api/events";
-import { qk, useConversation, useMe, useRuns, useSettings } from "../../api/queries";
+import { qk, readingUp, useConversation, useMe, useRuns, useSettings } from "../../api/queries";
 import type { Attachment, ChatPart, Conversation } from "../../api/types";
 import { Avatar } from "../../components/Avatar";
 import { Markdown } from "../../components/Markdown";
@@ -22,9 +22,15 @@ import { useShell } from "../layout/shell-context";
 import { AskDialog } from "./AskDialog";
 import { LimitsRing } from "./LimitsRing";
 import { CHAT_ROW, Head, MessageItem, usePeople, writtenParts } from "./MessageItem";
+import { movedFrom, takePlace, toEndOf, type Place } from "./readingPlace";
 import { StoppingAgents } from "./StoppingAgents";
+import { dragsFiles, droppedFiles } from "../../lib/drag";
 
 const GROUP_MS = 5 * 60_000;
+/** This close to the end, the chat stays at the end. */
+const AT_END = 80;
+/** So many messages stay loaded when what was loaded further up is let go. */
+const KEPT = 100;
 
 export function ChatPanel({
   agentId,
@@ -47,17 +53,25 @@ export function ChatPanel({
   const me = useMe();
   const conversation = useConversation(agentId);
   const runs = useRuns(project.id);
-  const streaming = useStreamingText(agentId);
   const copying = useCopying(project.id);
   const people = usePeople();
   const scroller = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
-  // The row at the top of the view and its distance from the end of the content, so what changes
-  // below it (live text, new messages, a picture that loads) doesn't move what one reads.
-  const anchor = useRef<{ row: Element; fromEnd: number } | null>(null);
+  // The text one reads and where it stands, so what changes around it (live text, new messages, a
+  // picture that loads) doesn't move it.
+  const place = useRef<Place | null>(null);
   const rest = useRef(0);
-  const fetchingOlder = useRef(false);
+  // The scroller's measures at the last look: with them, where one stood before a change.
+  const seen = useRef({ height: 0, client: 0 });
+  // On the way to the end by the button.
+  const heading = useRef(false);
+  const watching = useRef<ResizeObserver | null>(null);
+  const fetchingOlder = useRef<number | null>(null);
+  const trimming = useRef<number>(undefined);
+  // Far enough up, a button leads back to the end. What the agent wrote since one left the end counts on it.
+  const [away, setAway] = useState(false);
+  const [seenId, setSeenId] = useState<number | null>(null);
   const [details, setDetails] = useStored<boolean>("plainboard.chatDetails", false);
   const [files, setFiles] = useDraftFiles(`chat:${agentId}`);
   const [seed, setSeed] = useState<{ text: string; n: number } | null>(null);
@@ -77,16 +91,26 @@ export function ChatPanel({
   // A turn that a pause, an absent runner or a switched-off agent holds: say what, else it only looks stuck (#22).
   const hold = activeRuns.find((r) => r.hold)?.hold ?? null;
   const messages = conversation.data?.messages ?? [];
-  // Sent messages the server has (by the sender's key): the outbox lets go of them, also before or
-  // without the answer to their request (#179).
+  const streaming = useStreamingText(agentId, messages);
+  // Sent messages the chat shows (by the sender's key): the outbox lets go of them, also before or
+  // without the answer to their request (#179). Only what is shown counts: until then the message
+  // stands below as on its way, so it never leaves the view for a moment (#233).
   const arrivedKeys = [
-    ...(runs.data ?? []).filter((r) => r.agent_id === agentId).flatMap((r) => r.parts ?? []),
+    ...queued.flatMap((r) => r.parts ?? []),
     ...messages.flatMap((m) => (m.role === "user" && Array.isArray(m.meta?.parts) ? (m.meta.parts as ChatPart[]) : [])),
   ]
     .map((p) => p.key)
     .filter((key): key is string => !!key)
     .join(" ");
   const arrived = useMemo(() => new Set(arrivedKeys ? arrivedKeys.split(" ") : []), [arrivedKeys]);
+  // What one sent stands in the chat at once, while it is still on its way: uploading its files, or in
+  // the outbox until the chat shows it as the server has it.
+  const { items: outbox } = useChatOutbox(me?.id ?? 0, agentId, () => qc.invalidateQueries({ queryKey: qk.runs(project.id) }));
+  const [uploading, setUploading] = useState<{ text: string; files: number } | null>(null);
+  const outgoing = [
+    ...outbox.filter((i) => !i.error && !arrived.has(i.key)).map((i) => ({ key: i.key, text: i.text, files: i.attachment_ids.length })),
+    ...(uploading ? [{ key: "uploading", ...uploading }] : []),
+  ];
   // A message the agent has not read yet stays at the very bottom, below whatever the agent still
   // writes, in the order it was sent. Once read it takes its place: at the time it was read, above
   // what the agent wrote after that. (By time, not by id: a busy agent can read a message and react
@@ -101,9 +125,24 @@ export function ChatPanel({
   // What the agent writes in one go reads as one answer: the name stands on its first part only.
   const said = (m: (typeof messages)[number] | null) => !!m && m.role !== "user" && (m.kind === "text" || m.kind === "files");
   const shown = timeline.filter(({ message }) => !message || details || (message.kind !== "tool" && message.kind !== "summary"));
+  // What the agent writes before it still uses a tool in the same turn is a step on the way, not its
+  // answer (#208): it stays readable, but set apart from the answer that ends the turn.
+  const interim = useMemo(() => {
+    const ids = new Set<number>();
+    const toolLater = new Set<number>();
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.run_id == null) continue;
+      if (m.kind === "tool") toolLater.add(m.run_id);
+      else if (m.kind === "text" && m.role === "assistant" && toolLater.has(m.run_id)) ids.add(m.id);
+    }
+    return ids;
+  }, [messages]);
   const follows = new Set(
     shown.filter((item, i) => i > 0 && said(item.message) && said(shown[i - 1].message) && item.at - shown[i - 1].at < GROUP_MS).map((item) => item.message!.id),
   );
+  // Why its turn has not started yet, when the app knows more than "waiting".
+  const waitingText = agent?.waits_for ? t(`chat.waits.${agent.waits_for}`, { name: agent.name }) : t("chat.waiting", { name: agent?.name ?? "" });
   // Works only until the agent's turn starts; if it just did, the refreshed list shows the message as sent.
   const deleteWaiting = (runId: number, part?: number) =>
     api
@@ -121,7 +160,7 @@ export function ChatPanel({
           avatar={p.author ? <Avatar name={p.author} person={people.get(p.author.toLowerCase())} /> : undefined}
         >
           <span className="mk mk-plan self-center" />
-          <span className="min-w-0 flex-1 truncate text-fg-3">{t(r.read_at ? "chat.readWaiting" : "chat.waiting", { name: agent?.name ?? "" })}</span>
+          <span className="min-w-0 flex-1 truncate text-fg-3">{r.read_at ? t("chat.readWaiting", { name: agent?.name ?? "" }) : waitingText}</span>
           {!r.read_at && (
             <IconButton label={t("chat.deleteWaiting")} onClick={() => deleteWaiting(r.id, p.id)} className="-my-1 self-center">
               <Trash2 className="size-4" />
@@ -144,62 +183,89 @@ export function ChatPanel({
       </div>
     ));
 
-  // The scroller is reversed (column-reverse): its offset counts from the end, so older messages put
-  // on top keep the view still by themselves. Only a change below the anchor row moves the view; it is
-  // measured against the content, not against the scroll offset, so a scroll whose event has not
-  // arrived yet (touch momentum) is never undone, and scrollTop is only touched when something moved.
+  // Whatever changes around the text one reads (older messages, a picture that loads, a new answer), the
+  // text stays where it is: how far it moved is measured against the content, not against the scroll offset,
+  // so a scroll that is still going on is never undone. Only to be called within a frame: between frames the
+  // page does not know yet how far one has scrolled meanwhile.
   const keepView = () => {
     const el = scroller.current;
     const inner = content.current;
     if (!el || !inner) return;
-    // At the end the reversed scroller keeps the end in view by itself. Setting scrollTop here would
-    // pull every scroll that starts upwards back down while it is still within reach of the end.
-    if (stickToBottom.current) {
-      anchor.current = null;
+    const grown = el.scrollHeight - seen.current.height - (el.clientHeight - seen.current.client);
+    const now = toEndOf(el);
+    // Where one stood before the change; content that got shorter may have taken one to its end.
+    stickToBottom.current = now <= 1 || now - grown < AT_END;
+    seen.current = { height: el.scrollHeight, client: el.clientHeight };
+    let moved = 0;
+    if (now <= 1 && !("onscrollend" in window)) heading.current = false;
+    if (heading.current) rest.current = 0;
+    else if (stickToBottom.current) {
+      if (now > 1) moved = grown;
       rest.current = 0;
-      return;
-    }
-    if (anchor.current?.row.isConnected) {
+    } else if (place.current) moved = movedFrom(place.current, inner) + rest.current;
+    if (Math.abs(moved) >= 1) {
+      const before = el.scrollTop;
+      el.scrollBy({ top: moved, behavior: "instant" });
       // Some browsers keep whole pixels only: what is left over is made up next time.
-      const moved = inner.getBoundingClientRect().bottom - anchor.current.row.getBoundingClientRect().top - anchor.current.fromEnd + rest.current;
-      rest.current = 0;
-      if (Math.abs(moved) >= 1) {
-        const before = el.scrollTop;
-        el.scrollTop = before - moved;
-        const left = moved - (before - el.scrollTop);
-        rest.current = Math.abs(left) < 1 ? left : 0;
-      } else rest.current = moved;
-    }
-    const top = el.getBoundingClientRect().top;
-    const row = Array.from(inner.querySelectorAll("[data-part]")).find((r) => r.getBoundingClientRect().bottom > top);
-    anchor.current = row ? { row, fromEnd: inner.getBoundingClientRect().bottom - row.getBoundingClientRect().top } : null;
+      const left = moved - (el.scrollTop - before);
+      rest.current = !stickToBottom.current && Math.abs(left) < 1 ? left : 0;
+    } else if (!stickToBottom.current) rest.current = moved;
+    place.current = takePlace(el, inner);
   };
 
-  useLayoutEffect(keepView, [messages, streaming, queued.length, agentId, activeRuns.length]);
-
-  // Heights also change on their own: pictures load, diagrams render, details open.
+  // A row can also give way to another one of the same height (the live answer to the stored message).
   useEffect(() => {
-    const inner = content.current;
-    if (!inner) return;
+    const frame = requestAnimationFrame(keepView);
+    return () => cancelAnimationFrame(frame);
+  }, [messages, streaming, queued.length, activeRuns.length, outgoing.length]);
+
+  // Every change of a height: new rows, pictures that load, diagrams, details, the message field.
+  useEffect(() => {
+    if (!scroller.current || !content.current) return;
     const observer = new ResizeObserver(() => keepView());
-    observer.observe(inner);
+    observer.observe(content.current);
+    observer.observe(scroller.current);
+    watching.current = observer;
     return () => observer.disconnect();
   }, [!!agent]);
 
+  // Another chat opens at its end, and nothing of the one before counts any more.
   useLayoutEffect(() => {
     stickToBottom.current = true;
-    if (scroller.current) scroller.current.scrollTop = 0;
-  }, [agentId]);
+    heading.current = false;
+    place.current = null;
+    rest.current = 0;
+    setAway(false);
+    setSeenId(null);
+    const el = scroller.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+      seen.current = { height: el.scrollHeight, client: el.clientHeight };
+    }
+    return () => {
+      window.clearTimeout(trimming.current);
+      readingUp.delete(agentId);
+      letGoOfOlder(agentId, KEPT);
+    };
+  }, [agentId, !!agent]);
+
+  // What was loaded far above is let go again: it comes back the same way. The chat stays as old as it
+  // was, so that coming back to it still asks for what one missed.
+  const letGoOfOlder = (id: number, above: number) => {
+    const chat = qc.getQueryState<Conversation>(qk.conversation(id));
+    if (chat?.data && chat.data.messages.length > above)
+      qc.setQueryData<Conversation>(qk.conversation(id), { ...chat.data, messages: chat.data.messages.slice(-KEPT), has_more: true }, { updatedAt: chat.dataUpdatedAt });
+  };
 
   // Older messages are fetched while the reader is still a few screens below the top, page after
   // page, so scrolling up never runs into the end of what is loaded.
   const loadOlder = () => {
     const el = scroller.current;
     const conv = conversation.data;
-    if (!el || !conv?.has_more || !conv.messages.length || fetchingOlder.current) return;
-    if (el.scrollHeight - el.clientHeight + el.scrollTop > Math.max(2000, 3 * el.clientHeight)) return;
-    fetchingOlder.current = true;
+    if (!el || !conv?.has_more || !conv.messages.length || fetchingOlder.current === agentId) return;
+    if (el.scrollHeight - el.clientHeight - toEndOf(el) > Math.max(2000, 3 * el.clientHeight)) return;
     const id = agentId;
+    fetchingOlder.current = id;
     const before = conv.messages[0].id;
     api
       .get<Conversation>(`/agents/${id}/conversation?before_id=${before}&limit=100`)
@@ -210,38 +276,73 @@ export function ChatPanel({
       )
       .catch(() => undefined)
       .finally(() => {
-        fetchingOlder.current = false;
+        if (fetchingOlder.current === id) fetchingOlder.current = null;
       });
   };
 
-  useEffect(loadOlder, [conversation.data]);
+  useEffect(() => {
+    const frame = requestAnimationFrame(loadOlder);
+    return () => cancelAnimationFrame(frame);
+  }, [conversation.data]);
 
   const onScroll = () => {
     const el = scroller.current;
     if (!el) return;
-    stickToBottom.current = -el.scrollTop < 80;
-    // Back at the bottom, what was loaded far above is let go again: it comes back the same way.
-    const conv = conversation.data;
-    if (stickToBottom.current && conv && conv.messages.length > 400 && !fetchingOlder.current)
-      qc.setQueryData<Conversation>(qk.conversation(agentId), { ...conv, messages: conv.messages.slice(-100), has_more: true });
-    // A change that came in since the last look still counts: scrolling itself doesn't move the anchor.
+    // A change that came in since the last look still counts: scrolling itself doesn't change the place.
     keepView();
+    // A gliding scroll moves on within this frame, after its event: observed anew, the observer looks again
+    // at what is painted.
+    watching.current?.unobserve(el);
+    watching.current?.observe(el);
+    const end = toEndOf(el);
+    setAway(end > Math.max(400, el.clientHeight));
+    if (stickToBottom.current) readingUp.delete(agentId);
+    else readingUp.add(agentId);
+    if (stickToBottom.current) setSeenId(null);
+    else if (seenId === null) setSeenId(messages[messages.length - 1]?.id ?? 0);
+    // Only once one rests at the end: someone who turns round there still needs what is above.
+    window.clearTimeout(trimming.current);
+    if (stickToBottom.current)
+      trimming.current = window.setTimeout(() => {
+        if (stickToBottom.current && fetchingOlder.current !== agentId) letGoOfOlder(agentId, 400);
+      }, 2000);
     loadOlder();
   };
 
+  const toEnd = () => {
+    const el = scroller.current;
+    if (!el || toEndOf(el) <= 1) return;
+    heading.current = true;
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  };
+  const stopHeading = () => {
+    heading.current = false;
+  };
+  // What was written on the way has moved the end further down.
+  const onScrollEnd = () => {
+    const el = scroller.current;
+    if (!el || !heading.current) return;
+    el.scrollTop = el.scrollHeight;
+    // Once more in the next frame: the last step of the glide can still come after this.
+    requestAnimationFrame(() => {
+      if (heading.current) el.scrollTop = el.scrollHeight;
+      stopHeading();
+    });
+  };
+
   if (!agent) return null;
+  const newCount = seenId === null ? 0 : messages.filter((m) => m.id > seenId && said(m)).length;
   // On the full page, keep a comfortable reading width.
   const membersOff = !!agent && !agent.is_manager && !!settings.data && !settings.data.values.member_chat;
   const column = variant === "page" ? "mx-auto w-full max-w-3xl" : "";
   const contextText = `${formatTokens(conversation.data?.context_tokens ?? agent.context_tokens)} / ${formatTokens(agent.context_limit_tokens)}`;
-  const hasFiles = (e: DragEvent) => e.dataTransfer.types.includes("Files");
   const onDragOver = (e: DragEvent) => {
-    if (hasFiles(e)) e.preventDefault();
+    if (dragsFiles(e)) e.preventDefault();
   };
   const onDrop = (e: DragEvent) => {
-    if (!hasFiles(e)) return;
+    if (!dragsFiles(e)) return;
     e.preventDefault();
-    if (agent.enabled) setFiles((cur) => [...cur, ...Array.from(e.dataTransfer.files)]);
+    if (agent.enabled) setFiles((cur) => [...cur, ...droppedFiles(e)]);
   };
 
   return (
@@ -277,23 +378,32 @@ export function ChatPanel({
         {onClose && <ChatPanelToggle where="chat" />}
       </header>
 
-      <div ref={scroller} onScroll={onScroll} className="scroll-thin flex min-h-0 flex-1 flex-col-reverse overflow-x-hidden overflow-y-auto [overflow-anchor:none]">
-        <div ref={content} className={clsx(column, "mb-auto")}>
+      <div className="relative flex min-h-0 flex-1 flex-col">
+      <div
+        ref={scroller}
+        data-part="chat-scroll"
+        onScroll={onScroll}
+        onScrollEnd={onScrollEnd}
+        onWheel={stopHeading}
+        onTouchStart={stopHeading}
+        className={"scroll-thin min-h-0 flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none]"}
+      >
+        <div ref={content} className={column}>
         {conversation.isLoading && (
           <div className="flex justify-center py-8">
             <Spinner />
           </div>
         )}
         {conversation.data?.has_more && (
-          <div className="flex justify-center py-3" aria-label={t("common.loading")}>
+          <div data-loading="" className="flex justify-center py-3" aria-label={t("common.loading")}>
             <Spinner />
           </div>
         )}
-        {!conversation.isLoading && messages.length === 0 && !queued.length && (
+        {!conversation.isLoading && messages.length === 0 && !queued.length && !outgoing.length && (
           <ChatIntro isManager={agent.is_manager} onPick={canWrite && agent.enabled ? (text) => setSeed((last) => ({ text, n: (last?.n ?? 0) + 1 })) : undefined} />
         )}
         {timeline.map(({ message, run: r }) =>
-          message ? <MessageItem key={message.id} message={message} agent={agent} details={details} follows={follows.has(message.id)} /> : r && waitingRow(r),
+          message ? <MessageItem key={message.id} message={message} agent={agent} details={details} follows={follows.has(message.id)} interim={interim.has(message.id)} /> : r && waitingRow(r),
         )}
         {hold && !running && (
           <div data-part="hold" role="status" className={clsx(CHAT_ROW, "bg-sunk text-muted")}>
@@ -328,7 +438,42 @@ export function ChatPanel({
           </div>
         )}
         {unread.map(waitingRow)}
+        {outgoing.map((o) => (
+          <div key={`out-${o.key}`} data-part="msg" data-role="queued" className={clsx(CHAT_ROW, "bg-sunk")}>
+            <Head name={me?.name || t("chat.you")} avatar={me?.name ? <Avatar name={me.name} person={people.get(me.name.toLowerCase())} /> : undefined}>
+              <Loader2 className="size-4 shrink-0 self-center text-fg-3 motion-safe:animate-spin" />
+              <span className="min-w-0 flex-1 truncate text-fg-3">{t("chat.sending")}</span>
+            </Head>
+            {o.text && <div className="break-words whitespace-pre-wrap text-fg-2">{o.text}</div>}
+            {o.files > 0 && (
+              <span className="mt-1 flex items-center gap-1 text-fg-3">
+                <Paperclip className="size-4" />
+                {t("chat.fileCount", { count: o.files })}
+              </span>
+            )}
+          </div>
+        ))}
         </div>
+      </div>
+      {(away || newCount > 0) && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-3">
+          <div className={clsx(column, "flex justify-end px-3")}>
+            <IconButton
+              data-part="chat-to-end"
+              label={newCount ? t("chat.toEndNew", { count: newCount }) : t("chat.toEnd")}
+              onClick={toEnd}
+              className="pointer-events-auto relative size-10! rounded-full! bg-bg text-fg-2 shadow-lg ring-1 ring-line-2 touch:size-11!"
+            >
+              <ArrowDown className="size-5" />
+              {newCount > 0 && (
+                <span className="absolute -top-1.5 -right-1.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-fg px-1 text-xs font-bold text-bg tabular-nums">
+                  {newCount > 99 ? "99+" : newCount}
+                </span>
+              )}
+            </IconButton>
+          </div>
+        </div>
+      )}
       </div>
 
       {membersOff ? (
@@ -349,7 +494,9 @@ export function ChatPanel({
           activeRuns.length > 0
             ? running && copying
               ? t("chat.copying", { name: agent.name, done: copying.done, total: copying.total })
-              : t(running ? "chat.working" : "chat.waiting", { name: agent.name })
+              : running
+                ? t("chat.working", { name: agent.name })
+                : waitingText
             : agent.running_jobs > 0
               ? t("chat.jobsRunning", { count: agent.running_jobs })
               : undefined
@@ -359,6 +506,7 @@ export function ChatPanel({
         files={files}
         onFilesChange={setFiles}
         arrived={arrived}
+        onUploading={setUploading}
       />
       )}
     </div>
@@ -527,6 +675,7 @@ function Composer({
   files,
   onFilesChange,
   arrived,
+  onUploading,
 }: {
   /** A text to start from, put into the field when it changes. */
   seed?: { text: string; n: number } | null;
@@ -540,8 +689,10 @@ function Composer({
   runningSince?: string;
   files: File[];
   onFilesChange: (files: File[]) => void;
-  /** Keys of sent messages the server has. */
+  /** Keys of sent messages the chat shows. */
   arrived: Set<string>;
+  /** A message whose files are being uploaded before it goes out; null when done. */
+  onUploading: (message: { text: string; files: number } | null) => void;
 }) {
   const { t } = useTranslation();
   const { project } = useShell();
@@ -597,6 +748,7 @@ function Composer({
       return;
     }
     setSending(true);
+    onUploading({ text: value, files: pending.length });
     try {
       const form = new FormData();
       for (const file of pending) form.append("files", file, file.name || "pasted.png");
@@ -609,6 +761,7 @@ function Composer({
       setError(errorMessage(err));
     } finally {
       setSending(false);
+      onUploading(null);
     }
   };
 
@@ -643,14 +796,14 @@ function Composer({
     <div className="shrink-0 border-t border-line px-3 pt-2.5 pb-3">
       <div className={className}>
       {error && <p className="mb-2 text-you-fg">{error}</p>}
-      {waiting && outgoing.some((i) => !i.error) && (
+      {waiting && outgoing.some((i) => !i.error && !i.sent) && (
         <div role="status" data-part="outbox" className="mb-2 flex flex-col gap-1">
           <p className="flex items-center gap-2 font-semibold">
             <Loader2 className="size-4 shrink-0 motion-safe:animate-spin" />
             {t("chat.waitingForServer")}
           </p>
           {outgoing
-            .filter((i) => !i.error)
+            .filter((i) => !i.error && !i.sent)
             .map((i) => (
               <div key={i.key} className="flex items-center gap-2 text-fg-2">
                 <span className="min-w-0 flex-1 truncate">{i.text || t("chat.filesOnly", { count: i.attachment_ids.length })}</span>

@@ -22,8 +22,21 @@ const LINK = "shrink-0 underline decoration-line-2 underline-offset-[3px] hover:
 
 /** `details` shows tool activity, compression markers and full event cards; otherwise the chat
  * stays clean (messages only, events as one-line notes). `follows`: the agent wrote the message
- * before it too, a moment ago, so a design may leave the name out. */
-export const MessageItem = memo(function MessageItem({ message, agent, details, follows = false }: { message: Message; agent: Agent; details: boolean; follows?: boolean }) {
+ * before it too, a moment ago, so a design may leave the name out. `interim`: written before a tool
+ * call of the same turn, a step on the way rather than the answer. */
+export const MessageItem = memo(function MessageItem({
+  message,
+  agent,
+  details,
+  follows = false,
+  interim = false,
+}: {
+  message: Message;
+  agent: Agent;
+  details: boolean;
+  follows?: boolean;
+  interim?: boolean;
+}) {
   const { t } = useTranslation();
   switch (message.kind) {
     case "limit":
@@ -60,7 +73,7 @@ export const MessageItem = memo(function MessageItem({ message, agent, details, 
   return (
     <div data-part="msg" data-role="agent" data-follows={follows ? "" : undefined} className={CHAT_ROW}>
       <Head name={agent.name} at={message.created_at} />
-      <Markdown>{message.content}</Markdown>
+      <Markdown className={interim ? "border-l-2 border-line-2 pl-2.5 text-[0.92em] [--tw-prose-body:var(--fg-2)]" : undefined}>{message.content}</Markdown>
     </div>
   );
 });
@@ -139,8 +152,8 @@ function UserMessage({ message, details, manager }: { message: Message; details:
   );
 
   if (trigger === "chat") {
-    type Shown = { author: string | null; text: string; at: string; files: { id: number; filename: string; content_type: string }[] };
-    const files: { id: number; filename: string; content_type: string }[] = message.meta.attachments ?? [];
+    type Shown = { author: string | null; text: string; at: string; files: { id: number; filename: string; content_type: string; size?: number }[] };
+    const files: { id: number; filename: string; content_type: string; size?: number }[] = message.meta.attachments ?? [];
     // Messages that waited for the same turn: each with its writer, time and files. Older ones say it in the text.
     const parts: Shown[] = message.meta.parts
       ? message.meta.parts.map((p: { author: string | null; text: string; attachment_ids: number[]; at: string }) => ({
@@ -265,7 +278,7 @@ function Note({
   );
 }
 
-export function MessageFiles({ files }: { files: { id: number; filename: string; content_type: string }[] }) {
+export function MessageFiles({ files }: { files: { id: number; filename: string; content_type: string; size?: number }[] }) {
   const [viewing, setViewing] = useState<number | null>(null);
   const images = files.filter(isMediaFile);
   const others = files.filter((f) => !isMediaFile(f));

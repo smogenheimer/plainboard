@@ -34,5 +34,5 @@ def test_sizes_match_du_in_parts(tmp_path, monkeypatch):
 
 def test_unfinished_paths_left_out(tmp_path, monkeypatch):
     _tree(tmp_path)
-    monkeypatch.setattr(disk, "_du", lambda paths, deadline: None)
+    monkeypatch.setattr(disk, "_du", lambda paths, deadline, urgent=False: None)
     assert disk.sizes([str(tmp_path)]) == {}

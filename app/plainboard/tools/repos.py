@@ -9,6 +9,7 @@ from ..schemas import AgentUpdate, RepositoryCreate, RepositoryUpdate
 from ..services import agents as agent_service
 from ..services import promotions as promotion_service
 from ..services import repositories as repo_service
+from ..services import renames
 from ..services.util import truncate
 from ..orchestration.runner_client import RunnerError
 from .registry import MANAGER, ToolContext, ToolError, tool
@@ -37,6 +38,7 @@ class UpdateRepoArgs(BaseModel):
     quick_check_command: str | None = Field(default=None, description="Fast checks (format, lint; a minute or two), run on each branch when it is handed over; '' = none")
     land_first: bool | None = Field(default=None, description="true: finished branches are merged at once, the checks run on the base branch afterwards and a failure is repaired there. false: nothing lands before its checks passed")
     required_approvers: list[str] | None = Field(default=None, max_length=10, description="GitHub logins (e.g. coderabbitai[bot]) whose approval a green train waits for before it lands; [] = none")
+    check_interval_minutes: int | None = Field(default=None, ge=0, le=1440, description="With land_first and a check command: minimum minutes between the starts of two check runs of the base branch; what lands meanwhile is checked together. 0 = none")
     release_branch: str | None = Field(default=None, max_length=200, description="Branch the base branch is promoted to on request (promote_branch), e.g. main; '' = none")
     checks_baseline_minutes: float | None = Field(default=None, ge=0, description="After a speed-up of the checks: what a check run takes now (the member's verdict)")
     checks_verdict: str | None = Field(default=None, max_length=300, description="e.g. 'sped up to 6 min' or 'near the limit: 14 min is what it takes'")
@@ -77,7 +79,8 @@ async def list_repositories(ctx: ToolContext, _args) -> str:
         branch = f" @{repo.default_branch}" if repo.default_branch else ""
         about = f" — {truncate(repo.description, 100)}" if repo.description else ""
         quick = f" | quick check: {truncate(repo.quick_check_command, 80)}" if repo.quick_check_command.strip() else ""
-        landing = " | lands first, checked after" if repo.land_first else " | lands when its checks passed"
+        every = f" (at most one check run every {repo.check_interval_minutes} min)" if repo.check_interval_minutes else ""
+        landing = f" | lands first, checked after{every}" if repo.land_first else " | lands when its checks passed"
         verdict = f" | checks: {truncate(repo.checks_verdict, 80)}" if repo.checks_verdict else ""
         release = f" | promoted to {repo.release_branch} on request" if repo.release_branch else ""
         approvers = f" | waits for approval from {', '.join(repo.required_approvers)}" if repo.required_approvers else ""
@@ -96,7 +99,7 @@ async def add_repository(ctx: ToolContext, args: AddRepoArgs) -> str:
     return f"Repository {repo.name} added."
 
 
-@tool("update_repository", "Change a repository's URL, folder name, branch, description, check commands, how its branches land (also required approvers) or its release branch.", UpdateRepoArgs, roles=(MANAGER,))
+@tool("update_repository", "Change a repository's URL (origin follows), folder name (renamed in place in every workspace), branch, description, check commands, how its branches land (also required approvers) or its release branch.", UpdateRepoArgs, roles=(MANAGER,))
 async def update_repository(ctx: ToolContext, args: UpdateRepoArgs) -> str:
     repo = await repo_service.resolve(ctx.session, ctx.project.id, args.repository)
     fields = args.model_dump(exclude_unset=True, exclude={"repository", "branch", "checks_baseline_minutes"})
@@ -104,8 +107,8 @@ async def update_repository(ctx: ToolContext, args: UpdateRepoArgs) -> str:
         fields["checks_baseline_seconds"] = round(args.checks_baseline_minutes * 60)
     if "branch" in args.model_fields_set:
         fields["default_branch"] = args.branch
-    repo = await repo_service.update(ctx.session, repo, RepositoryUpdate(**fields))
-    return f"Repository {repo.name} updated (existing clones are not changed)."
+    renamed = await renames.rename_repository(ctx.session, ctx.runs.runners, repo, RepositoryUpdate(**fields), own_run=ctx.run.run_id)
+    return f"Repository {repo.name} updated." + renames.summary(renamed)
 
 
 @tool("remove_repository", "Remove a repository from the project (existing clones stay on disk).", RepoRef, roles=(MANAGER,))

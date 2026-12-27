@@ -13,7 +13,7 @@ import { formatBytes, timeAgo } from "../../lib/format";
 const KEY = ["runners"];
 const UPDATE = "docker compose pull && docker compose up -d";
 
-function Code({ text }: { text: string }) {
+export function Code({ text }: { text: string }) {
   return (
     <div className="prose-chat">
       <CodeBlock alwaysCopy text={text}>
@@ -24,7 +24,7 @@ function Code({ text }: { text: string }) {
 }
 
 /** One numbered step of the guide; `dim` while an earlier step is still to do. */
-function Step({ n, title, dim, done, children }: { n: number; title: string; dim?: boolean; done?: boolean; children?: ReactNode }) {
+export function Step({ n, title, dim, done, children }: { n: number; title: string; dim?: boolean; done?: boolean; children?: ReactNode }) {
   return (
     <li className={clsx("flex gap-3", dim && "text-fg-3")}>
       <span

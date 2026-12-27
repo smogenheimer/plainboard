@@ -1,6 +1,8 @@
+import type { TFunction } from "i18next";
 import { useMemo } from "react";
 import { useFlow } from "../../api/queries";
 import type { FlowBranch, FlowLive, FlowRepo, FlowTrain } from "../../api/types";
+import { whenAhead } from "../../lib/format";
 import { useNow } from "../../lib/time";
 import { useShell } from "../layout/shell-context";
 
@@ -16,6 +18,13 @@ export function clock(seconds: number): string {
 export const typicalOf = (repo: FlowRepo | undefined): number | null => repo?.typical_check_seconds || repo?.check_target_seconds || null;
 
 export const elapsedOf = (train: FlowTrain, now: number) => Math.max(0, (now - ms(train.started_at)) / 1000);
+
+/** A check run that waits for the repository's minimum interval is no run yet: it has a start ahead instead of a time taken. */
+export const waits = (train: FlowTrain) => train.status === "waiting";
+
+/** When a waiting check run starts, in words. */
+export const startOf = (train: FlowTrain, now: number, t: TFunction) =>
+  train.starts_at && ms(train.starts_at) > now ? t("flow.startsAt", { time: whenAhead(train.starts_at) }) : t("flow.startsNext");
 
 export interface FlowModel {
   live: FlowLive;

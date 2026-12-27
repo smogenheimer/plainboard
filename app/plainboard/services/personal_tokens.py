@@ -25,8 +25,6 @@ PREFIX = "pbp_"  # PlainBoard, personal
 USED_EVERY = timedelta(minutes=10)  # how often "last used" is written: a client makes many requests
 MAX_PER_USER = 20
 AUDIT_DAYS = 90
-RATE = 120  # requests per token ...
-RATE_WINDOW = 60.0  # ... in this many seconds
 
 
 def _hash(token: str) -> str:
@@ -102,12 +100,16 @@ class RateLimit:
     """Requests per token in a sliding window, in this process: an MCP client that runs in circles stops
     here instead of filling the board."""
 
-    def __init__(self, rate: int = RATE, window: float = RATE_WINDOW) -> None:
+    def __init__(self, rate: int, window: float = 60.0) -> None:
         self.rate, self.window = rate, window
         self._seen: dict[int, deque[float]] = {}
 
     def allow(self, token_id: int) -> bool:
+        if self.rate == 0:
+            return True
         now = time.monotonic()
+        if len(self._seen) > 10_000:  # keyed by address too: forget who has been quiet for a window
+            self._seen = {k: v for k, v in self._seen.items() if v and v[-1] > now - self.window}
         seen = self._seen.setdefault(token_id, deque())
         while seen and seen[0] <= now - self.window:
             seen.popleft()
@@ -117,9 +119,14 @@ class RateLimit:
         return True
 
 
-async def audit(session: AsyncSession, user_id: int, token_id: int, tool: str, project_id: int | None, error: str = "") -> None:
-    """One tool call in the audit (who, which tool, which project, when); older entries go after AUDIT_DAYS."""
-    call = McpCall(user_id=user_id, token_id=token_id, tool=tool[:60], project_id=project_id, ok=not error, error=error[:300])
+async def audit(
+    session: AsyncSession, user_id: int, token_id: int | None, tool: str, project_id: int | None, error: str = "",
+    oauth_grant: str | None = None, oauth_client: str | None = None,
+) -> None:
+    """One tool call in the audit (who, through which token or OAuth connection, which tool, which project,
+    when); older entries go after AUDIT_DAYS."""
+    call = McpCall(user_id=user_id, token_id=token_id, tool=tool[:60], project_id=project_id, ok=not error, error=error[:300],
+                   oauth_grant=oauth_grant, oauth_client=oauth_client)
     session.add(call)
     await session.flush()
     if call.id % 200 == 0:

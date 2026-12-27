@@ -33,6 +33,7 @@ from . import personal_tokens as token_service
 from . import sessions as session_service
 from . import users as user_service
 from .errors import NotFound, ServiceError
+from .oidc_policy import masked
 
 
 class Need(StrEnum):
@@ -51,7 +52,8 @@ READS = ("GET", "HEAD", "OPTIONS")
 # their sign-in, and what is fetched with the installation's GitHub token.
 READ_KEY_HIDDEN = ("/api/access-keys", "/api/accounts", "/api/github", "/api/projects/{project_id}/github", "/api/tokens", "/api/supervisor")
 # What a personal token never reaches: tokens and keys are made in the browser, by the person signed in.
-TOKEN_HIDDEN = ("/api/tokens", "/api/access-keys", "/api/auth/me")
+MCP_PRINCIPAL_SCOPE = "plainboard.mcp_principal"  # set only on in-process requests
+TOKEN_HIDDEN = ("/api/tokens", "/api/access-keys", "/api/auth/me", "/api/auth/oidc/link")
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,9 @@ class Principal:
     session_id: str = ""  # the browser session of a user (services/sessions.py)
     token_id: int | None = None  # a user's personal token (services/personal_tokens.py) instead of the login
     read_only: bool = False  # ... that only reads
+    mcp_oauth: bool = False  # an MCP OAuth connection (services/mcp_oauth.py) instead of the login
+    oauth_grant: str | None = None  # ... which one (McpOAuthGrant.id)
+    oauth_client: str | None = None  # ... and its client
 
     @property
     def is_admin(self) -> bool:
@@ -96,10 +101,18 @@ RULES: tuple[Rule, ...] = (
     Rule("/api/health", Need.PUBLIC),
     Rule("/api/internal", Need.PUBLIC),
     Rule("/api/public", Need.PUBLIC),
-    Rule("/api/v1/docs", Need.PUBLIC),  # a doc site's API (#131): its own keys, checked by services/docs_api.reader
+    Rule("/api/v1/docs", Need.PUBLIC),
+    Rule("/api/v1/support", Need.PUBLIC),  # questions to a support agent (#253): its own key, checked by services/support.caller
+    Rule("/api/v1/signals", Need.PUBLIC),  # signals from scripts (#227): write only, with a signal key, checked by services/signals.sender  # a doc site's API (#131): its own keys, checked by services/docs_api.reader
+    # issues from own systems (#252): with an issue source's key, checked by services/issues.sender; GitHub's webhook by its signature
+    Rule("/api/v1/issues", Need.PUBLIC),
+    Rule("/api/v1/issue-events", Need.PUBLIC),
+    Rule("/api/v1/issue-sources", Need.PUBLIC),
     Rule("/api/runners/connect", Need.PUBLIC),  # an external runner's socket: its own token
+    Rule("/api/build-servers/connect", Need.PUBLIC),  # a build server's socket: its own token
     # --- the installation
     Rule("/api/auth/me", Need.USER),
+    Rule("/api/auth/oidc/link", Need.USER),
     Rule("/api/meta", Need.USER),
     Rule("/api/limits", Need.USER),
     Rule("/api/status", Need.USER),  # why nothing runs: filtered to the user's projects and subscriptions (services/health.py)
@@ -120,6 +133,9 @@ RULES: tuple[Rule, ...] = (
     Rule("/api/database", Need.ADMIN),  # the move to PostgreSQL restarts the installation
     Rule("/api/runners", Need.ADMIN),  # external runners: their tokens and machines
     Rule("/api/runners/choices", Need.USER),  # names only: where the user's new project may start
+    # Build servers (#299, #307): everyone adds their own; the list holds the user's own, an admin's all, and who
+    # may change one is its owner or an admin (builds.managed).
+    Rule("/api/build-servers", Need.USER),
     Rule("/api/usage", Need.ADMIN),  # disk and memory of the whole installation
     Rule("/api/usage/tokens", Need.USER),  # tokens per project: the list holds the user's own projects only
     Rule("/api/search", Need.ADMIN),  # semantic search across all projects: how much is indexed
@@ -142,9 +158,13 @@ RULES: tuple[Rule, ...] = (
     _project("/ideas", write=Need.MEMBER),
     _project("/docs", write=Need.MEMBER),  # doc sites (#118): viewers read, members write
     _project("/docs/sites/{site_id}/domain", write=Need.OWNER),  # its own domain and the Cloudflare token: the owner's
+    _project("/docs/sites/{site_id}/assistant", read=Need.MEMBER, write=Need.MEMBER),  # what visitors asked its assistant (#225): who writes the site
     _project("/docs/sites/{site_id}/api-keys", read=Need.MEMBER, write=Need.MEMBER),  # a site's API keys (#131): who writes the site
     _project("/docs/sites/{site_id}/translator-keys", write=Need.OWNER),  # DeepL and Google keys: the owner's  # collecting and planning starts nothing (services/ideas.py)
     _project("/schedules", write=Need.MEMBER),
+    _project("/actions", write=Need.MEMBER),  # actions (#213): viewers see them and their commands, members run them
+    _project("/dashboards"),  # dashboards (#217): every member sees them, owners (and agents, with their tools) change them
+    _project("/dashboards/{dashboard_id}/refresh", write=Need.MEMBER),  # fetches again what is shown anyway
     _project("/browser", read=Need.MEMBER),  # the browser window is driven, not only watched
     _project("/previews", write=Need.MEMBER),  # which servers run; a member stops one
     _project("/export", read=Need.OWNER),  # the whole project as a file; its credentials only for its owner or an admin (ownership.holds)
@@ -155,9 +175,21 @@ RULES: tuple[Rule, ...] = (
     _project("/blocked-accounts", read=Need.OWNER),  # its owner switches one a member gave it off
     _project("/attachment-retention", read=Need.OWNER),  # what a retention setting would delete (services/retention.py)
     _project("/runner"),
+    _project("/builds", read=Need.MEMBER, write=Need.MEMBER),  # what waits and runs on build servers; a member cancels one
+    _project("/builds/settings", read=Need.MEMBER, write=Need.OWNER),  # whether it uses them, and which secrets go there
+    _project("/rename"),  # its name and folder (services/renames.py): its owner
     _project("/limit-check", write=Need.MEMBER),  # read the limits now (a paused project goes on): who works in it may ask
     _project("/owner", read=Need.OWNER),  # who owns it: an admin, or its owner (services/ownership.py)  # which runner its agents use: its owner chooses
     _project("/public-api-keys", read=Need.OWNER),
+    _project("/signals", write=Need.MEMBER),  # the inbox (#227): everyone reads it, members make tickets of signals or close them
+    _project("/support-agents", read=Need.MEMBER, write=Need.MEMBER),  # support agents (#253): their permissions and keys, for who works in it
+    _project("/signal-keys", read=Need.MEMBER, write=Need.OWNER),  # keys that send signals: members see them, owners make and revoke them
+    _project("/issues", write=Need.MEMBER),  # issues (#252): everyone reads them, members make tickets of them and reply
+    _project("/issue-sources", read=Need.MEMBER, write=Need.OWNER),  # where they come from: owners connect, change and remove them
+    _project("/issue-links", read=Need.MEMBER, write=Need.OWNER),  # linked projects (#293): services/issue_links.py asks for the owner of the other one too
+    _project("/issue-questions"),  # questions between the managers of linked projects (#294): its own copies, only to read
+    _project("/issue-reports"),  # what it reported to them: its own copies only
+    _project("/issue-settings", read=Need.MEMBER, write=Need.OWNER),  # what PlainBoard writes outside on its own (off by default)
     _project("/github", read=Need.OWNER),  # what its own token sees on GitHub (an admin: else the installation's)
     _of("/api/agents/{agent_id}", "agent_id", Agent),
     _of("/api/agent-notes/{note_id}", "note_id", AgentNote),
@@ -195,6 +227,7 @@ async def principal(session: AsyncSession, cookie: str | None, authorization: st
     if scheme.lower() != "bearer" or not secret:
         return None
     if found := await token_service.authenticate(session, secret):
+        masked(found[0])  # admin rights from the provider's groups hold in OIDC browser sessions only
         return Principal(user=found[0], token_id=found[1].id, read_only=found[1].read_only)
     if await access_key_service.valid(session, secret):
         return Principal(read_key=True)
@@ -227,7 +260,7 @@ async def check(session: AsyncSession, who: Principal | None, method: str, path:
         if not reading or path.startswith(READ_KEY_HIDDEN):
             raise ServiceError("This key can only read", 403)
         return
-    if who.token_id is not None:
+    if who.token_id is not None or who.mcp_oauth:
         if path.startswith(TOKEN_HIDDEN):
             raise ServiceError("Not with a personal token: sign in.", 403)
         if who.read_only and not reading:

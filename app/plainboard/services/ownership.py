@@ -89,6 +89,8 @@ async def _owner_role(session: AsyncSession, project_id: int, user_id: int) -> N
 
 async def change(session: AsyncSession, project: Project, actor: User | None, user_id: int) -> None:
     """``user_id`` owns the project from now on and has the role owner in it; the one before keeps that role."""
+    from . import builds as build_service  # it imports this module
+
     old, new = await _parties(session, project, actor, user_id)
     if not permissions.may_run_on(_limited(new), project.runner_id):
         runner = await session.get(Runner, project.runner_id) if project.runner_id else None
@@ -97,6 +99,7 @@ async def change(session: AsyncSession, project: Project, actor: User | None, us
     allowed = await _allowed(session, project, new)
     unpinned = await _unpinned(session, project, allowed)
     project.owner_id = new.id
+    build_service.owner_changes(project)
     await _owner_role(session, project.id, new.id)
     if old is not None:
         await _owner_role(session, project.id, old.id)
@@ -106,6 +109,7 @@ async def change(session: AsyncSession, project: Project, actor: User | None, us
         sql_update(Agent).where(Agent.project_id == project.id, Agent.account_id.is_not(None), Agent.account_id.not_in(allowed or [-1])).values(account_id=None)
     )
     manager = await session.scalar(select(Agent).where(Agent.project_id == project.id, Agent.is_manager.is_(True)))
+    await build_service.settle(session)
     if unpinned and manager is not None:
         session.add(
             InboxItem(
